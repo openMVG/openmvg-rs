@@ -7,16 +7,16 @@ use super::*;
 use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 
 #[test]
-fn explicit_full_se3_preserves_the_legacy_sparse_path() {
+fn default_and_explicit_full_pose_variables_solve_identically() {
     let fixture = fixture();
     let measurements = pixel_measurements(&fixture);
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let make_legacy = || {
+    let make_default = || {
         SparseWorkspace::try_new(
             SparseTopology::calibrated(fixture.initial_poses.len(), measurements, gauge),
             SparseWorkspaceOptions::direct(),
         )
-        .expect("legacy full-pose workspace is valid")
+        .expect("default full-pose workspace is valid")
     };
     let make_explicit = || {
         SparseWorkspace::try_new(
@@ -46,18 +46,18 @@ fn explicit_full_se3_preserves_the_legacy_sparse_path() {
         (poses, points, report)
     };
 
-    let legacy = run(make_legacy());
+    let default = run(make_default());
     let explicit = run(make_explicit());
-    assert_eq!(legacy.0, explicit.0);
-    assert_eq!(legacy.1, explicit.1);
-    assert_eq!(legacy.2.status, explicit.2.status);
-    assert_eq!(legacy.2.iteration_count, explicit.2.iteration_count);
+    assert_eq!(default.0, explicit.0);
+    assert_eq!(default.1, explicit.1);
+    assert_eq!(default.2.status, explicit.2.status);
+    assert_eq!(default.2.iteration_count, explicit.2.iteration_count);
     assert_eq!(
-        legacy.2.initial_cost.to_bits(),
+        default.2.initial_cost.to_bits(),
         explicit.2.initial_cost.to_bits()
     );
     assert_eq!(
-        legacy.2.final_cost.to_bits(),
+        default.2.final_cost.to_bits(),
         explicit.2.final_cost.to_bits()
     );
 }

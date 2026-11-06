@@ -32,12 +32,11 @@ faer = { workspace = true, optional = true, features = ["std", "sparse-linalg"] 
 openmvg-core = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true, optional = true }
-crossbeam-utils = { workspace = true, optional = true }
 
 [features]
 default = ["faer"]
 faer = ["dep:faer"]
-parallel = ["faer", "dep:rayon", "dep:crossbeam-utils"]
+parallel = ["faer", "dep:rayon"]
 # In-tree validation kernels; no semver guarantee.
 unstable-internals = []
 

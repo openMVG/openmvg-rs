@@ -31,7 +31,7 @@ use super::api::{
 use super::assembly::assemble_sparse;
 use super::camera_step::{CameraSolveStatistics, CameraStep, CameraStepOutcome, solve_camera_step};
 use super::candidate::{CandidateInputs, EvaluatedCandidate, evaluate_candidate};
-use super::direct::assess_camera_rank_with_expected_nullity;
+use super::direct::certify_camera_rank;
 use super::prediction::model_reduction;
 use super::retained::RecomputedSchurContext;
 use super::stop::{StopTolerances, TrialStep, cost_floor, relative_step};
@@ -508,8 +508,9 @@ pub(super) fn refine(
         workspace,
     );
     let expected_gauge_nullity = if explicit_pose_masks {
-        // Native preparation removes only proved similarity symmetries. Any remaining null
-        // direction belongs to requested coordinates.
+        // Explicit masks are the chart: they hold what the caller's gauge plan fixes, so the
+        // expected nullity is zero and any remaining null direction belongs to requested
+        // coordinates.
         0
     } else {
         schur::expected_gauge_nullity(gauge, poses, points, fixed, priors)
@@ -517,12 +518,7 @@ pub(super) fn refine(
     let camera_rank = if !workspace.core.exact_camera_rank_diagnostics {
         SparseCameraRankAssessment::NotAssessed
     } else if final_assembly.valid {
-        assess_camera_rank_with_expected_nullity(
-            &mut workspace.core,
-            workspace.backend.direct_executor(),
-            poses,
-            expected_gauge_nullity,
-        )
+        certify_camera_rank(&mut workspace.core, poses, expected_gauge_nullity)
     } else {
         SparseCameraRankAssessment::RankDeficientOrIndefinite
     };

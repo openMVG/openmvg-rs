@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! topology + validated policy
-//!   |  per kind: checks, canonical fixed blocks, layout, observation model, signature
+//!   |  per kind: checks, observation model; per pose chart: canonical fixed blocks;
+//!   |  signature with every camera's chart, one layout from it
 //!   v
 //! cross-row offsets and group runs, block columns, nonzero count
 //!   |  per kind: execution estimates and Auto's selection
@@ -14,21 +15,20 @@
 //!                     point-step caches, core, backend, decision receipt
 //! ```
 //!
-//! A calibrated topology is a self-calibrating one with no intrinsic group. The kinds still
-//! differ in their checks and layouts, in their execution estimates and Auto selection, in the
-//! point work their shards balance, and in their rank certificate: a direct calibrated workspace
-//! of at most 2048 coordinates keeps the dense spectrum, and a self-calibrating one reserves the
-//! certificate's values at construction.
+//! A calibrated topology is a self-calibrating one with no intrinsic group, and both kinds take
+//! the uniform charts, camera 0 fixed, or explicit per-camera masks. The kinds still differ in
+//! their checks, in their execution estimates and Auto selection, and in the point work their
+//! shards balance; a self-calibrating workspace with the rank certificate also
+//! reserves the reduced values at construction.
 
 use super::pattern::{
     analyze_reduced_pattern, point_cross_offsets, reduced_block_columns, reduced_nonzero_count,
 };
 use super::topology::{ReducedLayout, SelfCalibrationSignature, SparseProblemSignature};
 use super::{
-    CandidateLenses, DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION, DirectAssemblyState, PointCrossCache,
-    PoseCharts, SparseBackend, SparseScatter, SparseWorkspace, SparseWorkspaceCore, TopologyKind,
-    WorkspacePolicy, block_runs, dense_rank_diagnostic_len, reduced_pattern_size,
-    reserve_direct_numeric,
+    CandidateLenses, DirectAssemblyState, PointCrossCache, PoseCharts, SparseBackend,
+    SparseScatter, SparseWorkspace, SparseWorkspaceCore, TopologyKind, WorkspacePolicy, block_runs,
+    rank_certificate_len, reduced_pattern_size, reserve_direct_numeric,
 };
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::model::ObservationModel;
@@ -51,8 +51,8 @@ use crate::kernel::multi_view::sparse::retained::{
     estimated_calibrated_retained_bytes, estimated_self_calibrating_retained_bytes,
 };
 use crate::kernel::multi_view::{
-    CameraPoseVariables, FixedVariableBlocks, MultiViewBundleAdjustmentError, ScaleGauge,
-    validation,
+    BundleAdjustmentBlock, CameraPoseVariables, FixedVariableBlocks,
+    MultiViewBundleAdjustmentError, ScaleGauge, validation,
 };
 
 impl SparseWorkspace {
@@ -83,28 +83,15 @@ impl SparseWorkspace {
                 Some(signature)
             }
         };
-        let (model, camera_to_group, pose_variables, pose_masks) = match kind {
+        let (model, camera_to_group, pose_charts) = match kind {
             TopologyKind::Calibrated {
                 measurements,
                 pose_charts,
-            } => {
-                let (pose_variables, pose_masks) = match pose_charts {
-                    PoseCharts::Uniform(pose_variables) => (pose_variables, None),
-                    PoseCharts::Masks(masks) => (
-                        if masks.iter().all(|mask| !mask.rotation()) {
-                            CameraPoseVariables::TranslationOnly
-                        } else {
-                            CameraPoseVariables::RotationAndTranslation
-                        },
-                        Some(masks),
-                    ),
-                };
-                let model = ObservationModel::from(measurements);
-                (model, &[][..], pose_variables, pose_masks)
-            }
+            } => (ObservationModel::from(measurements), &[][..], pose_charts),
             TopologyKind::Grouped {
                 camera_to_group,
                 measurements,
+                pose_charts,
                 ..
             } => (
                 ObservationModel::radial_grouped(
@@ -114,14 +101,25 @@ impl SparseWorkspace {
                     camera_to_group,
                 ),
                 camera_to_group,
-                CameraPoseVariables::RotationAndTranslation,
-                None,
+                pose_charts,
+            ),
+        };
+        let (pose_variables, pose_masks) = match pose_charts {
+            PoseCharts::Uniform(pose_variables) => (pose_variables, None),
+            PoseCharts::Masks(masks) => (
+                if masks.iter().all(|mask| !mask.rotation()) {
+                    CameraPoseVariables::TranslationOnly
+                } else {
+                    CameraPoseVariables::RotationAndTranslation
+                },
+                Some(masks),
             ),
         };
         let point_count = model.offsets().len().saturating_sub(1);
         let intrinsic_group_count = candidate_lenses.len();
-        match grouping {
-            None => validation::topology_with_fixed_points(
+        match (&grouping, pose_masks) {
+            (Some(_), None) => validation::topology(camera_count, point_count, model, gauge)?,
+            _ => validation::topology_with_fixed_points(
                 camera_count,
                 point_count,
                 model,
@@ -129,7 +127,6 @@ impl SparseWorkspace {
                 fixed.points,
                 pose_masks.is_none(),
             )?,
-            Some(_) => validation::topology(camera_count, point_count, model, gauge)?,
         }
         validation::fixed_topology(
             camera_count,
@@ -138,34 +135,23 @@ impl SparseWorkspace {
             gauge,
             fixed,
         )?;
+        if let Some(masks) = pose_masks
+            && masks.len() != camera_count
+        {
+            return Err(MultiViewBundleAdjustmentError::FixedBlockCountMismatch {
+                block: BundleAdjustmentBlock::WorldToCameraPose,
+                expected: camera_count,
+                actual: masks.len(),
+            }
+            .into());
+        }
         let fixed = if pose_masks.is_some() {
             fixed.canonical_with_camera_zero()
         } else {
             fixed.canonical()
         };
-        let layout = match (grouping.is_some(), pose_masks) {
-            (true, _) => {
-                ReducedLayout::try_radial(camera_count, intrinsic_group_count, gauge, fixed)?
-            }
-            (false, Some(masks)) => ReducedLayout::try_calibrated_with_pose_masks(
-                camera_count,
-                gauge,
-                masks,
-                fixed.camera_poses,
-            )?,
-            (false, None) => ReducedLayout::try_calibrated(
-                camera_count,
-                gauge,
-                pose_variables,
-                fixed.camera_poses,
-            )?,
-        };
-        let camera_dimensions = layout.camera_dimensions();
-        let intrinsic_dimensions = layout.intrinsic_dimensions();
-        let dimension = layout.dimension();
-        let cross_len = dimension
-            .checked_mul(3)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        // The signature holds every camera's chart: the explicit masks, or the uniform charts'
+        // fixed camera 0 and one chart for the others. The layout gives each its coordinates.
         let signature = SparseProblemSignature::try_new(
             camera_count,
             model.offsets(),
@@ -178,6 +164,14 @@ impl SparseWorkspace {
             Some(masks) => signature.with_pose_masks(masks, fixed),
             None => signature,
         };
+        let layout =
+            ReducedLayout::try_new(signature.pose_masks(), gauge, intrinsic_group_count, fixed)?;
+        let camera_dimensions = layout.camera_dimensions();
+        let intrinsic_dimensions = layout.intrinsic_dimensions();
+        let dimension = layout.dimension();
+        let cross_len = dimension
+            .checked_mul(3)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
         let signature = if grouping.is_none() {
             signature
                 .with_model_identity(model.identity())
@@ -296,11 +290,8 @@ impl SparseWorkspace {
                 ExecutionEstimates {
                     direct: estimated_direct_bytes(
                         reduced_nonzero_count,
-                        dimension,
                         cached_point_bytes,
                         estimated_direct_assembly.estimated_bytes,
-                        policy.exact_camera_rank_diagnostics
-                            && dimension <= DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION,
                     ),
                     cached_retained: retained(cached_point_bytes, false),
                     cached_retained_f32: Some(retained(cached_point_bytes_f32, false)),
@@ -310,7 +301,6 @@ impl SparseWorkspace {
             Some(_) => ExecutionEstimates {
                 direct: estimated_direct_bytes(
                     reduced_nonzero_count,
-                    dimension,
                     estimated_point_cache_bytes(
                         point_count,
                         point_cross_count,
@@ -318,7 +308,6 @@ impl SparseWorkspace {
                         Some(RetainedCrossPrecision::F64),
                     ),
                     estimated_direct_assembly.estimated_bytes,
-                    false,
                 ),
                 cached_retained: estimated_self_calibrating_retained_bytes(
                     block_dimensions.len(),
@@ -356,7 +345,7 @@ impl SparseWorkspace {
         });
         let policy = policy.select(
             automatic_plan,
-            estimated_direct_bytes(reduced_nonzero_count, dimension, 0, 0, false),
+            estimated_direct_bytes(reduced_nonzero_count, 0, 0),
             recomputed_matvec,
         )?;
         let WorkspacePolicy {
@@ -492,15 +481,10 @@ impl SparseWorkspace {
                 && camera_dimensions[1..]
                     .iter()
                     .all(|&camera_dimension| camera_dimension == 6);
-        // Joint pose/point/intrinsic systems can carry model-specific critical-motion
-        // ambiguities that need their native sparse gauge accounting rather than
-        // calibrated-camera spectral thresholds.
-        let dense_rank_diagnostic = if grouping.is_none()
-            && camera_solver == SparseCameraSolver::DirectLlt
-            && exact_camera_rank_diagnostics
-            && dimension <= DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION
-        {
-            vec![0.0; dense_rank_diagnostic_len(dimension)]
+        // Like the other camera vectors, the rank certificate's scratch grows with the dimension
+        // alone.
+        let rank_certificate = if exact_camera_rank_diagnostics {
+            vec![0.0; rank_certificate_len(dimension)]
         } else {
             Vec::new()
         };
@@ -541,7 +525,8 @@ impl SparseWorkspace {
             exact_camera_rank_diagnostics,
             iterative_direct_fallback,
             initial_damping: camera_solver.default_initial_damping(),
-            dense_rank_diagnostic,
+            rank_certificate,
+            rank_deficient_cameras: Vec::new(),
             #[cfg(test)]
             fail_next_direct_storage_for_test: false,
             gradient: vec![0.0; dimension],

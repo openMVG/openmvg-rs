@@ -95,7 +95,6 @@ pub(super) fn solve_angular(
         &lowered,
         &report,
         None,
-        None,
         super::unobserved_free_intrinsics(problem),
     )
 }

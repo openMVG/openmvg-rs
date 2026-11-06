@@ -193,25 +193,28 @@ pub enum SolveStatus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Observability {
-    /// The gauge-reduced camera system has full rank. This is the usual report. Under
+    /// The gauge-reduced camera system has full rank, the usual report. Under
     /// [`Gauge::Free`](crate::Gauge::Free) with nothing that fixes the scale, the native adjuster
     /// holds the scale at its starting value, so a full rank there means the scale came from the
     /// start, not from the observations.
     FullRank,
     /// The only rank deficiency is the scale direction left free by
-    /// [`Gauge::Free`](crate::Gauge::Free). The native adjuster reports it in one narrow case:
-    /// when it could not assess the full camera system, it confirms the rank on a subset of the
-    /// tracks instead, and under a free gauge that check leaves the scale free. Read it as
-    /// [`Self::FullRank`] under a free gauge.
+    /// [`Gauge::Free`](crate::Gauge::Free). Read it as [`Self::FullRank`] under a free gauge. The
+    /// native adjuster does not report it: it holds or fixes the scale of every solve, so its
+    /// rank checks, including the one it runs on a subset of the tracks when the full camera
+    /// system does not fit the workspace budget, find full rank.
     OnlyExpectedGauge,
-    /// The camera system is rank deficient beyond the expected gauge, or indefinite.
+    /// The camera system is rank deficient beyond the expected gauge, or indefinite. A direction
+    /// whose curvature is at rounding level counts as deficient.
     RankDeficient,
-    /// Rank was not assessed; [`Solution::audit_for_commit`] rejects this.
+    /// Rank was not assessed, under an explicit workspace budget too small for the check
+    /// ([`LinearSolver`]) or after a [`SolveStatus::Skipped`] solve that had moved;
+    /// [`Solution::audit_for_commit`] rejects this.
     #[default]
     NotAssessed,
 }
 
-/// Dimensions and weak-point evidence from the final undamped reduced system.
+/// Rank, dimension and weak-point count of the final undamped reduced camera system.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObservabilityDiagnostics {
     pose_rank: usize,
@@ -475,6 +478,7 @@ pub struct SolveReport {
     final_rmse: f64,
     diagnostics: SolveDiagnostics,
     unconstrained_intrinsics: Vec<usize>,
+    rank_deficient_poses: Vec<usize>,
     observation_count: Option<usize>,
     inlier_count: Option<usize>,
     final_inlier_rmse: Option<f64>,
@@ -514,6 +518,7 @@ impl SolveReport {
             final_rmse,
             diagnostics,
             unconstrained_intrinsics: Vec::new(),
+            rank_deficient_poses: Vec::new(),
             observation_count: None,
             inlier_count: None,
             final_inlier_rmse: None,
@@ -629,6 +634,41 @@ impl SolveReport {
     #[must_use]
     pub fn unconstrained_intrinsics(&self) -> &[usize] {
         &self.unconstrained_intrinsics
+    }
+
+    /// The poses that the weakest direction of a rank-deficient solve moves, as indices into
+    /// [`BundleProblem::poses`] in ascending order.
+    ///
+    /// A solve whose observations leave a camera direction undetermined ends with
+    /// [`Observability::RankDeficient`]: along a near-null direction of the camera system the
+    /// objective hardly changes, so the solution can drift along it. Such directions often lie on
+    /// a few weakly attached cameras, such as a camera whose points all lie on one line, or two
+    /// cameras that share few points with the rest of the scene. The native multi-view solve with
+    /// fixed intrinsics locates the weakest one, the eigenvector of the smallest eigenvalue of
+    /// the camera system scaled to a unit diagonal, and lists the poses it moves most: as many as
+    /// its participation ratio 1 / Σ eᵢ², the effective number of poses it moves, rounded to the
+    /// nearest integer, largest share eᵢ of its energy first. This selection rule may change.
+    ///
+    /// The list names where the weakest direction lies, not every weak pose: other weak
+    /// directions may remain. A short list means the rest of the scene is better determined:
+    /// remove these poses, with the points only they see, and solve again, which locates the next
+    /// weak direction if one remains. A list that covers most poses means the weak spot is the
+    /// anchor or the gauge: the direction moves nearly every camera together against what the
+    /// solve holds, and removing them does not help.
+    ///
+    /// The list is empty when the observability is not [`Observability::RankDeficient`], and for
+    /// the solves that do not locate the direction: self-calibration, angular residuals and the
+    /// two-view solve.
+    #[must_use]
+    pub fn rank_deficient_poses(&self) -> &[usize] {
+        &self.rank_deficient_poses
+    }
+
+    /// Record the poses that a rank deficiency lies on.
+    #[cfg(feature = "faer")]
+    pub(crate) fn with_rank_deficient_poses(mut self, poses: Vec<usize>) -> Self {
+        self.rank_deficient_poses = poses;
+        self
     }
 }
 
@@ -804,6 +844,13 @@ pub struct Solution {
 }
 
 impl Solution {
+    /// This solution, its report listing the poses that its rank deficiency lies on.
+    #[cfg(feature = "faer")]
+    pub(crate) fn with_rank_deficient_poses(mut self, poses: Vec<usize>) -> Self {
+        self.report = self.report.with_rank_deficient_poses(poses);
+        self
+    }
+
     /// For adjuster implementers: check the returned state against the problem's shape and its
     /// fixed blocks, and build the solution.
     ///

@@ -540,8 +540,9 @@ fn main() {
     let track_selection = [true, false, true, false, true, false, true, false];
     // The workspaces the native adjuster builds: the calibrated pose-mask constructor with its
     // direct options, with the column-owned direct assembly and the point-major operator that it
-    // selects on larger problems, and with a fixed distorted lens; and the grouped
-    // self-calibration constructors with the same three policies.
+    // selects on larger problems, with a fixed distorted lens, and with a pinhole, a fisheye and a
+    // spherical camera; and the grouped self-calibration pose-mask constructor with the same three
+    // policies. Both take the anchor held by its mask and a translation-only camera.
     #[cfg(feature = "faer")]
     let distorted_cameras: [Camera; 3] = std::array::from_fn(|_| {
         Camera::BrownConrady(
@@ -665,8 +666,15 @@ fn main() {
             SelfCalibratingMeasurements::new(&self_observations, &multi_offsets);
         let direct = |assembly| {
             SparseWorkspace::try_new(
-                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
-                    .with_fixed_blocks(self_fixed),
+                SparseTopology::grouped_with_pose_masks(
+                    3,
+                    2,
+                    &[0, 0, 1],
+                    self_measurements,
+                    gauge,
+                    &masks,
+                )
+                .with_fixed_blocks(self_fixed),
                 SparseWorkspaceOptions::direct_with_assembly(
                     SparsePointBackSubstitution::Cached,
                     assembly,
@@ -677,13 +685,27 @@ fn main() {
             direct(DirectSchurAssembly::Auto),
             direct(DirectSchurAssembly::Parallel { threads: 2 }),
             SparseWorkspace::try_new(
-                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
-                    .with_fixed_blocks(self_fixed),
+                SparseTopology::grouped_with_pose_masks(
+                    3,
+                    2,
+                    &[0, 0, 1],
+                    self_measurements,
+                    gauge,
+                    &masks,
+                )
+                .with_fixed_blocks(self_fixed),
                 SparseWorkspaceOptions::iterative_schur(iterative),
             ),
             SparseWorkspace::try_new(
-                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
-                    .with_fixed_blocks(self_fixed),
+                SparseTopology::grouped_with_pose_masks(
+                    3,
+                    2,
+                    &[0, 0, 1],
+                    self_measurements,
+                    gauge,
+                    &masks,
+                )
+                .with_fixed_blocks(self_fixed),
                 SparseWorkspaceOptions::auto(),
             ),
         ]

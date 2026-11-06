@@ -37,6 +37,7 @@ pub(super) fn problem(
     )
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 pub(super) fn problem_with_capacity(
     poses: &[RelativePose],
     points: &[[f64; 3]],
@@ -76,7 +77,7 @@ pub(super) fn problem_with_capacity_and_fixed(
     camera_capacity: usize,
     point_capacity: usize,
     fixed_points: &[bool],
-    legacy_anchor: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     camera_problem_with_fixed(
         poses,
@@ -84,7 +85,7 @@ pub(super) fn problem_with_capacity_and_fixed(
         model,
         gauge,
         fixed_points,
-        legacy_anchor,
+        implicit_anchor,
     )?;
     if poses.len() > camera_capacity {
         return Err(MultiViewBundleAdjustmentError::WorkspaceCameraCapacity {
@@ -106,6 +107,7 @@ pub(super) fn problem_with_capacity_and_fixed(
     Ok(())
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 pub(super) fn camera_problem(
     poses: &[RelativePose],
     point_count: usize,
@@ -121,7 +123,7 @@ fn camera_problem_with_fixed(
     model: ObservationModel<'_>,
     gauge: ScaleGauge,
     fixed_points: &[bool],
-    legacy_anchor: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     topology_with_fixed_points(
         poses.len(),
@@ -129,13 +131,13 @@ fn camera_problem_with_fixed(
         model,
         gauge,
         fixed_points,
-        legacy_anchor,
+        implicit_anchor,
     )?;
     validate_poses(poses)?;
-    if legacy_anchor && !anchor_is_identity(&poses[0]) {
+    if implicit_anchor && !anchor_is_identity(&poses[0]) {
         return Err(MultiViewBundleAdjustmentError::AnchorCameraNotIdentity);
     }
-    if !legacy_anchor
+    if !implicit_anchor
         && !matches!(gauge, ScaleGauge::Free)
         && poses[0]
             .translation
@@ -209,13 +211,13 @@ pub(super) fn topology_with_fixed_points(
     model: ObservationModel<'_>,
     gauge: ScaleGauge,
     fixed_points: &[bool],
-    legacy_minima: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     // Explicit masks can describe ordinary control-point resection or a single
     // triangulated free point. Their track information and final rank decide
     // observability; only nonempty pose/point collections are structural limits.
-    let minimum_cameras = if legacy_minima { MINIMUM_CAMERAS } else { 1 };
-    let minimum_points = if legacy_minima { MINIMUM_POINTS } else { 1 };
+    let minimum_cameras = if implicit_anchor { MINIMUM_CAMERAS } else { 1 };
+    let minimum_points = if implicit_anchor { MINIMUM_POINTS } else { 1 };
     if camera_count < minimum_cameras {
         return Err(MultiViewBundleAdjustmentError::InsufficientCameras {
             required: minimum_cameras,

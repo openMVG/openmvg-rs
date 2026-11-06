@@ -8,9 +8,11 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │            Self-calibrating multi-view bundle adjustment             │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Input: poses (camera 0 fixed), points Xᵢ ∈ ℝ³, radial intrinsics (f, k1, k2)
-//! per camera or per group (camera_to_group), pixel tracks relative to the
-//! principal point, loss, noise σ, scale gauge, optional fixed blocks, priors
+//! Input: poses, points Xᵢ ∈ ℝ³, radial intrinsics (f, k1, k2) per camera or
+//! per group (camera_to_group), pixel tracks relative to the principal point,
+//! loss, noise σ, scale gauge, the held pose coordinates (camera 0 under the
+//! uniform charts, explicit per-camera masks otherwise), optional fixed
+//! blocks, priors
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -31,9 +33,10 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 3: Eliminate the points (Schur complement)                      │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Same elimination as the calibrated kernel. Each camera block holds the pose
-//! (6; 5 for a baseline camera; 0 for camera 0) and its 3 intrinsics. With
-//! groups: all pose blocks, then one 3-parameter block per group.
+//! Same elimination as the calibrated kernel. Each camera block holds its free
+//! pose coordinates (6; 5 for a baseline camera; 3 for a rotation-only or
+//! translation-only mask; 0 when held) and its 3 intrinsics. With groups: all
+//! pose blocks, then one 3-parameter block per group.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -76,10 +79,11 @@
 //! length. The variables of a block are `(log f, k1, k2)`;
 //! `FixedVariableBlocks::intrinsic_dimensions` frees only the leading 1, 2, or
 //! 3 of them (a pinhole camera refines `f` alone), and
-//! `FixedVariableBlocks::intrinsics` fixes whole blocks. Camera 0 keeps a fixed
-//! pose and free intrinsics. A block belongs to one camera, or is shared through
-//! `camera_to_group`: a group is one
-//! 3-parameter block however many cameras use it. Loss, noise model, gauge,
+//! `FixedVariableBlocks::intrinsics` fixes whole blocks. Under the uniform
+//! charts camera 0 keeps a fixed pose and free intrinsics; explicit pose
+//! masks hold only what they mark. A block belongs to one camera, or is shared
+//! through `camera_to_group`: a group is one 3-parameter block however many
+//! cameras use it. Loss, noise model, gauge,
 //! priors, and the LM loop are those of the calibrated kernel; only the
 //! Jacobian blocks, the retraction, and the projection domain differ.
 //!
@@ -126,17 +130,16 @@
 //!
 //! Use `multi_view` when the intrinsics are known: its camera blocks have 6
 //! unknowns instead of 9, and it holds Brown-Conrady distortion fixed. This
-//! module does not refine the principal
-//! point, aspect ratio, skew, tangential distortion, or `k3`; the native
-//! adjuster sends a problem with a free intrinsic block here only for pixel
-//! residuals, free groups of perspective cameras with equal `fx` and `fy`,
-//! zero `k3` and tangential terms and a fixed principal point, and full-pose
-//! camera blocks, and returns `SolveError::Unsupported` otherwise. Its fixed groups
-//! may be any Core camera: a group the radial model cannot represent, every
-//! fisheye and spherical group included, is seen through its fixed camera, on
-//! raw pixels. It uses the sparse grouped solver, where `LinearSolver::Auto`
-//! picks LLT while it fits the memory budget and cached retained PCG
-//! otherwise; `RecomputedParallel` is rejected for
+//! module does not refine the principal point, aspect ratio, skew, tangential
+//! distortion, or `k3`; the native adjuster sends a problem with a free
+//! intrinsic block here only for pixel residuals, free groups of perspective
+//! cameras with equal `fx` and `fy`, zero `k3` and tangential terms and a fixed
+//! principal point, with any pose masks, and returns `SolveError::Unsupported`
+//! otherwise. Its fixed groups may be any Core camera: a group the radial model
+//! cannot represent, every fisheye and spherical group included, is seen
+//! through its fixed camera, on raw pixels. It uses the sparse grouped solver,
+//! where `LinearSolver::Auto` picks LLT while it fits the memory budget and
+//! cached retained PCG otherwise; `RecomputedParallel` is rejected for
 //! self-calibration.
 //!
 //! # References

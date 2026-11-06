@@ -75,8 +75,8 @@ fn selected_sparse_camera_and_point_marginals_match_dense_covariance() {
         UncertaintyModel::RobustFixedWeightLinearized
     );
     assert!(selected.observation_noise_whitened);
-    // Both agree to 2e-7 relative. In world units some translation variances exceed one, where
-    // the comparison turns relative, so the bound leaves a margin over that agreement.
+    // Some translation variances exceed one, where `assert_close` turns relative, so the camera
+    // bound is looser than the point bound.
     for marginal in &selected.cameras {
         let range = dense
             .camera_parameter_range(marginal.camera)
@@ -368,6 +368,99 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         ),
         Err(SparseBundleAdjustmentCovarianceError::FreeScaleGauge)
     ));
+}
+
+/// Pose masks that hold only camera 0 leave the scale free under a free gauge, and the selected
+/// covariance refuses that information even though a bare LLT of it succeeds on rounding, with
+/// huge translation variances. A fixed baseline on the same masks or on the uniform chart, or a
+/// second held pose, fixes the scale and the covariance is returned.
+#[test]
+fn masks_that_leave_the_scale_free_have_no_selected_covariance() {
+    use crate::PoseVariables;
+    let fixture = fixture(4, 24, 4);
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let query = |topology: SparseTopology<'_>, gauge, cameras: &[usize]| {
+        let mut workspace = SparseWorkspace::try_new(topology, SparseWorkspaceOptions::default())
+            .expect("the fixture topology is valid");
+        selected_marginal_covariances_ba_multi_view_sparse(
+            &fixture.poses,
+            &fixture.points,
+            measurements,
+            gauge,
+            cameras,
+            &[7, 13],
+            &mut workspace,
+            Loss::L2,
+            NoiseModel::Unit,
+        )
+    };
+    let masked = |masks, gauge| {
+        SparseTopology::calibrated_with_pose_masks(fixture.poses.len(), measurements, gauge, masks)
+    };
+    let (fixed, free) = (PoseVariables::FIXED, PoseVariables::FREE);
+    let anchor_only = [fixed, free, free, free];
+
+    assert_eq!(
+        query(
+            masked(&anchor_only, ScaleGauge::Free),
+            ScaleGauge::Free,
+            &[2, 3]
+        ),
+        Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite)
+    );
+
+    let baseline = ScaleGauge::FixedBaseline { camera: 1 };
+    let with_baseline = query(masked(&anchor_only, baseline), baseline, &[2, 3])
+        .expect("a fixed baseline fixes the scale");
+    let uniform = query(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, baseline),
+        baseline,
+        &[2, 3],
+    )
+    .expect("the uniform chart with a fixed baseline is full rank");
+    for (masked, uniform) in with_baseline.cameras.iter().zip(&uniform.cameras) {
+        for (masked, uniform) in masked
+            .matrix
+            .iter()
+            .flatten()
+            .zip(uniform.matrix.iter().flatten())
+        {
+            assert_close(*masked, *uniform, 1e-9);
+        }
+    }
+    for (masked, uniform) in with_baseline.points.iter().zip(&uniform.points) {
+        for (masked, uniform) in masked
+            .matrix
+            .iter()
+            .flatten()
+            .zip(uniform.matrix.iter().flatten())
+        {
+            assert_close(*masked, *uniform, 1e-9);
+        }
+    }
+
+    let two_held = [fixed, free, free, fixed];
+    let held = query(
+        masked(&two_held, ScaleGauge::Free),
+        ScaleGauge::Free,
+        &[1, 2],
+    )
+    .expect("a second held pose fixes the scale");
+    let largest_variance = held
+        .cameras
+        .iter()
+        .flat_map(|marginal| (0..6).map(|axis| marginal.matrix[axis][axis]))
+        .chain(
+            held.points
+                .iter()
+                .flat_map(|marginal| (0..3).map(|axis| marginal.matrix[axis][axis])),
+        )
+        .fold(0.0, f64::max);
+    assert!(largest_variance < 1e3, "{largest_variance:e}");
 }
 
 fn assert_close(actual: f64, expected: f64, relative_tolerance: f64) {

@@ -11,9 +11,10 @@ use super::super::RelativePose;
 ///
 /// Each slice is either empty (no blocks fixed) or has exactly the number of
 /// corresponding blocks in the problem. `true` removes the whole block from
-/// the optimization. Camera pose 0 is always fixed, independently of this
-/// mask. Intrinsic blocks mean cameras for per-view calibration and groups for
-/// grouped calibration.
+/// the optimization. Under the uniform pose charts camera pose 0 is always
+/// fixed, independently of this mask; explicit per-camera pose masks fix no
+/// camera implicitly. Intrinsic blocks mean cameras for per-view calibration
+/// and groups for grouped calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FixedVariableBlocks<'a> {
     /// Fixed six-dimensional camera-pose blocks.

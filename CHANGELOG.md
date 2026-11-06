@@ -9,7 +9,8 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 ## [Unreleased]
 
 Bundle adjustment changes after 0.1.0: self-calibration accepts more problems, and the linear
-solver choice no longer depends on the thread count.
+solver choice no longer depends on the thread count. A rank-deficient solve names the poses its
+deficiency lies on.
 
 ### Added
 
@@ -27,9 +28,13 @@ solver choice no longer depends on the thread count.
 
 #### `openmvg-ba`
 
-- Self-calibration accepts fixed lenses of every supported model next to the blocks it refines:
-  pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye and
-  spherical. Such problems returned `SolveError::Unsupported`.
+- `SolveReport::rank_deficient_poses` names the poses that the weakest direction of a
+  rank-deficient multi-view solve with fixed intrinsics moves. When the list is short, remove
+  those cameras with the points only they see and solve again.
+- Self-calibration accepts any mixture of pose masks, and fixed lenses of every supported model
+  next to the blocks it refines: pinhole, complete Brown-Conrady (unequal focal lengths, `k3`,
+  tangential distortion), fisheye and spherical. Such problems returned
+  `SolveError::Unsupported`.
 - The native adjuster solves pixel residuals through fixed fisheye and spherical cameras, where
   it returned `SolveError::Unsupported` and asked for angular residuals.
 
@@ -50,6 +55,8 @@ solver choice no longer depends on the thread count.
   `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
   every sparse workspace.
+- A fixed camera center or control point closer to the anchor's center than 2⁻²⁰ times the scene
+  depth no longer sets the scale, and a free camera that close no longer holds the baseline.
 - `LinearSolver::Auto` estimates each camera solver's workspace from the problem's topology, and
   an explicit workspace budget counts every worker thread the problem admits, so the same budget
   makes the same decision at every thread count. A budget that only just fit can now get another
@@ -99,15 +106,28 @@ solver choice no longer depends on the thread count.
 
 #### `openmvg-ba`
 
+- Under `Gauge::Free`, a problem whose held camera centers all lie on one line, with no held
+  rotation, returns `SolveError::Unsupported` instead of a `Degenerate` solve. Hold a rotation,
+  or a center off the line.
 - A multi-view solve whose cost reductions are lost in the rounding of the measurements, such as
   one that starts at the minimum of exact data, ends `Converged` instead of `Stalled`, which
   `Solution::audit_for_commit` refused.
+- The rank certificate no longer reports full rank on a camera system with an exact null
+  direction, such as a camera that sees too few points for its free intrinsics: such
+  self-calibrating solves, and calibrated ones with the iterative solver, end `Degenerate` with
+  `Observability::RankDeficient`, whatever the units of the scene.
+- Self-calibration takes fixed world points as a solve with fixed intrinsics does: a control point
+  that one view sees, or one that no view sees, keeps its value, where such problems failed with
+  `SolveError::Numerical`.
 - `Solution` measures a pixel residual through a spherical camera the shorter way around the
   image, where a prediction and a measurement a pixel apart across its left and right edges
   counted almost a full image width.
 - With the iterative operator that recomputes its point terms on several threads, a
   conjugate-gradient step that misses its tolerance falls back to an exact step instead of being
   rejected.
+- With `unstable-internals`, the selected sparse covariance returns
+  `SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite` when its information leaves
+  a direction free, where it returned huge variances along it.
 
 ## [0.1.0] - 2026-10-24
 

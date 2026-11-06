@@ -12,21 +12,20 @@ use crate::numerics::refine::RefinementError;
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::{NoiseModel, RefinementStatus};
 
-/// Uniform Jacobian dispatch chart for camera poses.
+/// Which coordinates of every camera pose a solve refines.
 ///
-/// Uniform workspace constructors explicitly anchor camera zero and select
-/// one specialized Jacobian/retraction kernel for the complete solve. The
-/// per-camera-mask constructor can enable camera zero and restrict individual
-/// rotation/center coordinates within this chart; its exact masks are available
-/// through the workspace's `camera_pose_masks` getter. Poses selected through
-/// [`FixedVariableBlocks`](super::FixedVariableBlocks) remain fixed.
+/// The uniform workspace constructors hold camera 0 as the world anchor and use one Jacobian and
+/// retraction for every camera of the solve. The per-camera-mask constructor can also free
+/// camera 0 and hold individual rotation or center coordinates; the workspace's
+/// `camera_pose_masks` getter returns those masks. Poses that
+/// [`FixedVariableBlocks`](super::FixedVariableBlocks) fixes stay fixed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CameraPoseVariables {
-    /// Optimize the ordinary six-dimensional `SE(3)` pose blocks.
+    /// Refine the rotation and the translation, six coordinates per pose.
     #[default]
     RotationAndTranslation,
-    /// Keep every rotation bit-exact and optimize only camera translations.
+    /// Keep every rotation bit-exact and refine only the translations.
     TranslationOnly,
 }
 
@@ -254,8 +253,8 @@ impl<'a> CalibratedBundleAdjustmentProblem<'a> {
 
 /// Residual evidence for one point-major observation.
 ///
-/// The residual is always in the measurement model's native tangent units:
-/// pixels for pinhole measurements and radians for angular measurements.
+/// The residual is in the units of the measurement model: pixels for pixel measurements and
+/// radians for angular measurements.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg(feature = "unstable-internals")]
@@ -268,9 +267,9 @@ pub struct MultiViewObservationResidual {
 
 /// Observation-only quality evidence for one 3D point track.
 ///
-/// Conditioning uses the same analytic projection Jacobian, whitening, and
-/// robust IRLS weight as bundle adjustment. Priors are excluded
-/// so this describes geometric track support rather than external constraints.
+/// Conditioning uses the same analytic projection Jacobian, whitening, and robust IRLS weight as
+/// bundle adjustment. Priors are excluded, so the diagnostics describe what the observations
+/// alone determine.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(feature = "unstable-internals")]
@@ -366,9 +365,8 @@ pub struct MultiViewTrackLifecycleSummary {
 
 /// Result and numerical evidence for one independently triangulated track.
 ///
-/// The point is returned as a candidate; triangulation never mutates the
-/// caller's map. This lets an SfM front end apply lifecycle, cheirality, and
-/// application-specific acceptance policy outside the optimizer core.
+/// The point is returned as a candidate; triangulation never changes the caller's map, which
+/// leaves track lifecycle, cheirality and acceptance to the caller.
 #[must_use = "inspect status and conditioning before inserting the point"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -376,7 +374,7 @@ pub struct MultiViewTrackLifecycleSummary {
 pub struct MultiViewTriangulationReport {
     /// Candidate point in the world frame.
     pub point: [f64; 3],
-    /// Explicit convergence or degeneracy status.
+    /// Convergence or degeneracy status.
     pub status: RefinementStatus,
     /// Number of retained observations used by the track.
     pub observation_count: usize,
@@ -400,11 +398,11 @@ pub struct MultiViewTriangulationReport {
 
 #[cfg(feature = "unstable-internals")]
 impl MultiViewTriangulationReport {
-    /// Return whether this candidate has enough finite, conditioned,
-    /// non-increasing numerical evidence for an SfM owner to consider it.
+    /// Whether this candidate's status, finite values, point conditioning and non-increasing cost
+    /// make it worth considering.
     ///
-    /// This remains a numerical test rather than an insertion:
-    /// cheirality, track identity, and map mutation stay caller-owned.
+    /// The test is numerical only: cheirality, track identity, and map edits stay with the
+    /// caller.
     #[cfg(feature = "unstable-internals")]
     pub fn is_usable_proposal(&self) -> bool {
         let status_usable = match self.status {

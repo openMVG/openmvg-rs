@@ -222,6 +222,12 @@ impl SparseCholesky {
         self.factored
     }
 
+    /// Forget the last factorization, as a failed [`Self::factor`] does: solves and inverse
+    /// blocks fail until the next successful one.
+    pub fn discard_factor(&mut self) {
+        self.factored = false;
+    }
+
     /// Overwrite `right_hand_sides`, column-major columns of the pattern's dimension, with the
     /// solution of the last successful factorization.
     ///

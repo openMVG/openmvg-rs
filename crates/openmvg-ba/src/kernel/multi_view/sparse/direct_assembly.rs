@@ -354,11 +354,6 @@ pub(super) struct DirectSchurAssemblyWorkspace {
 
 impl DirectSchurAssemblyWorkspace {
     #[cfg(feature = "parallel")]
-    pub(super) fn install_parallel<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
-        self.pool.install(operation)
-    }
-
-    #[cfg(feature = "parallel")]
     pub(super) fn thread_pool(&self) -> &std::sync::Arc<rayon::ThreadPool> {
         &self.pool
     }

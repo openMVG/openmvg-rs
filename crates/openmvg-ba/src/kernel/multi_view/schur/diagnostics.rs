@@ -68,9 +68,8 @@ pub(in crate::kernel::multi_view) fn diagnostics_with_expected_nullity(
         pose_rank: rank,
         expected_gauge_nullity,
         observable_camera_hessian_reciprocal_condition_number: rcond,
-        // Point-block conditioning is accumulated even when the assembled
-        // camera system is invalid; those weak blocks are often the reason it
-        // failed. Keep that evidence assessed instead of masking degeneracy.
+        // Point-block conditioning is accumulated even when the assembled camera system is
+        // invalid, because weak blocks are often why it failed: report it as assessed.
         point_rank_assessed: true,
         weak_point_count: assembly.weak_point_count,
         minimum_point_hessian_reciprocal_condition_number: assembly.minimum_point_rcond,

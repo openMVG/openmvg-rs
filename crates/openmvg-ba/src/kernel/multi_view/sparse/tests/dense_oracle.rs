@@ -38,7 +38,10 @@ use crate::kernel::multi_view::model::transform;
 use crate::kernel::multi_view::self_calibration::{
     RadialCamera, SelfCalibratingMeasurements, radial_model,
 };
-use crate::kernel::multi_view::{AngularObservation, CameraPoseVariables, PixelObservation};
+use crate::kernel::multi_view::{
+    AngularObservation, BundleAdjustmentBlock, CameraPoseVariables, MultiViewBundleAdjustmentError,
+    PixelObservation,
+};
 use crate::numerics::manifold;
 use api::SparsePointBackSubstitution;
 use nalgebra::{DMatrix, DVector};
@@ -1132,7 +1135,8 @@ impl Scene {
     }
 
     /// Grouped radial problems over gauges, fixed blocks, priors, per-observation noise,
-    /// partially free intrinsics, structure only and a group seen through a fixed camera.
+    /// partially free intrinsics, structure only, a group seen through a fixed camera, and pose
+    /// masks.
     fn radial_problems(&self) -> Vec<Problem<'_>> {
         let measurements = SelfCalibratingMeasurements::new(&self.centered, &self.offsets);
         let mixed = SelfCalibratingMeasurements::new(&self.mixed, &self.offsets)
@@ -1193,6 +1197,35 @@ impl Scene {
                 priors: self.priors(true),
                 noise: NoiseModel::PerObservation {
                     standard_deviations: &self.pixel_sigmas,
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, pose masks, fixed points, priors",
+                poses: Poses::Masks(&self.masks),
+                fixed: FixedVariableBlocks {
+                    points: &self.fixed_points,
+                    ..FixedVariableBlocks::NONE
+                },
+                priors: self.priors(true),
+                ..grouped
+            },
+            Problem {
+                name: "grouped, pose masks, partially free intrinsics, fixed baseline on a translation-only camera",
+                poses: Poses::Masks(&self.masks),
+                gauge: ScaleGauge::FixedBaseline { camera: 3 },
+                fixed: FixedVariableBlocks {
+                    intrinsic_dimensions: &[1, 2, 3],
+                    ..FixedVariableBlocks::NONE
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, translation masks, fixed points",
+                poses: Poses::Masks(&self.translation_masks),
+                fixed: FixedVariableBlocks {
+                    points: &self.fixed_points,
+                    ..FixedVariableBlocks::NONE
                 },
                 ..grouped
             },
@@ -1310,24 +1343,31 @@ fn first_iteration_with_iterative_damping(
             )
         }
         Measurements::Radial(measurements, camera_to_group) => {
-            let mut workspace = match solve {
-                Solve::Direct(assembly) => SparseWorkspace::try_new(
-                    SparseTopology::grouped(cameras, groups, camera_to_group, measurements, gauge)
-                        .with_fixed_blocks(fixed),
-                    SparseWorkspaceOptions::direct_with_assembly(
-                        SparsePointBackSubstitution::Cached,
-                        assembly,
-                    ),
+            let workspace_options = match solve {
+                Solve::Direct(assembly) => SparseWorkspaceOptions::direct_with_assembly(
+                    SparsePointBackSubstitution::Cached,
+                    assembly,
                 ),
                 Solve::DirectRecomputingPoints => unreachable!("calibrated only"),
-                Solve::Iterative(matvec) => SparseWorkspace::try_new(
+                Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+            };
+            let topology = match problem.poses {
+                Poses::Uniform(_) => {
                     SparseTopology::grouped(cameras, groups, camera_to_group, measurements, gauge)
-                        .with_fixed_blocks(fixed),
-                    SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+                }
+                Poses::Masks(masks) => SparseTopology::grouped_with_pose_masks(
+                    cameras,
+                    groups,
+                    camera_to_group,
+                    measurements,
+                    gauge,
+                    masks,
                 ),
-            }
-            .map(damped)
-            .expect("the scene topology is valid");
+            };
+            let mut workspace =
+                SparseWorkspace::try_new(topology.with_fixed_blocks(fixed), workspace_options)
+                    .map(damped)
+                    .expect("the scene topology is valid");
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 poses,
                 points,
@@ -1727,4 +1767,362 @@ fn a_held_point_prediction_matches_finite_differences() {
         relative(energy, curvature) < 1e-6,
         "{energy:e} vs {curvature:e}"
     );
+}
+
+/// The inverse of the oracle's information `JᵀJ + damping · diag(JᵀJ)` at `state`, in the units of
+/// the uncertainty the covariance queries report: weights normalized to one at a zero residual.
+fn dense_covariance(problem: Problem<'_>, state: &State, damping: f64) -> DMatrix<f64> {
+    let (_, _, jacobian) = evaluate(problem, state, true);
+    let jacobian = jacobian.expect("requested");
+    let information = jacobian.transpose() * &jacobian;
+    let damped = &information + DMatrix::from_diagonal(&(damping * information.diagonal()));
+    let zero_weight = problem.loss.sqrt_weight(0.0);
+    damped
+        .cholesky()
+        .expect("the fixture's information is positive definite")
+        .inverse()
+        * (zero_weight * zero_weight)
+}
+
+/// Every entry of the `dimension`-square `sparse` block within `tolerance` of the dense block at
+/// `column`, relative to the geometric mean of the two variances it couples.
+fn assert_block_matches<const N: usize>(
+    sparse: &[[f64; N]; N],
+    dense: &DMatrix<f64>,
+    column: usize,
+    dimension: usize,
+    tolerance: f64,
+    what: &str,
+) {
+    for row in 0..dimension {
+        for entry in 0..dimension {
+            let expected = dense[(column + row, column + entry)];
+            let scale = (dense[(column + row, column + row)]
+                * dense[(column + entry, column + entry)])
+                .sqrt();
+            let difference = (sparse[row][entry] - expected).abs();
+            assert!(
+                difference <= tolerance * scale,
+                "{what} ({row}, {entry}): {} vs {expected}",
+                sparse[row][entry]
+            );
+        }
+    }
+}
+
+/// Under explicit pose masks, with rotation-only and translation-only cameras, the anchor held by
+/// its mask and no implicit camera 0, the intrinsic marginals certification reads are the
+/// intrinsic blocks of the inverse of the full damped information, from direct and retained
+/// workspaces alike.
+#[test]
+fn masked_intrinsic_marginals_match_the_dense_information() {
+    let scene = scene();
+    let measurements = SelfCalibratingMeasurements::new(&scene.centered, &scene.offsets);
+    let problems = scene.radial_problems();
+    let masked = problems
+        .iter()
+        .filter(|problem| matches!(problem.poses, Poses::Masks(_)))
+        .map(|&problem| Problem {
+            priors: BundleAdjustmentPriors::NONE,
+            ..problem
+        });
+    let state = &scene.initial;
+    let mut compared = 0;
+    for problem in masked {
+        let Poses::Masks(masks) = problem.poses else {
+            unreachable!("filtered")
+        };
+        let dense = dense_covariance(problem, state, 1e-12);
+        let columns = problem.columns(state);
+        let options = [
+            SparseWorkspaceOptions::direct(),
+            SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+        ];
+        for options in options {
+            let mut workspace = SparseWorkspace::try_new(
+                SparseTopology::grouped_with_pose_masks(
+                    state.poses.len(),
+                    state.intrinsics.len(),
+                    &CAMERA_TO_GROUP,
+                    measurements,
+                    problem.gauge,
+                    masks,
+                )
+                .with_fixed_blocks(problem.fixed),
+                options,
+            )
+            .expect("the scene topology is valid");
+            let marginals = intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
+                &state.poses,
+                &state.points,
+                &state.intrinsics,
+                &[true; 3],
+                &CAMERA_TO_GROUP,
+                measurements,
+                problem.gauge,
+                problem.fixed,
+                &mut workspace,
+                problem.loss,
+                problem.noise,
+            )
+            .expect("the masked information factors");
+            assert_eq!(marginals.len(), 3);
+            for marginal in &marginals {
+                let column = columns.intrinsics[marginal.group].expect("every group is free");
+                assert_eq!(
+                    marginal.dimension,
+                    problem.fixed.intrinsic_dimension(marginal.group)
+                );
+                let what = format!(
+                    "{}, {:?}, group {}",
+                    problem.name, problem.loss, marginal.group
+                );
+                assert_block_matches(
+                    &marginal.matrix,
+                    &dense,
+                    column,
+                    marginal.dimension,
+                    1e-7,
+                    &what,
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert_eq!(compared, 3 * 2 * 2 * 3);
+}
+
+/// Selected covariance on explicit pose masks: the six-coordinate marginal of a camera whose mask
+/// frees its whole pose and the marginal of a point, with priors, match the inverse of the full
+/// information; a camera that frees only part of its pose has no such marginal, and a pose prior
+/// may target only a camera that frees its whole pose, as in the solve.
+#[test]
+fn masked_selected_covariance_matches_the_dense_information() {
+    let scene = scene();
+    let calibrated = scene.calibrated_initial();
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &scene.pixels,
+        point_offsets: &scene.offsets,
+        cameras: &scene.cameras,
+    };
+    let masked = scene
+        .calibrated_problems()
+        .into_iter()
+        .filter(|problem| {
+            matches!(problem.poses, Poses::Masks(masks) if masks[1] == PoseVariables::FREE)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(masked.len(), 6);
+    let free_cameras = [6, 1, 4];
+    let points = [7, 13, 2];
+    for problem in masked {
+        let Poses::Masks(masks) = problem.poses else {
+            unreachable!("filtered")
+        };
+        // Each problem's own pixels: the scene's pinhole pixels, or its fisheye and spherical ones.
+        let Measurements::Calibrated(measurements) = problem.measurements else {
+            unreachable!("masked problems are calibrated")
+        };
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(
+                calibrated.poses.len(),
+                measurements,
+                problem.gauge,
+                masks,
+            )
+            .with_fixed_blocks(problem.fixed),
+            SparseWorkspaceOptions::default(),
+        )
+        .expect("the scene topology is valid");
+        let selected = |cameras: &[usize], workspace: &mut SparseWorkspace| {
+            selected_marginal_covariances_ba_multi_view_sparse_with_factors(
+                &calibrated.poses,
+                &calibrated.points,
+                measurements,
+                problem.gauge,
+                problem.fixed,
+                problem.priors,
+                cameras,
+                &points,
+                workspace,
+                problem.loss,
+                problem.noise,
+            )
+        };
+        let covariance =
+            selected(&free_cameras, &mut workspace).expect("the masked information factors");
+        let dense = dense_covariance(problem, &calibrated, 0.0);
+        let columns = problem.columns(&calibrated);
+        let (name, loss) = (problem.name, problem.loss);
+        for marginal in &covariance.cameras {
+            let column = columns.poses[marginal.camera].expect("a free camera");
+            let what = format!("{name}, {loss:?}, camera {}", marginal.camera);
+            assert_block_matches(&marginal.matrix, &dense, column, 6, 1e-7, &what);
+        }
+        for marginal in &covariance.points {
+            let column = columns.points[marginal.point].expect("a free point");
+            let what = format!("{name}, {loss:?}, point {}", marginal.point);
+            assert_block_matches(&marginal.matrix, &dense, column, 3, 1e-7, &what);
+        }
+        // Camera 2 frees only its rotation, camera 3 only its translation, camera 0 nothing.
+        for (camera, expected) in [
+            (
+                2,
+                SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks,
+            ),
+            (
+                3,
+                SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks,
+            ),
+            (
+                0,
+                SparseBundleAdjustmentCovarianceError::SelectedCameraFixed { camera: 0 },
+            ),
+        ] {
+            assert_eq!(selected(&[camera], &mut workspace), Err(expected));
+        }
+    }
+    // A prior on the rotation-only camera 2 has no chart to act in.
+    let problem = scene
+        .calibrated_problems()
+        .into_iter()
+        .find(|problem| problem.name == "pixel, pose masks, fixed points, priors")
+        .expect("listed");
+    let Poses::Masks(masks) = problem.poses else {
+        unreachable!("a masked problem")
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_masks(
+            calibrated.poses.len(),
+            measurements,
+            problem.gauge,
+            masks,
+        )
+        .with_fixed_blocks(problem.fixed),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the scene topology is valid");
+    let prior = [PosePrior {
+        camera: 2,
+        ..scene.pose_priors[0]
+    }];
+    assert_eq!(
+        selected_marginal_covariances_ba_multi_view_sparse_with_factors(
+            &calibrated.poses,
+            &calibrated.points,
+            measurements,
+            problem.gauge,
+            problem.fixed,
+            BundleAdjustmentPriors {
+                poses: &prior,
+                ..BundleAdjustmentPriors::NONE
+            },
+            &[1],
+            &[],
+            &mut workspace,
+            problem.loss,
+            problem.noise,
+        ),
+        Err(SparseBundleAdjustmentCovarianceError::Problem(
+            MultiViewBundleAdjustmentError::InvalidPriorTarget {
+                block: BundleAdjustmentBlock::WorldToCameraPose,
+                index: 2,
+            }
+        ))
+    );
+}
+
+/// A masked self-calibrating solve certifies its rank from its chart: its expected nullity is
+/// zero. With the anchor held by its mask, a baseline or the held centers of the rotation-only
+/// cameras set the scale and the solve certifies full rank; masks that hold no center but the
+/// anchor's leave the scale free, a null direction the certificate reports.
+#[test]
+fn masked_self_calibration_certifies_its_rank_from_the_chart() {
+    let scene = scene();
+    let measurements = SelfCalibratingMeasurements::new(&scene.centered, &scene.offsets);
+    let no_held_center: Vec<_> = scene
+        .masks
+        .iter()
+        .map(|&mask| {
+            if mask.rotation() {
+                PoseVariables::FREE
+            } else {
+                mask
+            }
+        })
+        .collect();
+    for (masks, gauge, expected) in [
+        (
+            &scene.masks,
+            ScaleGauge::FixedBaseline { camera: 3 },
+            SparseCameraRankAssessment::FullRank,
+        ),
+        (
+            &scene.masks,
+            ScaleGauge::Free,
+            SparseCameraRankAssessment::FullRank,
+        ),
+        (
+            &no_held_center,
+            ScaleGauge::Free,
+            SparseCameraRankAssessment::RankDeficientOrIndefinite,
+        ),
+    ] {
+        let mut state = scene.initial.clone();
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::grouped_with_pose_masks(
+                state.poses.len(),
+                state.intrinsics.len(),
+                &CAMERA_TO_GROUP,
+                measurements,
+                gauge,
+                masks,
+            ),
+            SparseWorkspaceOptions::direct(),
+        )
+        .expect("the scene topology is valid");
+        let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+            &mut state.poses,
+            &mut state.points,
+            &mut state.intrinsics,
+            &CAMERA_TO_GROUP,
+            measurements,
+            gauge,
+            FixedVariableBlocks::NONE,
+            BundleAdjustmentPriors::NONE,
+            &mut workspace,
+            Options::l2(30),
+            NoiseModel::Unit,
+        )
+        .expect("the scene is a valid problem");
+        assert!(report.final_cost < 0.5 * report.initial_cost, "{report:#?}");
+        assert_eq!(
+            report.diagnostics.pose_rank, expected,
+            "{gauge:?}, {masks:?}"
+        );
+        // Held coordinates stay: the anchor and the rotations of the translation-only cameras
+        // keep their bits, the centers of the rotation-only ones their place.
+        let center = |pose: &RelativePose| {
+            let rotation = transpose(&pose.rotation);
+            rotate(&rotation, &pose.translation)
+        };
+        assert_eq!(state.poses[0], scene.initial.poses[0]);
+        for (camera, mask) in masks.iter().enumerate() {
+            if !mask.rotation() {
+                assert_eq!(
+                    state.poses[camera].rotation,
+                    scene.initial.poses[camera].rotation
+                );
+            }
+            if !mask.translation() && mask.rotation() {
+                let (moved, start) = (
+                    center(&state.poses[camera]),
+                    center(&scene.initial.poses[camera]),
+                );
+                for axis in 0..3 {
+                    assert!((moved[axis] - start[axis]).abs() <= 1e-12 * (1.0 + start[axis].abs()));
+                }
+            }
+        }
+    }
 }

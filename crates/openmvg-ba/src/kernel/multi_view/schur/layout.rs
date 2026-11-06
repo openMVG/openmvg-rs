@@ -26,7 +26,7 @@ pub(in crate::kernel::multi_view) struct VariableLayout<'a> {
 }
 
 impl<'a> VariableLayout<'a> {
-    #[cfg(any(all(feature = "faer", feature = "unstable-internals"), test))]
+    #[cfg(test)]
     pub const fn calibrated(offsets: &'a [usize], dimensions: &'a [usize]) -> Self {
         Self {
             offsets,

@@ -103,13 +103,12 @@
 //! at most `relative_cost` times the cost, or a cost at the rounding level of
 //! the measurements.
 //!
-//! The sparse path runs this loop once for calibrated and self-calibrating
-//! problems: a calibrated problem is a self-calibrating one with no intrinsic
-//! block. The numerical differences the two kinds keep are named in one place
-//! beside the driver, with the ones they keep elsewhere: each kind's layout,
-//! execution estimates and rank certificate, the point work its shards
-//! balance, and where it checks its fixed blocks. Its input checks run in one
-//! documented order.
+//! The sparse path runs one loop for calibrated and self-calibrating problems:
+//! a calibrated problem is a self-calibrating one with no intrinsic block. They
+//! differ in their variable layout, their execution estimates and the point work
+//! their shards balance. Both certify the final rank by one test: the undamped
+//! reduced system, scaled to a unit diagonal, must factor after a shift of
+//! `64 ε D R`, with `R` its largest absolute row sum, an upper bound on `λmax`.
 //!
 //! The retained solver applies `S x = U x − Σᵢ Wᵢ V̂ᵢ⁻¹ Wᵢᵀ x` point by point,
 //! from cached `V̂ᵢ⁻¹ Wᵢᵀ` rows (`f64` or `f32`) or rows recomputed per

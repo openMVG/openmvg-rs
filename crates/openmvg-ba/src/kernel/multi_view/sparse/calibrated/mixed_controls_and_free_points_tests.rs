@@ -323,8 +323,8 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
             };
             let masks_before = workspace.camera_pose_masks().to_vec();
             let information_before = workspace.core.values.clone();
-            // This valid truth state has camera zero at identity, so the old
-            // legacy validation would reach the partial-camera selection.
+            // Camera zero is at identity in this valid state, so the anchor check passes and
+            // only the partial pose masks can refuse the selection.
             let covariance = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
                 &truth_poses,
                 &truth_points,

@@ -7,7 +7,6 @@ use super::api::{
     RetainedCrossPrecision, SparseBundleAdjustmentError, SparseExecutionBackend,
     SparseExecutionDecision, SparseExecutionReason, SparseWorkspaceMemoryBudget,
 };
-use super::workspace::dense_rank_diagnostic_len;
 
 // Account conservatively for CSC values, symbolic-fill-dependent LLT values,
 // and reusable factor/solve scratch without materializing a rejected pattern.
@@ -100,21 +99,13 @@ pub(super) fn estimated_point_cache_bytes(
 /// would cost the memory the budget protects.
 pub(super) fn estimated_direct_bytes(
     reduced_nonzero_count: usize,
-    reduced_dimension: usize,
     point_cache_bytes: usize,
     direct_assembly_bytes: usize,
-    dense_rank_diagnostics: bool,
 ) -> usize {
     let numeric = reduced_nonzero_count
         .saturating_mul(std::mem::size_of::<f64>())
         .saturating_mul(DIRECT_NUMERIC_ESTIMATE_MULTIPLIER);
-    let dense_rank = if dense_rank_diagnostics {
-        dense_rank_diagnostic_len(reduced_dimension).saturating_mul(std::mem::size_of::<f64>())
-    } else {
-        0
-    };
     numeric
-        .saturating_add(dense_rank)
         .saturating_add(point_cache_bytes)
         .saturating_add(direct_assembly_bytes)
 }

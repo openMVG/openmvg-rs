@@ -689,17 +689,21 @@ pub enum SparseCameraSolveQuality {
     /// Every camera step passed to nonlinear acceptance used exact LLT, or no
     /// camera step was produced.
     Direct,
-    /// Every used iterative Schur step met the internal residual bound.
+    /// Every camera step was a PCG solve within its residual bound.
     ResidualBoundedIterativeSchur,
-    /// At least one iterative Schur attempt was replaced by exact LLT.
+    /// At least one PCG attempt was replaced by exact LLT.
     IterativeSchurWithDirectFallback,
 }
 
-/// Coarse final rank evidence from dense spectral diagnostics at small scale
-/// or sparse factorization at larger scale.
+/// Final rank evidence of the reduced camera system.
+///
+/// The evidence is an inertia test. The undamped system, scaled to a unit diagonal, is factored
+/// after a downward shift of 64·ε·D·R, with `R` its largest absolute row sum, an upper bound on
+/// its largest eigenvalue, so it counts as full rank only when every eigenvalue exceeds that
+/// cutoff: an exact null direction is reported whatever the rounding of the factorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseCameraRankAssessment {
-    /// Exact camera-rank diagnostics were explicitly disabled.
+    /// The certificate did not run: [`IterativeSchurOptions`] disabled it.
     NotAssessed,
     /// The fixed-gauge reduced camera system is numerically full rank.
     FullRank,
@@ -710,7 +714,7 @@ pub enum SparseCameraRankAssessment {
     RankDeficientOrIndefinite,
 }
 
-/// Final structural and numerical evidence from sparse BA.
+/// Final structural and numerical evidence of a sparse solve.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SparseBundleAdjustmentDiagnostics {
@@ -851,7 +855,6 @@ pub struct SparseBundleAdjustmentReport {
     pub retained_inner_iterations: usize,
     /// Largest finite relative camera residual among completed attempts, in the
     /// solve's stop measure.
-    ///
     pub maximum_retained_relative_residual: Option<f64>,
     /// Relative camera residual, in the solve's stop measure, that confirmed
     /// outer step or cost convergence, if iterative Schur supplied the
@@ -861,8 +864,7 @@ pub struct SparseBundleAdjustmentReport {
     pub maximum_rejected_iterative_relative_residual: Option<f64>,
     /// Final sparse rank and point-block evidence.
     pub diagnostics: SparseBundleAdjustmentDiagnostics,
-    /// Immutable backend, memory, and worker decision captured by the
-    /// topology-specific workspace.
+    /// The workspace's backend, memory and worker decision.
     pub execution_decision: SparseExecutionDecision,
     /// Solver-specific storage reserved after the solve completes.
     ///
@@ -914,6 +916,17 @@ impl PartialEq for SparseBundleAdjustmentReport {
 }
 
 impl SparseBundleAdjustmentReport {
+    /// This solve's report with the work of the `earlier` solves added: their iterations, accepted
+    /// and rejected steps, and rejection reasons. Everything else, the state metrics, the status
+    /// and the certificate, stays this solve's.
+    pub(crate) fn with_earlier_work(mut self, earlier: &Self) -> Self {
+        self.iteration_count += earlier.iteration_count;
+        self.accepted_step_count += earlier.accepted_step_count;
+        self.rejected_step_count += earlier.rejected_step_count;
+        self.step_rejections = self.step_rejections.plus(earlier.step_rejections);
+        self
+    }
+
     /// Retained iterative camera steps passed to nonlinear acceptance testing.
     #[cfg(feature = "unstable-internals")]
     pub const fn retained_camera_steps(&self) -> usize {

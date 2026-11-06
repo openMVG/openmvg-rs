@@ -50,7 +50,10 @@ use two_view::{can_use_two_view, solve_two_view};
 /// (control points) can set the reference frame without a fixed pose. What nothing fixes, it holds
 /// at its starting value, as [`Gauge`](crate::Gauge) explains, so the camera system it reports on
 /// is fully determined: a well-observed scene reports
-/// [`Observability::FullRank`](crate::Observability::FullRank) even with every pose free.
+/// [`Observability::FullRank`](crate::Observability::FullRank) even with every pose free. A
+/// fixed center or control point closer to the anchor's center than 2⁻²⁰ times the scene depth
+/// (the typical camera-to-point distance) fixes no scale, and a free camera that close cannot
+/// hold the baseline.
 ///
 /// The solver *quarantines* the points it cannot place and leaves them at their input
 /// position; the crate documentation's [weak and quarantined points](crate#weak-and-quarantined-points)
@@ -110,10 +113,10 @@ use two_view::{can_use_two_view, solve_two_view};
 /// |---|---|
 /// | Bundle adjustment in pixels with fixed intrinsics | Pinhole and complete Brown-Conrady calibration, including unequal focal lengths, `k3` and tangential distortion; fisheye cameras beyond 90 degrees, to the end of their polynomial's increasing branch; spherical cameras in every direction but the poles, with the horizontal pixel offset taken the shorter way around the image |
 /// | Shared physical poses with fixed intrinsics | Observations that share one pose may select different supported lens groups |
-/// | Intrinsic refinement | Pixel residuals; full-pose or fixed cameras; refined groups of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
+/// | Intrinsic refinement | Pixel residuals; any pose masks; refined groups of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
 /// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical groups next to refined radial groups; one group per observed pose |
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
-/// | Pose masks with fixed intrinsics | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture; a held translation holds the world camera center |
+/// | Pose masks | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture, with fixed or refined intrinsics; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
 ///
 /// Self-calibration needs each observed pose to use one intrinsic group; several variable lens
@@ -180,10 +183,11 @@ impl NativeBundleAdjuster {
     }
 
     /// Check, on a subset of the tracks, that the observations determine every camera of a
-    /// problem whose poses only move their centers, before solving it.
+    /// problem with fixed intrinsics whose poses only move their centers, before solving it.
     ///
-    /// `openmvg-sfm` runs it before such bundle adjustments; other problems report
-    /// [`NativePreflightStatus::Proceed`] without a check. Not part of the documented API.
+    /// `openmvg-sfm` runs it before such bundle adjustments; other problems, self-calibrating ones
+    /// included, report [`NativePreflightStatus::Proceed`] without a check and rely on the solve's
+    /// own rank assessment. Not part of the documented API.
     #[doc(hidden)]
     pub fn preflight(
         &self,
@@ -191,7 +195,8 @@ impl NativeBundleAdjuster {
         config: &SolveConfig,
     ) -> Result<NativePreflight, SolveError> {
         config.validate()?;
-        if common_pose_variables(problem).ok() != Some(CameraPoseVariables::TranslationOnly)
+        if has_free_intrinsics(problem)
+            || common_pose_variables(problem).ok() != Some(CameraPoseVariables::TranslationOnly)
             || matches!(problem.residual_space(), ResidualSpace::Angular)
             || problem.points().iter().any(|point| point.is_fixed())
         {
@@ -463,15 +468,24 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
     } else {
         None
     };
+    let mut rank_deficient_poses: Vec<usize> = workspace
+        .rank_deficient_cameras()
+        .iter()
+        .filter_map(|&camera| lowered.camera_source_order.get(camera).copied())
+        .collect();
+    rank_deficient_poses.sort_unstable();
     raise(
         problem,
         &lowered,
         &report,
         observability,
-        None,
         unobserved_free_intrinsics(problem),
     )
-    .map(|solution| solution.canonicalize_roundoff_non_descent(problem))
+    .map(|solution| {
+        solution
+            .with_rank_deficient_poses(rank_deficient_poses)
+            .canonicalize_roundoff_non_descent(problem)
+    })
 }
 
 /// Whether a fixed camera of `cameras` is fisheye or spherical, which the fixed-rotation
@@ -490,6 +504,8 @@ pub(super) fn has_free_intrinsics(problem: &BundleProblem) -> bool {
     })
 }
 
+/// The free intrinsic blocks no observation uses, which keep their input values and are reported
+/// as unconstrained.
 pub(super) fn unobserved_free_intrinsics(problem: &BundleProblem) -> Vec<usize> {
     let mut observed = vec![false; problem.intrinsics().len()];
     for observation in problem.observations() {
@@ -533,8 +549,10 @@ pub(super) fn has_repeated_pose_points(problem: &BundleProblem) -> bool {
         .any(|row| !seen.insert((row.pose(), row.point())))
 }
 
-/// The Cartesian fixed-rotation probe is equivalent to the norm chart only when
-/// scene scale is still a symmetry before the gauge constraint is imposed.
+/// Whether the fixed-rotation probe can represent the solve's scale gauge. The probe holds the
+/// baseline in Cartesian coordinates, which matches the solve's distance chart only when scale is
+/// a symmetry before that gauge: under a fixed baseline, no observed held center other than the
+/// anchor's may set it.
 fn can_probe_scale_representative(problem: &BundleProblem) -> bool {
     let crate::Gauge::FixedBaseline { first, .. } = problem.gauge() else {
         return true;

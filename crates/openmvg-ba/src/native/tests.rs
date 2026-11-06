@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::gauge::gauge_plan;
+use super::gauge::{calibrated_gauge_plan, gauge_plan};
 use super::lower::Lowered;
 use super::reporting::certified_observability;
 use super::*;
@@ -18,6 +18,9 @@ use openmvg_core::{
     model::{CameraIntrinsics, WorldToCameraPose},
 };
 
+mod invariance;
+mod rank_certificate;
+
 fn certified_post_solve_probe(dense_observability_escalation: bool) -> NativePreflight {
     NativePreflight {
         status: NativePreflightStatus::Proceed,
@@ -30,16 +33,14 @@ fn certified_post_solve_probe(dense_observability_escalation: bool) -> NativePre
 
 #[test]
 fn certified_fixed_rotation_subset_closes_unassessed_sparse_rank() {
-    let fixed = Gauge::FixedBaseline {
-        first: 0,
-        second: 1,
-        distance: 1.0,
-    };
+    // The probe certifies the system the solve held: a held baseline leaves no scale free, even
+    // under `Gauge::Free`, as the exact assessment of that system finds.
+    let held_baseline = ScaleGauge::FixedBaseline { camera: 1 };
     assert_eq!(
         certified_observability(
             SparseCameraRankAssessment::NotAssessed,
             Some(certified_post_solve_probe(false)),
-            fixed,
+            held_baseline,
         ),
         Observability::FullRank
     );
@@ -47,7 +48,7 @@ fn certified_fixed_rotation_subset_closes_unassessed_sparse_rank() {
         certified_observability(
             SparseCameraRankAssessment::NotAssessed,
             Some(certified_post_solve_probe(false)),
-            Gauge::Free,
+            ScaleGauge::Free,
         ),
         Observability::OnlyExpectedGauge
     );
@@ -55,16 +56,11 @@ fn certified_fixed_rotation_subset_closes_unassessed_sparse_rank() {
 
 #[test]
 fn escalation_cannot_promote_unassessed_sparse_rank() {
-    let fixed = Gauge::FixedBaseline {
-        first: 0,
-        second: 1,
-        distance: 1.0,
-    };
     assert_eq!(
         certified_observability(
             SparseCameraRankAssessment::NotAssessed,
             Some(certified_post_solve_probe(true)),
-            fixed,
+            ScaleGauge::FixedBaseline { camera: 1 },
         ),
         Observability::NotAssessed
     );
@@ -72,16 +68,11 @@ fn escalation_cannot_promote_unassessed_sparse_rank() {
 
 #[test]
 fn subset_certificate_never_overrides_negative_primary_evidence() {
-    let fixed = Gauge::FixedBaseline {
-        first: 0,
-        second: 1,
-        distance: 1.0,
-    };
     assert_eq!(
         certified_observability(
             SparseCameraRankAssessment::RankDeficientOrIndefinite,
             Some(certified_post_solve_probe(false)),
-            fixed,
+            ScaleGauge::FixedBaseline { camera: 1 },
         ),
         Observability::RankDeficient
     );
@@ -659,7 +650,7 @@ fn a_solve_held_back_by_a_veto_is_solved_again_with_the_full_budget() {
 #[test]
 fn a_veto_does_not_hold_out_points_when_the_physical_scale_changes() {
     // The fixture's metric baseline differs from its seed, which holding out points cannot
-    // honour: a vetoed solve is then kept as it is, as before vetoes triggered a re-solve.
+    // honor: a vetoed solve is then kept as it is.
     let problem = fixture_with_a_weak_far_point(false);
     let calls = std::cell::Cell::new(0);
     let solve_stub = |candidate: &BundleProblem, _: SolveConfig| {
@@ -1784,8 +1775,7 @@ fn mixed_cameras() -> ([Camera; 3], [Camera; 3]) {
 #[test]
 fn an_unobserved_camera_keeps_what_its_mask_holds_through_self_calibration() {
     // The iterative solver carries a camera no observation sees through a self-calibrating
-    // solve. Its round trip through the anchor frame used to move a component its mask holds,
-    // which failed the solution check.
+    // solve: its round trip through the anchor frame must keep every component its mask holds.
     let (truth, initial) = mixed_cameras();
     let base = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
     let unobserved = WorldToCameraPose::from_rotation_center(
@@ -1852,15 +1842,48 @@ fn only_required_groups_are_held_when_certification_is_unavailable() {
 #[test]
 fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
     // Without a certificate the first pass holds both required groups, and a second pass solves
-    // again from the input with them fixed: the report adds up the work of both passes.
+    // again from the input with them fixed: the report adds up the work of both passes. Outliers
+    // under a Cauchy loss make both passes reject steps, so the rejections add up too.
     use crate::IntrinsicCertification::{Required, Waived};
     let (truth, initial) = mixed_cameras();
-    let problem = with_certifications(
+    let smooth = with_certifications(
         &mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]),
         &[Required, Waived, Required],
     );
+    let observations = smooth
+        .observations()
+        .iter()
+        .enumerate()
+        .map(|(index, observation)| {
+            let outlier = if index % 7 == 0 {
+                Vector2::new(150.0, -125.0)
+            } else {
+                Vector2::zeros()
+            };
+            BundleObservation::try_new(
+                observation.pose(),
+                observation.intrinsic(),
+                observation.point(),
+                observation.pixel() + outlier,
+            )
+            .unwrap()
+        })
+        .collect();
+    let problem = BundleProblem::builder(
+        smooth.poses().to_vec(),
+        smooth.intrinsics().to_vec(),
+        smooth.points().to_vec(),
+        observations,
+    )
+    .with_gauge(smooth.gauge())
+    .with_robust_loss(crate::RobustLoss::Cauchy(crate::ResidualScale::Pixels(
+        openmvg_core::PixelThreshold::FOUR_PIXELS,
+    )))
+    .build()
+    .unwrap();
     let first = super::self_calibration::pass_report(&problem, &[]);
     let second = super::self_calibration::pass_report(&problem, &[0, 2]);
+    assert!(first.rejected_step_count > 0 && second.rejected_step_count > 0);
 
     super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(true);
     let solved = solve_once(&problem, SolveConfig::default());
@@ -1886,9 +1909,8 @@ fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
         diagnostics.step_rejections(),
         first.step_rejections.plus(second.step_rejections)
     );
-    // Both passes start from the input; the returned state, its objective and whether it
-    // rejected a candidate belong to the second.
-    assert_eq!(first.initial_cost, second.initial_cost);
+    // The returned state, its objectives and whether it rejected a candidate are the second
+    // pass's.
     assert_eq!(report.initial_objective(), second.initial_cost);
     assert_eq!(report.final_objective(), second.final_cost);
     assert_eq!(rejected_candidate, second.step_rejections.candidate > 0);
@@ -2339,8 +2361,8 @@ fn fixed_rotation_fixture_observing(
     .unwrap()
 }
 
-/// The preflight certificate of distorted translation-only problems, which SfM's global cleanup
-/// requires. These values are the ones the retired dense probe returned on the same problems.
+/// The preflight certificate of distorted translation-only problems, which the Global engine of
+/// `openmvg-sfm` requires before its cleanup.
 #[test]
 fn sparse_preflight_certifies_distorted_translation_only_problems() {
     let brown = Camera::BrownConrady(
@@ -2491,7 +2513,7 @@ fn the_camera_step_bound_brings_a_far_translation_only_start_to_its_minimum() {
     }
 }
 
-/// A camera whose tracks it shares with one neighbour only has a free distance to it: the
+/// A camera whose tracks it shares with one neighbor only has a free distance to it: the
 /// translation-only rank check must refuse it, and certify the same scene with full tracks.
 #[test]
 fn translation_only_rank_check_refuses_a_two_view_link() {
@@ -2583,4 +2605,203 @@ fn a_round_off_baseline_change_does_not_refuse_a_solve_that_holds_out_points() {
         NativeBundleAdjuster::new().solve(&with_baseline(current * 1.01), SolveConfig::default()),
         Err(SolveError::Unsupported(_))
     ));
+}
+
+/// A free-gauge problem in which each pose sees four points about five units ahead, and the
+/// poses other than the first also see `control`, a fixed point, when given.
+fn gauge_fixture(
+    poses: &[(Point3<f64>, PoseVariables)],
+    control: Option<Point3<f64>>,
+) -> BundleProblem {
+    let camera = Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap();
+    let mut points = [
+        (-0.5, 0.0, 5.0),
+        (0.5, 0.0, 5.5),
+        (0.0, 0.5, 6.0),
+        (0.3, -0.4, 4.5),
+    ]
+    .map(|(x, y, z)| BundlePoint::try_new(Point3::new(x, y, z)).unwrap())
+    .to_vec();
+    points.extend(control.map(|position| BundlePoint::try_new(position).unwrap().with_fixed(true)));
+    let observations = (0..poses.len())
+        .flat_map(|pose| {
+            (0..points.len())
+                .filter(move |&point| point < 4 || pose > 0)
+                .map(move |point| {
+                    BundleObservation::try_new(pose, 0, point, Point2::new(320.0, 240.0)).unwrap()
+                })
+        })
+        .collect();
+    BundleProblem::builder(
+        poses
+            .iter()
+            .map(|&(center, variables)| {
+                BundlePose::new(
+                    WorldToCameraPose::from_rotation_center(Rotation3::identity(), center).unwrap(),
+                    variables,
+                )
+            })
+            .collect(),
+        vec![
+            BundleIntrinsic::try_new(
+                CameraIntrinsics::try_new(camera, 640, 480).unwrap(),
+                IntrinsicVariables::FIXED,
+            )
+            .unwrap(),
+        ],
+        points,
+        observations,
+    )
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn a_center_within_the_scale_margin_of_the_anchor_sets_no_scale() {
+    // The scene is about five units deep, so the margin 2^-20 L is about 5e-6: a center or a
+    // control 1e-8 or 0.9 margins from the anchor's coincides with it, one 1.1 margins or 1e-4
+    // away does not.
+    let (origin, far, side) = (
+        Point3::origin(),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    );
+    let (free, fixed) = (PoseVariables::FREE, PoseVariables::FIXED);
+    let rotation_only = PoseVariables::FIXED.with_rotation(true);
+    let natives = |problem: &BundleProblem| {
+        [
+            calibrated_gauge_plan(problem).unwrap().native,
+            gauge_plan(problem).unwrap().native,
+        ]
+    };
+    // Place the near center or control of `build` at each distance from the anchor, the margin
+    // measured on the problem itself, and check the coincident or the distinct outcome.
+    let at_each_distance = |build: &dyn Fn(Point3<f64>) -> BundleProblem,
+                            coincident: &dyn Fn(&BundleProblem),
+                            distinct: &dyn Fn(&BundleProblem)| {
+        let margin = super::gauge::scale_margin(&build(origin)).sqrt();
+        for (offset, coincides) in [
+            (1.0e-8, true),
+            (0.9 * margin, true),
+            (1.1 * margin, false),
+            (1.0e-4, false),
+        ] {
+            let problem = build(Point3::new(offset, 0.0, 0.0));
+            if coincides {
+                coincident(&problem);
+            } else {
+                distinct(&problem);
+            }
+        }
+    };
+
+    // The only other free camera is too close to hold the baseline.
+    at_each_distance(
+        &|near| gauge_fixture(&[(origin, free), (near, free)], None),
+        &|short| {
+            assert!(matches!(
+                calibrated_gauge_plan(short),
+                Err(SolveError::Unsupported(_))
+            ));
+            assert!(matches!(gauge_plan(short), Err(SolveError::Unsupported(_))));
+        },
+        &|short| {
+            for native in natives(short) {
+                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 1 }));
+            }
+        },
+    );
+    // A fixed center or a control that close leaves the scale to the farthest free camera;
+    // beyond the margin they set it.
+    at_each_distance(
+        &|near| gauge_fixture(&[(origin, fixed), (near, fixed), (far, free)], None),
+        &|held| {
+            for native in natives(held) {
+                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 2 }));
+            }
+        },
+        &|held| {
+            for native in natives(held) {
+                assert!(matches!(native, ScaleGauge::Free));
+            }
+        },
+    );
+    at_each_distance(
+        &|near| gauge_fixture(&[(origin, fixed), (far, free), (side, free)], Some(near)),
+        &|control| {
+            for native in natives(control) {
+                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 1 }));
+            }
+        },
+        &|control| {
+            for native in natives(control) {
+                assert!(matches!(native, ScaleGauge::Free));
+            }
+        },
+    );
+    // Held centers that coincide leave the rotation about them free, so the anchor is held whole
+    // and the farthest free camera sets the scale. Two distinct ones leave the rotation about
+    // their line free, which no mask can hold without holding a whole rotation: refused.
+    at_each_distance(
+        &|near| {
+            gauge_fixture(
+                &[(origin, rotation_only), (near, rotation_only), (far, free)],
+                None,
+            )
+        },
+        &|centers| {
+            let plan = calibrated_gauge_plan(centers).unwrap();
+            assert_eq!(plan.pose_masks[0], PoseVariables::FIXED);
+            assert!(matches!(
+                plan.native,
+                ScaleGauge::FixedBaseline { camera: 2 }
+            ));
+        },
+        &|centers| {
+            assert!(matches!(
+                calibrated_gauge_plan(centers),
+                Err(SolveError::Unsupported(_))
+            ));
+        },
+    );
+    // A third held center within the margin of their line still leaves that rotation free; one
+    // beyond it fixes the rotation, and the distinct centers the scale, with the anchor's rotation
+    // free.
+    at_each_distance(
+        &|near| {
+            gauge_fixture(
+                &[
+                    (origin, rotation_only),
+                    (far, rotation_only),
+                    (Point3::new(0.5, near.x, 0.0), rotation_only),
+                ],
+                None,
+            )
+        },
+        &|centers| {
+            assert!(matches!(
+                calibrated_gauge_plan(centers),
+                Err(SolveError::Unsupported(_))
+            ));
+        },
+        &|centers| {
+            let plan = calibrated_gauge_plan(centers).unwrap();
+            assert_eq!(plan.pose_masks[0], rotation_only);
+            assert!(matches!(plan.native, ScaleGauge::Free));
+        },
+    );
+    // A known rotation fixes the frame whatever the held centers: a translation-only pose next to
+    // two held centers.
+    let translation_only = PoseVariables::FIXED.with_translation(true);
+    let known = gauge_fixture(
+        &[
+            (origin, rotation_only),
+            (far, rotation_only),
+            (side, translation_only),
+        ],
+        None,
+    );
+    let plan = calibrated_gauge_plan(&known).unwrap();
+    assert_eq!(plan.pose_masks[0], rotation_only);
+    assert!(matches!(plan.native, ScaleGauge::Free));
 }

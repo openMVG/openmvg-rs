@@ -1331,6 +1331,249 @@ fn a_rig_mixing_a_fixed_complete_lens_with_a_refined_lens_passes_the_audit() {
     assert!((output.report().final_rmse() - rmse).abs() < 1e-10);
 }
 
+/// Eight views of a deep cloud through two lenses, the first four through one and the last four
+/// through the other, projected without noise.
+struct Rig {
+    lenses: [Calibration; 2],
+    truth: Vec<WorldToCameraPose>,
+    points: Vec<Point3<f64>>,
+    observations: Vec<BundleObservation>,
+}
+
+impl Rig {
+    fn group(pose: usize) -> usize {
+        usize::from(pose >= 4)
+    }
+
+    fn new() -> Self {
+        let lenses = [
+            Calibration {
+                fx: 650.0,
+                fy: 650.0,
+                k1: -0.08,
+                k2: 0.01,
+                ..Calibration::PINHOLE
+            },
+            Calibration {
+                fx: 610.0,
+                fy: 610.0,
+                k1: 0.05,
+                k2: -0.006,
+                ..Calibration::PINHOLE
+            },
+        ];
+        let truth: Vec<_> = (0..8)
+            .map(|pose| {
+                let angle = -0.42 + 0.12 * pose as f64;
+                let rotation = Rotation3::from_euler_angles(
+                    0.03 * ((pose % 3) as f64 - 1.0),
+                    angle,
+                    0.05 * ((pose % 2) as f64 - 0.5),
+                );
+                let center = Point3::new(
+                    5.5 * angle.sin(),
+                    0.2 * ((pose % 3) as f64 - 1.0),
+                    5.5 - 5.5 * angle.cos(),
+                );
+                WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+            })
+            .collect();
+        let points: Vec<_> = (0..162)
+            .map(|index| {
+                let jitter = index as f64;
+                Point3::new(
+                    -2.4 + 0.6 * (index % 9) as f64 + 0.07 * jitter.sin(),
+                    -1.75 + 0.7 * ((index / 9) % 6) as f64 + 0.05 * jitter.cos(),
+                    4.5 + 0.5 * (index / 54) as f64 + 0.1 * (0.7 * jitter).sin(),
+                )
+            })
+            .collect();
+        let observations = (points.iter().enumerate())
+            .flat_map(|(point, position)| {
+                truth.iter().enumerate().map(move |(pose, camera)| {
+                    let pixel = lenses[Self::group(pose)].project(camera, position);
+                    BundleObservation::try_new(pose, Self::group(pose), point, pixel).unwrap()
+                })
+            })
+            .collect();
+        Self {
+            lenses,
+            truth,
+            points,
+            observations,
+        }
+    }
+
+    /// The rig's problem from perturbed poses and points: its lenses start 2% and 0.08 off and
+    /// are refined, or start exact and stay fixed.
+    fn problem(
+        &self,
+        masks: &[PoseVariables; 8],
+        gauge: Gauge,
+        refine_lenses: bool,
+    ) -> BundleProblem {
+        let intrinsics = (self.lenses.iter())
+            .map(|lens| {
+                let (scale, k1, variables) = if refine_lenses {
+                    (
+                        0.98,
+                        lens.k1 + 0.08,
+                        IntrinsicVariables::FIXED.with_focal(true).with_radial(true),
+                    )
+                } else {
+                    (1.0, lens.k1, IntrinsicVariables::FIXED)
+                };
+                let start = Camera::BrownConrady(
+                    BrownConradyCamera::try_new(
+                        PinholeCamera::try_new(scale * lens.fx, scale * lens.fx, lens.cx, lens.cy)
+                            .unwrap(),
+                        RadialDistortion::K1K2(k1, if refine_lenses { 0.0 } else { lens.k2 }),
+                        TangentialDistortion::None,
+                    )
+                    .unwrap(),
+                );
+                BundleIntrinsic::try_new(
+                    CameraIntrinsics::try_new(start, 640, 480).unwrap(),
+                    variables,
+                )
+                .unwrap()
+            })
+            .collect();
+        let poses = (self.truth.iter().zip(masks).enumerate())
+            .map(|(index, (pose, &mask))| BundlePose::new(perturb_pose(pose, mask, index), mask))
+            .collect();
+        BundleProblem::builder(
+            poses,
+            intrinsics,
+            perturb_points(&self.points)
+                .into_iter()
+                .map(|point| BundlePoint::try_new(point).unwrap())
+                .collect(),
+            self.observations.clone(),
+        )
+        .with_gauge(gauge)
+        .build()
+        .unwrap()
+    }
+}
+
+/// Two refined lenses on the eight views of [`Rig`], with poses that hold part of their state as
+/// a rig does: a view whose center is known refines only its rotation, one whose rotation is known
+/// only its translation. Both lenses start 2% and 0.08 off.
+#[test]
+fn self_calibration_with_rotation_only_and_translation_only_poses_passes_the_audit() {
+    let rig = Rig::new();
+    let (lenses, truth, points) = (&rig.lenses, &rig.truth, &rig.points);
+    let rotation_only = PoseVariables::FIXED.with_rotation(true);
+    let translation_only = PoseVariables::FIXED.with_translation(true);
+    let distance = (truth[1].center() - truth[0].center()).norm();
+    let mixed = [
+        PoseVariables::FIXED,
+        PoseVariables::FREE,
+        rotation_only,
+        translation_only,
+        PoseVariables::FREE,
+        rotation_only,
+        translation_only,
+        PoseVariables::FREE,
+    ];
+    let mut known_rotations = [translation_only; 8];
+    known_rotations[0] = PoseVariables::FIXED;
+    // No pose is fixed: the anchor, the first view with a known center, still refines its
+    // rotation, which the known rotations of the translation-only views set.
+    let mut anchor_rotates = mixed;
+    anchor_rotates[0] = rotation_only;
+    // The held centers of the rotation-only views set the scale of the first two rigs; the last
+    // knows every rotation, and its baseline sets the scale.
+    let rigs = [
+        (mixed, Gauge::Free),
+        (anchor_rotates, Gauge::Free),
+        (
+            known_rotations,
+            Gauge::FixedBaseline {
+                first: 0,
+                second: 1,
+                distance,
+            },
+        ),
+    ];
+    for (masks, gauge) in rigs {
+        let input = rig.problem(&masks, gauge, true);
+        for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+            let config = solve_config(linear_solver);
+            let output = NativeBundleAdjuster::new().solve(&input, config).unwrap();
+            output.audit_for_commit(&input, &config).unwrap();
+            assert_eq!(
+                output.report().diagnostics().observability(),
+                Observability::FullRank,
+                "{masks:?}, {linear_solver:?}"
+            );
+            assert!(output.report().unconstrained_intrinsics().is_empty());
+            assert!(output.quarantined_points().is_empty());
+            for (lens, refined) in lenses.iter().zip(output.intrinsics()) {
+                let Camera::BrownConrady(camera) = refined.camera() else {
+                    panic!("a refined group stays Brown-Conrady");
+                };
+                let RadialDistortion::K1K2(k1, k2) = *camera.radial_distortion() else {
+                    panic!("a refined group stays K1K2");
+                };
+                assert!((camera.focal_x() / lens.fx - 1.0).abs() < 1e-6);
+                assert!((k1 - lens.k1).abs() < 1e-6 && (k2 - lens.k2).abs() < 1e-6);
+            }
+            for (pose, expected) in truth.iter().enumerate() {
+                assert_pose_recovered(&output.poses()[pose], expected);
+                let held = input.poses()[pose].pose();
+                if !masks[pose].rotation() {
+                    assert_rotation_bits_equal(&output.poses()[pose], held);
+                }
+                if !masks[pose].translation() {
+                    assert_center_bits_equal(&output.poses()[pose], held);
+                }
+            }
+            assert_points_recovered(output.points(), points);
+            assert!(output.report().final_rmse() < 2e-5);
+        }
+    }
+}
+
+/// Under a free gauge, held centers fix the rotation of the frame only when they do not all lie on
+/// one line: rotation about that line changes no residual. With the centers of views 0 and 7 held
+/// and every other pose free, no mask can hold that one angle, so the solve is refused before it
+/// runs, with fixed and with refined lenses; holding the center of view 3 too, off their line,
+/// fixes the frame and the solve is full rank.
+#[test]
+fn held_centers_on_one_line_leave_a_rotation_free_and_are_refused() {
+    let rig = Rig::new();
+    let rotation_only = PoseVariables::FIXED.with_rotation(true);
+    let mut two_centers = [PoseVariables::FREE; 8];
+    (two_centers[0], two_centers[7]) = (rotation_only, rotation_only);
+    let mut three_centers = two_centers;
+    three_centers[3] = rotation_only;
+    for refine_lenses in [false, true] {
+        let config = solve_config(LinearSolver::Direct);
+        let refused = rig.problem(&two_centers, Gauge::Free, refine_lenses);
+        let Err(SolveError::Unsupported(reason)) =
+            NativeBundleAdjuster::new().solve(&refused, config)
+        else {
+            panic!("two held centers leave a rotation free");
+        };
+        assert!(reason.contains("line through"), "{reason}");
+
+        let input = rig.problem(&three_centers, Gauge::Free, refine_lenses);
+        let output = NativeBundleAdjuster::new().solve(&input, config).unwrap();
+        output.audit_for_commit(&input, &config).unwrap();
+        assert_eq!(
+            output.report().diagnostics().observability(),
+            Observability::FullRank,
+            "refine lenses: {refine_lenses}"
+        );
+        for (pose, expected) in rig.truth.iter().enumerate() {
+            assert_pose_recovered(&output.poses()[pose], expected);
+        }
+        assert_points_recovered(output.points(), &rig.points);
+    }
+}
+
 /// A wide lens that sees beyond 90 degrees, projected by its own equations rather than by the
 /// camera the solver uses: an equidistant fisheye with one distortion term, or an equirectangular
 /// sphere whose longitude starts at the image's left edge, half a pixel left of pixel 0.
@@ -1900,6 +2143,184 @@ fn every_converged_stop_passes_the_audit() {
             }
             assert!(stopped_for_reason, "{route} never stopped for {reason:?}");
         }
+    }
+}
+
+/// Self-calibration takes fixed world points as a solve with fixed intrinsics does: a control point
+/// that one view sees and survey inventory that no view sees stay at their values, and the lens is
+/// refined from the other points. A fixed point is not a point to triangulate: it needs no second
+/// view.
+#[test]
+fn self_calibration_keeps_single_view_controls_and_unused_inventory() {
+    let lens = Calibration {
+        fx: 650.0,
+        fy: 650.0,
+        k1: -0.08,
+        k2: 0.01,
+        ..Calibration::PINHOLE
+    };
+    let truth: Vec<_> = (0..8)
+        .map(|pose| {
+            let angle = -0.42 + 0.12 * pose as f64;
+            let rotation = Rotation3::from_euler_angles(
+                0.03 * ((pose % 3) as f64 - 1.0),
+                angle,
+                0.05 * ((pose % 2) as f64 - 0.5),
+            );
+            let center = Point3::new(
+                5.5 * angle.sin(),
+                0.2 * ((pose % 3) as f64 - 1.0),
+                5.5 - 5.5 * angle.cos(),
+            );
+            WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+        })
+        .collect();
+    let mut points: Vec<_> = (0..162)
+        .map(|index| {
+            let jitter = index as f64;
+            Point3::new(
+                -2.4 + 0.6 * (index % 9) as f64 + 0.07 * jitter.sin(),
+                -1.75 + 0.7 * ((index / 9) % 6) as f64 + 0.05 * jitter.cos(),
+                4.5 + 0.5 * (index / 54) as f64 + 0.1 * (0.7 * jitter).sin(),
+            )
+        })
+        .collect();
+    let (control, inventory) = (points.len(), points.len() + 1);
+    points.push(Point3::new(0.3, -0.2, 5.1));
+    points.push(Point3::new(1.0e3, -2.0e3, 3.0e3));
+    let mut observations: Vec<_> = (points[..control].iter().enumerate())
+        .flat_map(|(point, position)| {
+            truth.iter().enumerate().map(move |(pose, camera)| {
+                BundleObservation::try_new(pose, 0, point, lens.project(camera, position)).unwrap()
+            })
+        })
+        .collect();
+    observations.push(
+        BundleObservation::try_new(2, 0, control, lens.project(&truth[2], &points[control]))
+            .unwrap(),
+    );
+    let start = Camera::BrownConrady(
+        BrownConradyCamera::try_new(
+            PinholeCamera::try_new(637.0, 637.0, lens.cx, lens.cy).unwrap(),
+            RadialDistortion::K1K2(0.0, 0.0),
+            TangentialDistortion::None,
+        )
+        .unwrap(),
+    );
+    let mut masks = vec![PoseVariables::FREE; truth.len()];
+    masks[0] = PoseVariables::FIXED;
+    let poses = (truth.iter().zip(&masks).enumerate())
+        .map(|(index, (pose, &mask))| BundlePose::new(perturb_pose(pose, mask, index), mask))
+        .collect();
+    let perturbed = perturb_points(&points[..control]);
+    let bundle_points = (0..points.len())
+        .map(|point| match perturbed.get(point) {
+            Some(&position) => BundlePoint::try_new(position).unwrap(),
+            None => BundlePoint::try_new(points[point])
+                .unwrap()
+                .with_fixed(true),
+        })
+        .collect();
+    let input = BundleProblem::builder(
+        poses,
+        vec![
+            BundleIntrinsic::try_new(
+                CameraIntrinsics::try_new(start, 640, 480).unwrap(),
+                IntrinsicVariables::FIXED.with_focal(true).with_radial(true),
+            )
+            .unwrap(),
+        ],
+        bundle_points,
+        observations,
+    )
+    .build()
+    .unwrap();
+    for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = solve_config(linear_solver);
+        let output = NativeBundleAdjuster::new().solve(&input, config).unwrap();
+        output.audit_for_commit(&input, &config).unwrap();
+        assert!(output.report().unconstrained_intrinsics().is_empty());
+        let Camera::BrownConrady(camera) = output.intrinsics()[0].camera() else {
+            panic!("the refined group stays Brown-Conrady");
+        };
+        assert!((camera.focal_x() / lens.fx - 1.0).abs() < 1e-6);
+        for point in [control, inventory] {
+            assert_eq!(output.points()[point], points[point]);
+        }
+        for (pose, expected) in truth.iter().enumerate() {
+            assert_pose_recovered(&output.poses()[pose], expected);
+        }
+    }
+}
+
+/// The three-camera scene of [`truth_poses`] with 0.1 px of noise, solved in world units from
+/// 2⁻⁴⁵ to 2⁴⁵: the rank certificate scales each coordinate by its own curvature and floors it
+/// against the curvature of the same coordinate, so the verdict, the audit and the objective bits
+/// are those of unit scale.
+#[test]
+fn the_rank_verdict_does_not_depend_on_world_units() {
+    let truth = truth_poses();
+    let points = truth_points();
+    let rows = noisy_observations(Calibration::PINHOLE, &truth, &points, 0.1);
+    let masks = [
+        PoseVariables::FIXED,
+        PoseVariables::FREE,
+        PoseVariables::FREE,
+    ];
+    let config = solve_config(LinearSolver::Direct);
+    let solve = |exponent: i32| {
+        let scale = 2f64.powi(exponent);
+        let poses = (truth.iter().zip(masks).enumerate())
+            .map(|(index, (pose, mask))| {
+                let start = perturb_pose(pose, mask, index);
+                let center = Point3::from(start.center().coords * scale);
+                WorldToCameraPose::from_rotation_center(*start.rotation(), center).unwrap()
+            })
+            .collect();
+        let initial = (perturb_points(&points).iter())
+            .map(|point| Point3::from(point.coords * scale))
+            .collect();
+        let problem = problem(
+            Calibration::PINHOLE,
+            false,
+            poses,
+            &masks,
+            initial,
+            false,
+            rows.clone(),
+            Gauge::Free,
+        );
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        let audit = solution.audit_for_commit(&problem, &config);
+        (solution, audit)
+    };
+    let (reference, audit) = solve(0);
+    let report = reference.report();
+    assert_eq!(
+        report.status(),
+        SolveStatus::Converged(ConvergenceReason::Objective)
+    );
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert_eq!(audit, Ok(()));
+    for exponent in [30, 40, 45, -30, -40, -45] {
+        let (solution, scaled_audit) = solve(exponent);
+        let scaled = solution.report();
+        assert_eq!(scaled.status(), report.status(), "2^{exponent}");
+        assert_eq!(
+            scaled.diagnostics().observability(),
+            Observability::FullRank,
+            "2^{exponent}"
+        );
+        assert_eq!(scaled_audit, audit, "2^{exponent}");
+        assert_eq!(scaled.iteration_count(), report.iteration_count());
+        assert_eq!(
+            scaled.final_objective().to_bits(),
+            report.final_objective().to_bits(),
+            "2^{exponent}"
+        );
     }
 }
 

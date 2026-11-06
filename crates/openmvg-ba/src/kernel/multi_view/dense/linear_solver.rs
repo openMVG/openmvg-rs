@@ -6,24 +6,30 @@
 
 use super::DenseBundleAdjustmentWorkspace;
 
+/// The rank of the reduced camera system in `workspace.hessian` and the reciprocal condition
+/// number of its observable part, from the eigenvalues of its Jacobi-scaled form; `None` when a
+/// value is not finite, an unreduced curvature is not positive, an eigenvalue does not converge
+/// or lies below minus the cutoff.
+///
+/// Coordinate `i` is scaled by `1 / sqrt(max(a_ii, 64 ε c_i))`, with `c_i` its unreduced
+/// curvature, the damping diagonal the assembly leaves in `workspace.diagonal`: the scaling rule
+/// of the sparse rank certificate. Floor and diagonal share the coordinate's units, so the rank
+/// and the conditioning do not depend on the units of the scene, as a floor relative to the
+/// largest diagonal, which mixes rotation with translation curvature, would. An eigenvalue counts
+/// as zero at or below `64 ε D λmax`. The eigenvalue solve uses `workspace.step` and
+/// `workspace.diagonal` as scratch.
 pub(in crate::kernel::multi_view) fn spectral_diagnostics(
     workspace: &mut DenseBundleAdjustmentWorkspace,
     dimension: usize,
 ) -> Option<(usize, f64)> {
     let matrix_len = dimension * dimension;
-    let diagonal_scale = (0..dimension)
-        .map(|index| workspace.hessian[index * dimension + index].abs())
-        .fold(0.0, f64::max);
-    if !(diagonal_scale.is_finite() && diagonal_scale > 0.0) {
-        return None;
-    }
-    let diagonal_floor = 64.0 * f64::EPSILON * diagonal_scale;
     for index in 0..dimension {
         let diagonal = workspace.hessian[index * dimension + index];
-        if !diagonal.is_finite() {
+        let curvature = workspace.diagonal[index];
+        if !(diagonal.is_finite() && curvature.is_finite() && curvature > 0.0) {
             return None;
         }
-        workspace.step[index] = diagonal.max(diagonal_floor).sqrt().recip();
+        workspace.step[index] = diagonal.max(64.0 * f64::EPSILON * curvature).sqrt().recip();
     }
     for row in 0..dimension {
         for column in 0..dimension {
@@ -210,6 +216,21 @@ mod tests {
 
     use super::*;
 
+    /// A workspace holding `matrix` and, as the unreduced curvature of each coordinate, its own
+    /// diagonal.
+    fn workspace_with(matrix: &DMatrix<f64>) -> DenseBundleAdjustmentWorkspace {
+        let dimension = matrix.nrows();
+        let mut workspace = DenseBundleAdjustmentWorkspace::try_new(dimension.div_ceil(6) + 1, 1)
+            .expect("small diagnostic workspace");
+        for row in 0..dimension {
+            for column in 0..dimension {
+                workspace.hessian[row * dimension + column] = matrix[(row, column)];
+            }
+            workspace.diagonal[row] = matrix[(row, row)];
+        }
+        workspace
+    }
+
     #[test]
     fn spectral_diagnostics_match_nalgebra_on_ba_sized_psd_systems() {
         for &(dimension, nullity) in &[(11, 0), (12, 1), (18, 0)] {
@@ -235,20 +256,10 @@ mod tests {
             let matrix = DMatrix::from_fn(dimension, dimension, |row, column| {
                 coordinate_scale[row] * base[(row, column)] * coordinate_scale[column]
             });
-            let mut workspace =
-                DenseBundleAdjustmentWorkspace::try_new(dimension.div_ceil(6) + 1, 1)
-                    .expect("small diagnostic workspace");
-            for row in 0..dimension {
-                for column in 0..dimension {
-                    workspace.hessian[row * dimension + column] = matrix[(row, column)];
-                }
-            }
+            let mut workspace = workspace_with(&matrix);
 
-            let diagonal_max = (0..dimension)
-                .map(|index| matrix[(index, index)].abs())
-                .fold(0.0, f64::max);
-            let floor = 64.0 * f64::EPSILON * diagonal_max;
             let inverse_scale = DVector::from_fn(dimension, |index, _| {
+                let floor = 64.0 * f64::EPSILON * matrix[(index, index)];
                 matrix[(index, index)].max(floor).sqrt().recip()
             });
             let equilibrated = DMatrix::from_fn(dimension, dimension, |row, column| {
@@ -276,6 +287,39 @@ mod tests {
         }
     }
 
+    /// Two cameras of a rotation and a translation each, their translations in world units from
+    /// 2⁻⁴⁵ to 2⁴⁵, with one exact null direction: each coordinate is floored against its own
+    /// curvature, so the scaled matrix, its rank and its conditioning are those of unit scale. A
+    /// floor relative to the largest diagonal, which mixes rotation with translation curvature,
+    /// would depend on those units.
+    #[test]
+    fn spectral_diagnostics_do_not_depend_on_world_units() {
+        let dimension = 12;
+        let factor = DMatrix::from_fn(dimension, dimension - 1, |row, column| {
+            ((7 * row + 3 * column + 1) as f64).sin() + if row == column { 2.0 } else { 0.0 }
+        });
+        let base = &factor * factor.transpose();
+        let diagnostics = |exponent: i32| {
+            let unit = |index: usize| {
+                if index % 6 >= 3 {
+                    2f64.powi(-exponent)
+                } else {
+                    1.0
+                }
+            };
+            let matrix = DMatrix::from_fn(dimension, dimension, |row, column| {
+                unit(row) * base[(row, column)] * unit(column)
+            });
+            spectral_diagnostics(&mut workspace_with(&matrix), dimension)
+                .map(|(rank, rcond)| (rank, rcond.to_bits()))
+        };
+        let reference = diagnostics(0);
+        assert_eq!(reference.map(|(rank, _)| rank), Some(dimension - 1));
+        for exponent in [30, 40, 45, -30, -40, -45] {
+            assert_eq!(diagnostics(exponent), reference, "2^{exponent}");
+        }
+    }
+
     #[test]
     fn diagnostics_fail_closed_on_nonfinite_input() {
         let mut workspace =
@@ -283,6 +327,7 @@ mod tests {
         let dimension = 11;
         for index in 0..dimension {
             workspace.hessian[index * dimension + index] = 1.0;
+            workspace.diagonal[index] = 1.0;
         }
         workspace.hessian[3] = f64::NAN;
         assert_eq!(spectral_diagnostics(&mut workspace, dimension), None);

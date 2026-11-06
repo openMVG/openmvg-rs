@@ -430,11 +430,18 @@ fn block_scatter_resolves_every_calibrated_and_grouped_scalar_entry() {
         PixelObservation::new(3, [0.0; 2]),
     ];
     let point_offsets = [0, 4, 6];
-    let calibrated_layout = ReducedLayout::try_calibrated(
-        4,
+    // Camera 0 is the anchor and camera 1 carries the baseline.
+    let masks = [
+        crate::PoseVariables::FIXED,
+        crate::PoseVariables::FREE,
+        crate::PoseVariables::FREE,
+        crate::PoseVariables::FREE,
+    ];
+    let calibrated_layout = ReducedLayout::try_new(
+        &masks,
         ScaleGauge::FixedBaseline { camera: 1 },
-        crate::kernel::multi_view::CameraPoseVariables::RotationAndTranslation,
-        &[],
+        0,
+        FixedVariableBlocks::NONE,
     )
     .unwrap();
     let offsets = calibrated_layout.camera_offsets();
@@ -458,10 +465,10 @@ fn block_scatter_resolves_every_calibrated_and_grouped_scalar_entry() {
     assert_scatter_matches_pattern(&pattern, &scatter);
 
     let camera_to_group = [0, 0, 1, 1];
-    let layout = ReducedLayout::try_radial(
-        4,
-        2,
+    let layout = ReducedLayout::try_new(
+        &masks,
         ScaleGauge::FixedBaseline { camera: 1 },
+        2,
         FixedVariableBlocks::NONE,
     )
     .unwrap();

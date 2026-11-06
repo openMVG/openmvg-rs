@@ -9,11 +9,11 @@ use super::lower::Lowered;
 use super::reporting::{map_solution_error, solve_report};
 use super::self_calibration::with_radial_parameters;
 use crate::kernel::multi_view::sparse::SparseBundleAdjustmentReport;
-use crate::{BundleProblem, Solution, SolveError, SolveReport};
+use crate::{BundleProblem, Solution, SolveError};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
 /// The solution of `problem` at the state of `lowered` after the solve `native_report`
-/// describes, continuing the report of the `earlier` passes when given.
+/// describes.
 ///
 /// A fixed pose, a placeholder pose and a fixed point keep their input values, a pose keeps the
 /// components its mask holds, and a refined intrinsic group is written back into its declared
@@ -24,7 +24,6 @@ pub(super) fn raise<O>(
     lowered: &Lowered<O>,
     native_report: &SparseBundleAdjustmentReport,
     preflight: Option<NativePreflight>,
-    earlier: Option<&SolveReport>,
     unconstrained_intrinsics: Vec<usize>,
 ) -> Result<Solution, SolveError> {
     let mut poses = problem
@@ -89,11 +88,7 @@ pub(super) fn raise<O>(
             _ => Ok(input.intrinsics().clone()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let report = solve_report(native_report, preflight, problem.gauge())?;
-    let report = match earlier {
-        Some(earlier) => report.continued_from(earlier),
-        None => report,
-    };
+    let report = solve_report(native_report, preflight)?;
     Solution::try_new(
         problem,
         poses,

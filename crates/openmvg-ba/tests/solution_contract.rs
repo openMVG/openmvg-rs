@@ -503,7 +503,9 @@ mod fixed_contract_regressions {
         }
     }
 
-    // Optional localized public-contract addition; imports match numerics_public_probes.rs.
+    /// The reported stationarity of a translation-only solve at a scale of 1e10 covers the
+    /// returned points: it is at least their scaled gradient, recomputed here, and a gradient
+    /// stop leaves that gradient within the tolerance.
     #[test]
     fn fixed_rotation_gradient_receipt_must_include_scaled_final_point_gradient() {
         use openmvg_core::camera::{BrownConradyCamera, RadialDistortion, TangentialDistortion};
@@ -633,8 +635,8 @@ mod fixed_contract_regressions {
         }
     }
 
-    // Optional localized addition to numerics_public_probes.rs; shares exact_scene helper.
-    // Root owns execution. The final cameras can make an input-held-out point look healthy.
+    /// A point the native solve holds out at its input stays weak in `Solution::weak_points`,
+    /// even though the final cameras could make it look healthy.
     #[test]
     fn native_quarantined_point_identity_must_survive_improved_camera_geometry() {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
@@ -679,8 +681,9 @@ mod fixed_contract_regressions {
         );
     }
 
-    // The two localized quarantine contract cases. Append inside the existing fixed_contract_regressions
-    // module, which already has exact_scene and the imported public types. Root owns Cargo execution.
+    /// The exact scene with a fixed fourth pose behind pose 0 on its optical axis, and a point on
+    /// that axis, fixed with `fixed`, whose two observations are 30 px off: a point without
+    /// parallax that the native solve holds out.
     fn scene_with_collinear_nuisance(fixed: bool) -> BundleProblem {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let mut poses = base.poses().to_vec();
@@ -736,8 +739,8 @@ mod fixed_contract_regressions {
         assert!(solution.report().initial_rmse() < 1e-10);
         assert!(solution.report().final_objective() < 1e-8);
 
-        // A checked external backend can supply the same explicit domain. Apparent cross-domain
-        // improvement must be replaced with metrics on that domain at the two actual states.
+        // An external adjuster that names the same quarantined point gets the same report: the
+        // solution recomputes the objectives and RMSE it was given on the retained observations.
         let stale = SolveReport::try_new(
             solution.report().status(),
             solution.report().iteration_count(),
@@ -782,8 +785,9 @@ mod fixed_contract_regressions {
         );
     }
 
-    // Exactly two localized public tests; append inside fixed_contract_regressions,
-    // which already has exact_scene and the common imported public types. Root owns Cargo.
+    /// Three Brown-Conrady cameras: poses 0 and 1 fixed, pose 2 translation-only and observed from
+    /// its true center, (0, 1.1, 0), away from its start; `variable_focal` refines the focal
+    /// length.
     fn metric_fixed_rotation_problem(gauge: Gauge, variable_focal: bool) -> BundleProblem {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let camera = Camera::BrownConrady(
@@ -925,15 +929,23 @@ mod fixed_contract_regressions {
     #[test]
     fn native_capability_masks_and_preflight_preserve_the_actual_residual_domain() {
         let config = SolveConfig::default().with_linear_solver(openmvg_ba::LinearSolver::Direct);
+        // The probe covers fixed intrinsics only: a self-calibrating problem proceeds unchecked,
+        // and the solve self-calibrates the focal length with the translation-only pose.
         let variable = metric_fixed_rotation_problem(Gauge::Free, true);
-        assert!(matches!(
-            NativeBundleAdjuster::new().preflight(&variable, &config),
-            Err(openmvg_ba::SolveError::Unsupported(_))
-        ));
-        assert!(matches!(
-            NativeBundleAdjuster::new().solve(&variable, config),
-            Err(openmvg_ba::SolveError::Unsupported(_))
-        ));
+        let probe = NativeBundleAdjuster::new()
+            .preflight(&variable, &config)
+            .unwrap();
+        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
+        assert_eq!(probe.pose_dimension, None);
+        let solution = NativeBundleAdjuster::new()
+            .solve(&variable, config)
+            .unwrap();
+        solution.audit_for_commit(&variable, &config).unwrap();
+        assert!((solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-9);
+        assert_eq!(
+            solution.poses()[2].rotation(),
+            variable.poses()[2].pose().rotation()
+        );
 
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let k3_camera = Camera::BrownConrady(

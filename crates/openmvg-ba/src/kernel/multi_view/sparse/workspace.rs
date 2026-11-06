@@ -118,14 +118,6 @@ impl SparseBackend {
             Self::Retained(retained) => retained.thread_pool(),
         }
     }
-
-    /// Column-owned executor whose worker pool the dense rank certificate borrows.
-    pub(super) fn direct_executor(&self) -> Option<&DirectSchurAssemblyWorkspace> {
-        match self {
-            Self::Direct(DirectAssemblyState::ColumnOwned { executor, .. }) => Some(executor),
-            Self::Direct(DirectAssemblyState::Serial) | Self::Retained(_) => None,
-        }
-    }
 }
 
 /// The backend controls of a sparse workspace, resolved from [`SparseWorkspaceOptions`]; Auto
@@ -262,8 +254,7 @@ impl WorkspacePolicy {
 }
 
 /// The topology a sparse workspace is built for: the cameras and the observation tracks, the
-/// gauge, the fixed blocks, and the pose charts of calibrated cameras or the intrinsic grouping
-/// of self-calibration.
+/// gauge, the fixed blocks, the pose charts, and the intrinsic grouping of self-calibration.
 ///
 /// All of it is part of the workspace: a solve with another topology is refused.
 #[derive(Clone, Copy)]
@@ -284,10 +275,11 @@ enum TopologyKind<'a> {
         intrinsic_group_count: usize,
         camera_to_group: &'a [usize],
         measurements: SelfCalibratingMeasurements<'a>,
+        pose_charts: PoseCharts<'a>,
     },
 }
 
-/// The pose blocks of calibrated cameras.
+/// The pose blocks of the cameras.
 #[derive(Clone, Copy)]
 enum PoseCharts<'a> {
     /// Camera 0 fixed and one chart for every other camera.
@@ -346,8 +338,8 @@ impl<'a> SparseTopology<'a> {
     /// baseline chart requires a center-zero reference frame; its observability is still
     /// assessed on the requested active coordinates. Cartesian projection-translation gauges are
     /// rejected for rotation-only poses; their fixed-center chart preserves translation norm,
-    /// not components. Selected covariance queries reject these workspaces; they support only
-    /// the uniform charts.
+    /// not components. Selected covariance queries return the six-coordinate marginal of a
+    /// camera whose mask frees its whole pose, and of any point.
     pub const fn calibrated_with_pose_masks(
         camera_count: usize,
         measurements: MultiViewMeasurements<'a>,
@@ -366,7 +358,9 @@ impl<'a> SparseTopology<'a> {
     }
 
     /// Radial intrinsic groups refined with the poses and points of the cameras observing
-    /// `measurements`; camera 0 is fixed. Every group must be referenced by a camera.
+    /// `measurements`; camera 0 is fixed and every other camera refines its rotation and
+    /// translation. Every group must be referenced by a camera.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn grouped(
         camera_count: usize,
         intrinsic_group_count: usize,
@@ -382,6 +376,35 @@ impl<'a> SparseTopology<'a> {
                 intrinsic_group_count,
                 camera_to_group,
                 measurements,
+                pose_charts: PoseCharts::Uniform(CameraPoseVariables::RotationAndTranslation),
+            },
+        }
+    }
+
+    /// Radial intrinsic groups refined with the poses and points of the cameras observing
+    /// `measurements`, with the exact rotation/center mask of each camera in `pose_masks`. Every
+    /// group must be referenced by a camera.
+    ///
+    /// The pose charts are those of [`Self::calibrated_with_pose_masks`]: no camera is fixed
+    /// implicitly, so the masks and the fixed blocks hold the reference frame, and the expected
+    /// gauge nullity of the final rank certificate is zero.
+    pub const fn grouped_with_pose_masks(
+        camera_count: usize,
+        intrinsic_group_count: usize,
+        camera_to_group: &'a [usize],
+        measurements: SelfCalibratingMeasurements<'a>,
+        gauge: ScaleGauge,
+        pose_masks: &'a [crate::PoseVariables],
+    ) -> Self {
+        Self {
+            camera_count,
+            gauge,
+            fixed: FixedVariableBlocks::NONE,
+            kind: TopologyKind::Grouped {
+                intrinsic_group_count,
+                camera_to_group,
+                measurements,
+                pose_charts: PoseCharts::Masks(pose_masks),
             },
         }
     }
@@ -394,24 +417,19 @@ impl<'a> SparseTopology<'a> {
     }
 }
 
-/// Dense, diagonally equilibrated spectral diagnostics are both more accurate
-/// and more tolerant of roundoff than a bare sparse LLT probe at small scale.
-/// Larger systems retain the O(nnz) factorization-based assessment.
-pub(super) const DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION: usize = 2048;
-
-/// Dense rank-certificate storage: the `dimension x dimension` matrix followed
-/// by two `dimension`-long Householder product buffers.
-pub(super) const fn dense_rank_diagnostic_len(dimension: usize) -> usize {
-    dimension.saturating_add(2).saturating_mul(dimension)
+/// Rank-certificate scratch for a reduced system of `dimension` coordinates: its saved diagonal,
+/// its Jacobi scaling, and two vectors that hold the row sums of the certificate's bound, then
+/// the iterate and the block energies of the near-null search.
+pub(super) const fn rank_certificate_len(dimension: usize) -> usize {
+    dimension.saturating_mul(4)
 }
 
-/// Reusable sparse storage for one exact visibility graph and gauge.
+/// The storage of a sparse workspace that every camera solver shares.
 ///
-/// Direct workspaces and retained workspaces with exact rank diagnostics build
-/// the reduced sparsity pattern and faer's symbolic AMD/LLT analysis eagerly.
-/// Retained-only iterative workspaces defer the pattern, symbolic factor, and
-/// numerical storage until an exact fallback, unless
-/// [`Self::try_reserve_direct_storage`] is called first.
+/// Direct workspaces, and retained ones with the rank certificate, build the reduced pattern and
+/// faer's symbolic AMD/LLT analysis at construction. Retained workspaces without the certificate
+/// build the pattern, the symbolic factor and the numerical storage at their first exact step,
+/// unless [`SparseWorkspace::try_reserve_direct_storage`] reserved them.
 pub(super) struct SparseWorkspaceCore {
     pub(super) execution_decision: SparseExecutionDecision,
     pub(super) signature: SparseProblemSignature,
@@ -434,7 +452,11 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) exact_camera_rank_diagnostics: bool,
     pub(super) iterative_direct_fallback: bool,
     pub(super) initial_damping: f64,
-    pub(super) dense_rank_diagnostic: Vec<f64>,
+    /// Scratch of the final rank certificate, reserved at construction when it runs.
+    pub(super) rank_certificate: Vec<f64>,
+    /// The cameras that span the near-null direction of the last failed rank certificate, in
+    /// workspace order; empty after a certificate that passed.
+    pub(super) rank_deficient_cameras: Vec<usize>,
     #[cfg(test)]
     pub(super) fail_next_direct_storage_for_test: bool,
     pub(super) gradient: Vec<f64>,
@@ -523,7 +545,6 @@ impl SparseWorkspaceCore {
 
     pub(super) fn direct_numeric_bytes(&self) -> usize {
         self.values.capacity() * std::mem::size_of::<f64>()
-            + self.dense_rank_diagnostic.capacity() * std::mem::size_of::<f64>()
             + self
                 .cholesky
                 .as_ref()
@@ -747,6 +768,10 @@ impl SparseWorkspace {
         if let TopologyKind::Calibrated {
             pose_charts: PoseCharts::Masks(masks),
             ..
+        }
+        | TopologyKind::Grouped {
+            pose_charts: PoseCharts::Masks(masks),
+            ..
         } = kind
             && !matches!(gauge, ScaleGauge::Free)
             && masks.first().is_some_and(|mask| mask.translation())
@@ -782,6 +807,15 @@ impl SparseWorkspace {
     #[cfg(feature = "unstable-internals")]
     pub const fn initial_damping(&self) -> f64 {
         self.core.initial_damping
+    }
+
+    /// The cameras, in workspace order and ascending, on which the last solve's camera-rank
+    /// certificate found its near-null direction: as many as the direction's participation
+    /// ratio, largest share of its energy first. Empty when the certificate passed or did not
+    /// run. Only a failed certificate searches for the direction, in the certificate's scratch.
+    #[must_use]
+    pub fn rank_deficient_cameras(&self) -> &[usize] {
+        &self.core.rank_deficient_cameras
     }
 
     #[cfg(test)]
@@ -853,7 +887,9 @@ impl SparseWorkspace {
                 .iter()
                 .map(|observation| observation.camera),
             gauge,
-            CameraPoseVariables::RotationAndTranslation,
+            // The self-calibrating entry points take no pose masks: a solve uses the masks this
+            // workspace was built with, so only the rest of the topology is checked here.
+            self.core.signature.pose_variables(),
             fixed,
         ) && lenses
             .signature

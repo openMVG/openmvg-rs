@@ -502,48 +502,6 @@ fn exact_report_with_options(
     .expect("finite diagnostic geometry must be accepted")
 }
 
-/// Camera rank and conditioning of the undamped reduced system at the exact state, from the
-/// dense covariance: `None` when the camera information is rank deficient, else the reciprocal
-/// condition number of its observable part.
-fn exact_camera_conditioning(
-    truth_poses: &[RelativePose],
-    truth_points: &[[f64; 3]],
-    truth_cameras: &[RadialCamera],
-) -> Option<f64> {
-    let mut observations = Vec::with_capacity(truth_poses.len() * truth_points.len());
-    let mut offsets = Vec::with_capacity(truth_points.len() + 1);
-    offsets.push(0);
-    for point in truth_points {
-        for camera in 0..truth_poses.len() {
-            observations.push(PixelObservation::new(
-                camera,
-                project(
-                    truth_cameras[camera],
-                    transform(truth_poses[camera], *point),
-                ),
-            ));
-        }
-        offsets.push(observations.len());
-    }
-    let mut workspace = SelfCalibrationWorkspace::try_new(truth_poses.len(), truth_points.len())
-        .expect("small diagnostic covariance workspace must fit");
-    let result = covariance_ba_multi_view_self_calibrating_dense(
-        truth_poses,
-        truth_points,
-        truth_cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut workspace,
-        Loss::L2,
-        NoiseModel::Unit,
-    );
-    result.ok().map(|covariance| {
-        covariance
-            .diagnostics
-            .observable_camera_hessian_reciprocal_condition_number
-    })
-}
-
 #[test]
 fn disabling_exact_rank_diagnostics_preserves_the_nonlinear_result() {
     let poses = [
@@ -887,24 +845,23 @@ fn self_calibration_diagnostics_expose_critical_motion_and_narrow_field_of_view(
         ScaleGauge::FixedBaseline { camera: 1 },
     );
     assert!(healthy.diagnostics.is_well_constrained(), "{healthy:#?}");
-    let healthy_conditioning = exact_camera_conditioning(&healthy_poses, &points, &cameras)
-        .expect("healthy geometry has full camera rank");
-    // A critical configuration shows as a camera null direction or a much smaller reciprocal
-    // condition number than the healthy one. The sparse rank certificate reports `FullRank` for
-    // both, so the evidence comes from the dense spectral diagnostics of the same undamped system.
-    let is_critical = |conditioning: Option<f64>| {
-        conditioning.is_none_or(|rcond| rcond < healthy_conditioning * 1e-4)
+    // A critical configuration shows as a camera null direction in the rank certificate of the
+    // undamped system.
+    let is_critical = |report: &SparseBundleAdjustmentReport| {
+        report.diagnostics.pose_rank == SparseCameraRankAssessment::RankDeficientOrIndefinite
     };
 
     let planar_points: Vec<_> = points
         .iter()
         .map(|point| [point[0], point[1], 4.0])
         .collect();
-    let planar = exact_camera_conditioning(&healthy_poses, &planar_points, &cameras);
-    assert!(
-        is_critical(planar),
-        "healthy={healthy_conditioning:e}, planar={planar:?}"
+    let planar = exact_report(
+        &healthy_poses,
+        &planar_points,
+        &cameras,
+        ScaleGauge::FixedBaseline { camera: 1 },
     );
+    assert!(is_critical(&planar), "planar={planar:#?}");
 
     let low_parallax_poses = healthy_poses.map(|mut pose| {
         pose.translation = pose.translation.map(|value| value * 0.01);
@@ -931,9 +888,11 @@ fn self_calibration_diagnostics_expose_critical_motion_and_narrow_field_of_view(
         .iter()
         .map(|point| [point[0] * 1e-3, point[1] * 1e-3, point[2]])
         .collect();
-    let narrow = exact_camera_conditioning(&healthy_poses, &narrow_points, &cameras);
-    assert!(
-        is_critical(narrow),
-        "healthy={healthy_conditioning:e}, narrow={narrow:?}"
+    let narrow = exact_report(
+        &healthy_poses,
+        &narrow_points,
+        &cameras,
+        ScaleGauge::FixedBaseline { camera: 1 },
     );
+    assert!(is_critical(&narrow), "narrow={narrow:#?}");
 }

@@ -4,14 +4,15 @@
 //! Conversion of kernel reports and errors into the checked solve report.
 
 use super::{NativePreflight, NativePreflightStatus};
+use crate::kernel::multi_view::ScaleGauge;
 use crate::kernel::multi_view::sparse::{
     SparseBundleAdjustmentReport, SparseCameraRankAssessment, SparseExecutionBackend,
 };
 use crate::kernel::two_view::BundleAdjustmentReport as TwoViewBundleAdjustmentReport;
 use crate::numerics::refine::RefinementStatus;
 use crate::{
-    ConvergenceReason, Gauge, LinearSolver, Observability, ObservabilityDiagnostics,
-    SolveDiagnostics, SolveError, SolveReport, SolveStatus, StationarityAudit,
+    ConvergenceReason, LinearSolver, Observability, ObservabilityDiagnostics, SolveDiagnostics,
+    SolveError, SolveReport, SolveStatus, StationarityAudit,
 };
 
 pub(super) fn map_solution_error(error: crate::SolutionError) -> SolveError {
@@ -24,10 +25,10 @@ pub(super) fn map_solution_error(error: crate::SolutionError) -> SolveError {
 pub(super) fn solve_report(
     report: &SparseBundleAdjustmentReport,
     preflight: Option<NativePreflight>,
-    gauge: Gauge,
 ) -> Result<SolveReport, SolveError> {
     let status = map_refinement_status(report.status);
-    let observability = certified_observability(report.diagnostics.pose_rank, preflight, gauge);
+    let observability =
+        certified_observability(report.diagnostics.pose_rank, preflight, report.scale_gauge);
     let stationarity = StationarityAudit::try_from_fresh_zero_damping(report.gradient_inf_norm)
         .map_err(|error| SolveError::Numerical(error.to_string()))?;
     let mut diagnostics = SolveDiagnostics::new(
@@ -95,10 +96,13 @@ fn assessed_observability_details(
     ObservabilityDiagnostics::try_new(rank, dimension, report.diagnostics.weak_point_count).ok()
 }
 
+/// The observability of a solve whose exact rank assessment is `rank`, or, when that did not run,
+/// of its `post_solve_probe`, through the scale gauge the solve held, `gauge`, as the exact
+/// assessment reads it: a solve that holds a baseline under [`crate::Gauge::Free`] has full rank.
 pub(super) fn certified_observability(
     rank: SparseCameraRankAssessment,
     post_solve_probe: Option<NativePreflight>,
-    gauge: Gauge,
+    gauge: ScaleGauge,
 ) -> Observability {
     let primary = match rank {
         SparseCameraRankAssessment::FullRank => Observability::FullRank,
@@ -122,11 +126,12 @@ pub(super) fn certified_observability(
         return primary;
     }
     match gauge {
-        Gauge::FixedBaseline { .. } => Observability::FullRank,
-        Gauge::Free => Observability::OnlyExpectedGauge,
+        ScaleGauge::FixedBaseline { .. } => Observability::FullRank,
+        ScaleGauge::Free => Observability::OnlyExpectedGauge,
     }
 }
 
+/// The public status of a kernel refinement status.
 pub(super) fn map_refinement_status(status: RefinementStatus) -> SolveStatus {
     match status {
         RefinementStatus::Converged(reason) => SolveStatus::Converged(match reason {

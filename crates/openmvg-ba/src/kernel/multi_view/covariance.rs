@@ -47,7 +47,7 @@ pub struct MultiViewBundleAdjustmentCovariance {
     pub point_covariances: Vec<Mat3>,
     /// Statistical construction used for the returned marginals.
     pub uncertainty_model: UncertaintyModel,
-    /// True because the supplied observation noise is included in information.
+    /// Whether the observation noise model whitened the information; always `true`.
     pub observation_noise_whitened: bool,
     /// Final undamped rank and conditioning evidence.
     pub diagnostics: MultiViewBundleAdjustmentDiagnostics,
@@ -190,11 +190,10 @@ impl From<MultiViewBundleAdjustmentError> for MultiViewBundleAdjustmentCovarianc
 
 /// Compute camera and point marginal covariance after fixed-baseline BA.
 ///
-/// This is opt-in because it allocates the returned marginals and costs
-/// `O(camera_dimension^3 + points * camera_dimension^2)`. The normal solve
-/// remains allocation-free. The result is inverse final IRLS information,
-/// whitened by `noise`; robust weights are normalized to one at zero residual
-/// so a loss scale cannot arbitrarily change covariance units.
+/// It allocates the returned marginals and costs `O(D³ + n D²)` for `D` camera coordinates and
+/// `n` points, which is why it is separate from the allocation-free solve. The result is the
+/// inverse of the final IRLS information, whitened by `noise`; robust weights are normalized to
+/// one at zero residual, so the loss scale does not change the covariance units.
 #[allow(clippy::too_many_arguments)]
 pub fn covariance_ba_multi_view_dense(
     poses: &[RelativePose],

@@ -112,16 +112,18 @@ pub use api::{
 #[cfg(any(test, feature = "unstable-internals"))]
 pub use calibrated::refine_ba_multi_view_sparse;
 pub use calibrated::refine_ba_multi_view_sparse_with_factors;
+pub use covariance::SparseBundleAdjustmentCovarianceError;
+pub(crate) use covariance::SparseIntrinsicMarginalCovariance;
 pub(crate) use covariance::intrinsic_marginal_covariances_self_calibrating_grouped_sparse;
-#[cfg(any(test, feature = "unstable-internals"))]
-pub use covariance::{
-    SparseBundleAdjustmentCovarianceError, selected_marginal_covariances_ba_multi_view_sparse,
-    selected_marginal_covariances_ba_multi_view_sparse_with_factors,
-};
 #[cfg(feature = "unstable-internals")]
 pub use covariance::{
     SparseBundleAdjustmentMarginalCovariances, SparseCameraMarginalCovariance,
     SparsePointMarginalCovariance,
+};
+#[cfg(any(test, feature = "unstable-internals"))]
+pub use covariance::{
+    selected_marginal_covariances_ba_multi_view_sparse,
+    selected_marginal_covariances_ba_multi_view_sparse_with_factors,
 };
 pub use self_calibration::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors;
 pub use workspace::{SparseTopology, SparseWorkspace};
@@ -142,6 +144,6 @@ use assembly::assemble_sparse;
 #[cfg(test)]
 use camera_step::materialize_retained_schur;
 #[cfg(test)]
-use direct::assess_camera_rank_with_expected_nullity;
+use direct::certify_camera_rank;
 #[cfg(test)]
 use retained::RecomputedSchurContext;

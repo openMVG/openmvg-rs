@@ -3,25 +3,26 @@
 
 //! Self-calibrating solves that refine shared intrinsic groups.
 
-use super::gauge::{common_pose_variables, gauge_plan};
+use super::gauge::{calibrated_gauge_plan, validate_anchor_policy};
 use super::lower::Lowered;
 use super::raise::raise;
-use super::reporting::{map_native_error, solve_report};
+use super::reporting::map_native_error;
 use super::{
     SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE, Solved, check_workspace_budget,
     iterative_schur_options, solver_options, sparse_memory_budget,
 };
 use crate::kernel::multi_view::sparse::{
-    DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentReport,
-    SparsePointBackSubstitution, SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
+    DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentCovarianceError,
+    SparseBundleAdjustmentReport, SparseIntrinsicMarginalCovariance, SparsePointBackSubstitution,
+    SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
     intrinsic_marginal_covariances_self_calibrating_grouped_sparse,
     refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
-    BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, PixelObservation,
-    self_calibration::RadialCamera, self_calibration::SelfCalibratingMeasurements,
+    BundleAdjustmentPriors, FixedVariableBlocks, PixelObservation, self_calibration::RadialCamera,
+    self_calibration::SelfCalibratingMeasurements,
 };
-use crate::numerics::refine::Options;
+use crate::numerics::refine::{Loss, Options};
 use crate::{BundleProblem, LinearSolver, ResidualSpace, SolveConfig, SolveError};
 use openmvg_core::{
     camera::{BrownConradyCamera, Camera, CameraError, CameraModel, RadialDistortion},
@@ -44,11 +45,6 @@ impl Lowered {
         if !matches!(problem.residual_space(), ResidualSpace::Pixels) {
             return Err(SolveError::Unsupported(
                 "self-calibration requires pixel residuals".to_owned(),
-            ));
-        }
-        if common_pose_variables(problem)? != CameraPoseVariables::RotationAndTranslation {
-            return Err(SolveError::Unsupported(
-                "self-calibration requires full-pose or fixed camera blocks".to_owned(),
             ));
         }
         for intrinsic in problem.intrinsics() {
@@ -74,7 +70,10 @@ impl Lowered {
                 ));
             }
         }
-        let plan = gauge_plan(problem)?.holding_anchor(problem);
+        // Control points that set the frame without a fixed observed pose are not supported with
+        // free intrinsics, as `Gauge` documents.
+        validate_anchor_policy(problem)?;
+        let plan = calibrated_gauge_plan(problem)?;
         let fixed_lenses: Vec<Option<Camera>> = problem
             .intrinsics()
             .iter()
@@ -173,37 +172,31 @@ pub(super) fn solve_self_calibrating(problem: &BundleProblem, config: &SolveConf
     unconstrained.dedup();
     if unconstrained.is_empty() {
         let rejected_candidate = report.step_rejections.candidate > 0;
-        return raise(problem, &lowered, &report, None, None, Vec::new())
+        return raise(problem, &lowered, &report, None, Vec::new())
             .map(|solution| (solution, rejected_candidate));
     }
     // Re-solve from the input state so the held groups' poses and points do not keep what the
     // first solve's drift along the weak direction absorbed. Fixing parameters only shrinks the
     // other groups' marginals, so they stay constrained. Another group can still run away in that
     // solve; it is held in turn, so every pass holds one more group and the passes end. The report
-    // counts the work of every pass.
+    // adds the work of the earlier passes to the last one's.
     drop(workspace);
-    let mut earlier = solve_report(&report, None, problem.gauge())?;
+    let mut earlier = report;
     loop {
         (lowered.poses, lowered.points, lowered.intrinsics) = initial.clone();
         for &group in &unconstrained {
             lowered.fixed_intrinsics[group] = true;
         }
         let (report, _) = refine_self_calibrating(&mut lowered, config, options)?;
+        let rejected_candidate = report.step_rejections.candidate > 0;
+        let report = report.with_earlier_work(&earlier);
         let invalid =
             invalid_refined_groups(problem, &lowered.intrinsics, &lowered.fixed_intrinsics);
         if invalid.is_empty() {
-            let rejected_candidate = report.step_rejections.candidate > 0;
-            return raise(
-                problem,
-                &lowered,
-                &report,
-                None,
-                Some(&earlier),
-                unconstrained,
-            )
-            .map(|solution| (solution, rejected_candidate));
+            return raise(problem, &lowered, &report, None, unconstrained)
+                .map(|solution| (solution, rejected_candidate));
         }
-        earlier = solve_report(&report, None, problem.gauge())?.continued_from(&earlier);
+        earlier = report;
         unconstrained.extend(invalid);
         unconstrained.sort_unstable();
     }
@@ -261,22 +254,10 @@ fn unconstrained_intrinsics(
     if !selected.contains(&true) {
         return Vec::new();
     }
-    let marginals = intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
-        &lowered.poses,
-        &lowered.points,
-        &lowered.intrinsics,
-        &selected,
-        &lowered.camera_to_intrinsic,
-        lowered.measurements(),
-        lowered.gauge,
-        lowered.fixed(),
-        workspace,
-        options.loss,
-        crate::numerics::refine::NoiseModel::Unit,
-    );
+    let marginals = intrinsic_marginals(lowered, &selected, workspace, options.loss);
     #[cfg(test)]
     let marginals = if CERTIFICATE_UNAVAILABLE_FOR_TEST.get() {
-        Err(crate::kernel::multi_view::sparse::SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite)
+        Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite)
     } else {
         marginals
     };
@@ -303,6 +284,55 @@ fn unconstrained_intrinsics(
             })
         })
         .map(|marginal| marginal.group)
+        .collect()
+}
+
+/// The marginal covariances of the `selected` groups' free intrinsics at `lowered`'s state, under
+/// unit pixel noise: what certification reads.
+fn intrinsic_marginals(
+    lowered: &Lowered,
+    selected: &[bool],
+    workspace: &mut SparseWorkspace,
+    loss: Loss,
+) -> Result<Vec<SparseIntrinsicMarginalCovariance>, SparseBundleAdjustmentCovarianceError> {
+    intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
+        &lowered.poses,
+        &lowered.points,
+        &lowered.intrinsics,
+        selected,
+        &lowered.camera_to_intrinsic,
+        lowered.measurements(),
+        lowered.gauge,
+        lowered.fixed(),
+        workspace,
+        loss,
+        crate::numerics::refine::NoiseModel::Unit,
+    )
+}
+
+/// The marginal standard deviations of each free group's `(log f, k1, k2)` prefix, under unit
+/// pixel noise, at the state the first solve of `problem` reaches: what certification reads.
+#[cfg(test)]
+pub(super) fn first_solve_intrinsic_deviations(problem: &BundleProblem) -> Vec<Vec<f64>> {
+    let config = SolveConfig::default();
+    let options = solver_options(problem, &config).expect("the test problem has valid options");
+    let mut lowered =
+        Lowered::try_self_calibrating(problem).expect("the test problem is supported");
+    let (_, mut workspace) =
+        refine_self_calibrating(&mut lowered, &config, options).expect("the test problem solves");
+    let selected: Vec<bool> = lowered
+        .fixed_intrinsics
+        .iter()
+        .map(|&fixed| !fixed)
+        .collect();
+    intrinsic_marginals(&lowered, &selected, &mut workspace, options.loss)
+        .expect("the test problem's final information factors")
+        .iter()
+        .map(|marginal| {
+            (0..marginal.dimension)
+                .map(|parameter| marginal.matrix[parameter][parameter].sqrt())
+                .collect()
+        })
         .collect()
 }
 
@@ -337,12 +367,13 @@ fn refine_self_calibrating(
         intrinsics: &lowered.fixed_intrinsics,
         intrinsic_dimensions: &lowered.intrinsic_dimensions,
     };
-    let topology = SparseTopology::grouped(
+    let topology = SparseTopology::grouped_with_pose_masks(
         lowered.poses.len(),
         lowered.intrinsics.len(),
         &lowered.camera_to_intrinsic,
         measurements,
         lowered.gauge,
+        &lowered.pose_masks,
     )
     .with_fixed_blocks(fixed);
     // Under Auto a self-calibrating solve keeps the default PCG tolerance, 1e-2 on `‖r‖/‖b‖`.

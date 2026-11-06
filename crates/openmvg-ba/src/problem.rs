@@ -128,7 +128,7 @@ pub enum IntrinsicCertification {
     Waived,
 }
 
-/// One indexed camera-intrinsic block and its variable mask.
+/// One camera-intrinsic block, its variable mask and its self-calibration policy.
 ///
 /// The [`IntrinsicVariables`] mask decides what a solve may change; [`IntrinsicVariables::FIXED`]
 /// alone holds the whole block. The fixed flag of the [`CameraIntrinsics`] itself
@@ -160,7 +160,7 @@ impl BundleIntrinsic {
         })
     }
 
-    /// The same block with `certification` as its self-calibration policy.
+    /// Set the self-calibration policy; [`IntrinsicCertification::Required`] by default.
     #[must_use]
     pub const fn with_certification(mut self, certification: IntrinsicCertification) -> Self {
         self.certification = certification;
@@ -398,9 +398,13 @@ impl RobustLoss {
 ///   farthest from it. The returned frame and scale then follow the start. Among the poses that
 ///   have observations, the anchor is the first fixed pose, else the first that holds its
 ///   center, else the first that holds its rotation, else the first one. When no pose holds its
-///   center, the anchor is held whole, rotation and center. Observed fixed world points (control
-///   points) set the frame themselves: with fixed intrinsics and no fixed pose, no pose is held;
-///   with free intrinsics, the solve returns `Unsupported` unless an observed pose is fixed.
+///   center, or every held center is one point and no pose holds its rotation, the anchor is held
+///   whole, rotation and center. One gap is not completed: held centers that all lie on one line,
+///   with no pose holding its rotation, leave the rotation about that line free, which no mask
+///   can hold, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported);
+///   hold a rotation, or a center off the line. Observed fixed world points (control points) set
+///   the frame themselves: with fixed intrinsics and no fixed pose, no pose is held; with free
+///   intrinsics, the solve returns `Unsupported` unless an observed pose is fixed.
 /// - [`Gauge::FixedBaseline`] holds pose `first` at its input value, whatever its
 ///   [`PoseVariables`] say, and sets the distance between the centers of `first` and `second` to
 ///   `distance`, which gives the result a known scale. When `distance` differs from the starting
@@ -418,8 +422,8 @@ impl RobustLoss {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Gauge {
-    /// Add no constraint of its own. Fixed poses, centers or world points determine what they
-    /// can, and the native adjuster holds the rest at its starting value (see the type docs).
+    /// No constraint of its own: fixed poses, centers or world points fix what they can, and the
+    /// native adjuster holds the rest at its starting value (see [free gauge](#free-gauge)).
     #[default]
     Free,
     /// Pose `first` anchors the gauge and the distance between the centers of `first`

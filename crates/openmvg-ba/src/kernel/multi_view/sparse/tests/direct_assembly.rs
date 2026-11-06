@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Direct Schur assembly determinism, rank-probe restoration, and auto-selection policy.
+//! Direct Schur assembly determinism, the rank certificate's untouched values, and auto-selection
+//! policy.
 
 use super::super::*;
 use super::fixture::fixture;
@@ -165,7 +166,7 @@ fn direct_assembly_is_thread_deterministic_and_matches_serial_numerically() {
 }
 
 #[test]
-fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
+fn free_gauge_rank_certificate_keeps_the_sparse_values() {
     let fixture = fixture(4, 32, 3);
     let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
@@ -200,11 +201,9 @@ fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
         .map(|value| value.to_bits())
         .collect();
 
-    let _ = assess_camera_rank_with_expected_nullity(
-        &mut workspace.core,
-        workspace.backend.direct_executor(),
-        &fixture.poses,
-        1,
+    assert_eq!(
+        certify_camera_rank(&mut workspace.core, &fixture.poses, 1),
+        SparseCameraRankAssessment::OnlyExpectedScaleGauge
     );
 
     let after: Vec<u64> = workspace

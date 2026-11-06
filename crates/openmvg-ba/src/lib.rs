@@ -113,6 +113,10 @@
 //! 3. The observability is [`Observability::FullRank`], or [`Observability::OnlyExpectedGauge`]
 //!    under [`Gauge::Free`]. [`Observability::NotAssessed`] fails the audit; it happens only
 //!    under an explicit workspace budget too small for the check, as [`LinearSolver`] explains.
+//!    After [`Observability::RankDeficient`], [`SolveReport::rank_deficient_poses`] lists the
+//!    cameras that the weakest direction moves, when the solver could locate it. When it names a
+//!    few cameras, remove them and solve again; when it names most of them, the weak spot is the
+//!    anchor or the gauge.
 //! 4. Under a robust loss, [`SolveReport::inlier_count`] is close to the number of observations
 //!    you expect to be good, out of [`SolveReport::observation_count`]. Far fewer inliers mean
 //!    the start is too far off or the scale too tight; all of them, when you know some matches

@@ -10,10 +10,8 @@
 //! The other differences live with what the workspace was built from:
 //!
 //! - one constructor body builds both kinds, each with its own layout (self-calibration fixes
-//!   camera 0 implicitly), execution estimates and rank certificate: a direct calibrated
-//!   workspace of at most 2048 coordinates certifies its rank on the dense spectrum, every other
-//!   workspace by sparse LLT, and a self-calibrating one reserves the certificate's values at
-//!   construction;
+//!   camera 0 implicitly) and execution estimates; both certify their rank by one shifted sparse
+//!   LLT, and a self-calibrating workspace reserves the reduced values for it at construction;
 //! - the shards balance different point work: calibrated retained shards the observations and
 //!   direct ones the unique cameras of each point, self-calibrating retained shards the cross
 //!   rows and direct ones the observations; calibrated calls with fixed points, priors or a

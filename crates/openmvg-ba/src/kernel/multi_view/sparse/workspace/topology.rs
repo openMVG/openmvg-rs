@@ -61,7 +61,7 @@ impl SparseProblemSignature {
             pose_variables,
             fixed_camera_poses: canonical_pose_mask(fixed.camera_poses, camera_count),
             fixed_points: canonical_mask(fixed.points, point_count),
-            pose_masks: legacy_pose_masks(camera_count, pose_variables, fixed.camera_poses),
+            pose_masks: anchored_pose_masks(camera_count, pose_variables, fixed.camera_poses),
             explicit_pose_masks: false,
             model_identity: None,
         })
@@ -260,81 +260,30 @@ pub(in crate::kernel::multi_view::sparse) struct ReducedLayout {
 }
 
 impl ReducedLayout {
-    pub(in crate::kernel::multi_view::sparse) fn try_calibrated(
-        camera_count: usize,
-        gauge: ScaleGauge,
-        pose_variables: CameraPoseVariables,
-        fixed_camera_poses: &[bool],
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let mut offsets = vec![0; camera_count];
-        let mut dimensions = vec![0; camera_count];
-        let mut dimension = 0usize;
-        for camera in 0..camera_count {
-            let local = if camera == 0
-                || (!fixed_camera_poses.is_empty() && fixed_camera_poses[camera])
-            {
-                0
-            } else if matches!(gauge, ScaleGauge::FixedBaseline { camera: fixed } if fixed == camera)
-            {
-                match pose_variables {
-                    CameraPoseVariables::RotationAndTranslation => 5,
-                    CameraPoseVariables::TranslationOnly => 2,
-                }
-            } else {
-                match pose_variables {
-                    CameraPoseVariables::RotationAndTranslation => 6,
-                    CameraPoseVariables::TranslationOnly => 3,
-                }
-            };
-            offsets[camera] = dimension;
-            dimensions[camera] = local;
-            dimension = dimension
-                .checked_add(local)
-                .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        }
-        Ok(Self {
-            camera_offsets: offsets,
-            camera_dimensions: dimensions,
-            intrinsic_offsets: Vec::new(),
-            intrinsic_dimensions: Vec::new(),
-            dimension,
-        })
-    }
-
-    pub(in crate::kernel::multi_view::sparse) fn try_calibrated_with_pose_masks(
-        camera_count: usize,
-        gauge: ScaleGauge,
+    /// The reduced system's coordinates: each camera's free pose coordinates in `masks` order,
+    /// three for a free rotation and three for a free translation, two on the baseline sphere for
+    /// the gauge camera's, then the free leading parameters of each of the
+    /// `intrinsic_group_count` intrinsic groups.
+    pub(in crate::kernel::multi_view::sparse) fn try_new(
         masks: &[crate::PoseVariables],
-        fixed_camera_poses: &[bool],
+        gauge: ScaleGauge,
+        intrinsic_group_count: usize,
+        fixed: FixedVariableBlocks<'_>,
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        if masks.len() != camera_count {
-            return Err(MultiViewBundleAdjustmentError::FixedBlockCountMismatch {
-                block: BundleAdjustmentBlock::WorldToCameraPose,
-                expected: camera_count,
-                actual: masks.len(),
-            });
-        }
+        let camera_count = masks.len();
         let mut layout = Self {
             camera_offsets: vec![0; camera_count],
             camera_dimensions: vec![0; camera_count],
-            intrinsic_offsets: Vec::new(),
-            intrinsic_dimensions: Vec::new(),
+            intrinsic_offsets: vec![0; intrinsic_group_count],
+            intrinsic_dimensions: vec![0; intrinsic_group_count],
             dimension: 0,
         };
         for (camera, &mask) in masks.iter().enumerate() {
-            let fixed = !fixed_camera_poses.is_empty() && fixed_camera_poses[camera];
             let constrained_translation = matches!(gauge,
                 ScaleGauge::FixedBaseline { camera: selected } if camera == selected);
-            let dimension = if fixed || mask.is_fixed() {
-                0
-            } else {
-                3 * usize::from(mask.rotation())
-                    + if mask.translation() {
-                        if constrained_translation { 2 } else { 3 }
-                    } else {
-                        0
-                    }
-            };
+            let translation = if constrained_translation { 2 } else { 3 };
+            let dimension =
+                3 * usize::from(mask.rotation()) + translation * usize::from(mask.translation());
             layout.camera_offsets[camera] = layout.dimension;
             layout.camera_dimensions[camera] = dimension;
             layout.dimension = layout
@@ -342,54 +291,16 @@ impl ReducedLayout {
                 .checked_add(dimension)
                 .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
         }
-        Ok(layout)
-    }
-
-    pub(in crate::kernel::multi_view::sparse) fn try_radial(
-        camera_count: usize,
-        intrinsic_group_count: usize,
-        gauge: ScaleGauge,
-        fixed: FixedVariableBlocks<'_>,
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let gauge_camera = match gauge {
-            ScaleGauge::Free => None,
-            ScaleGauge::FixedBaseline { camera } => Some(camera),
-        };
-        let mut dimension = 0usize;
-        let mut camera_offsets = vec![0; camera_count];
-        let mut camera_dimensions = vec![0; camera_count];
-        for camera in 0..camera_count {
-            let local =
-                if camera == 0 || (!fixed.camera_poses.is_empty() && fixed.camera_poses[camera]) {
-                    0
-                } else if gauge_camera == Some(camera) {
-                    5
-                } else {
-                    6
-                };
-            camera_offsets[camera] = dimension;
-            camera_dimensions[camera] = local;
-            dimension = dimension
-                .checked_add(local)
-                .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        }
-        let mut intrinsic_offsets = vec![0; intrinsic_group_count];
-        let mut intrinsic_dimensions = vec![0; intrinsic_group_count];
         for group in 0..intrinsic_group_count {
-            let local = fixed.intrinsic_dimension(group);
-            intrinsic_offsets[group] = dimension;
-            intrinsic_dimensions[group] = local;
-            dimension = dimension
-                .checked_add(local)
+            let dimension = fixed.intrinsic_dimension(group);
+            layout.intrinsic_offsets[group] = layout.dimension;
+            layout.intrinsic_dimensions[group] = dimension;
+            layout.dimension = layout
+                .dimension
+                .checked_add(dimension)
                 .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
         }
-        Ok(Self {
-            camera_offsets,
-            camera_dimensions,
-            intrinsic_offsets,
-            intrinsic_dimensions,
-            dimension,
-        })
+        Ok(layout)
     }
 
     pub(in crate::kernel::multi_view::sparse) const fn dimension(&self) -> usize {
@@ -512,7 +423,7 @@ fn validate_group_topology(
     Ok(())
 }
 
-fn legacy_pose_masks(
+fn anchored_pose_masks(
     camera_count: usize,
     variables: CameraPoseVariables,
     fixed: &[bool],
