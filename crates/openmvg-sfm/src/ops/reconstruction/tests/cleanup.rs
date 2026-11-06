@@ -601,6 +601,15 @@ fn pose_support_cleanup_rejects_landmarks_left_with_one_pose() {
 
 /// Views on a small baseline observe one landmark per track, with every view's pose posed.
 fn bearing_workspace(track_views: &[&[usize]]) -> SfmWorkspace {
+    bearing_workspace_on_poses(track_views, None)
+}
+
+/// [`bearing_workspace`] with view `v` on pose `view_poses[v]`, when given: views on one pose
+/// share its center.
+fn bearing_workspace_on_poses(
+    track_views: &[&[usize]],
+    view_poses: Option<&[usize]>,
+) -> SfmWorkspace {
     let centers = [
         Point3::new(0.0, 0.0, 0.0),
         Point3::new(0.5, 0.0, 0.0),
@@ -639,8 +648,9 @@ fn bearing_workspace(track_views: &[&[usize]]) -> SfmWorkspace {
             .unwrap(),
     )
     .unwrap();
-    let features = centers[..view_count]
-        .iter()
+    let pose_of = |view: usize| view_poses.map_or(view, |poses| poses[view]);
+    let features = (0..view_count)
+        .map(|view| &centers[pose_of(view)])
         .map(|center| {
             FeatureSet::try_new(
                 points
@@ -657,7 +667,7 @@ fn bearing_workspace(track_views: &[&[usize]]) -> SfmWorkspace {
             .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut workspace = SfmWorkspace::builder()
+    let mut builder = SfmWorkspace::builder()
         .image_meta(
             (0..view_count)
                 .map(|image| ImageMeta::external_id(format!("image-{image}"), 64, 48))
@@ -665,10 +675,13 @@ fn bearing_workspace(track_views: &[&[usize]]) -> SfmWorkspace {
         )
         .camera_models([Camera::try_pinhole(100.0, 100.0, 32.0, 24.0).unwrap()])
         .shared_intrinsic(IntrinsicId::new(0))
-        .tracks(tracks, features)
-        .build()
-        .unwrap();
-    for (image, center) in centers[..view_count].iter().enumerate() {
+        .tracks(tracks, features);
+    if let Some(poses) = view_poses {
+        builder = builder.view_poses(poses.iter().map(|&pose| crate::PoseId::new(pose)));
+    }
+    let mut workspace = builder.build().unwrap();
+    let pose_count = (0..view_count).map(pose_of).max().unwrap() + 1;
+    for (image, center) in centers[..pose_count].iter().enumerate() {
         workspace
             .set_pose(PoseRecord {
                 id: crate::PoseId::new(image),
@@ -744,4 +757,37 @@ fn underdetermined_pose_cleanup_never_leaves_fewer_than_three_poses() {
 
     assert!(report.is_empty());
     assert_eq!(workspace.registered_view_count(), 3);
+}
+
+#[test]
+fn rank_deficiency_peel_counts_views_and_refuses_a_shared_pose() {
+    // Views 3 and 4 share pose 3, and every view sees every landmark.
+    let all: &[usize] = &[0, 1, 2, 3, 4];
+    let mut workspace = bearing_workspace_on_poses(&[all; 6], Some(&[0, 1, 2, 3, 3]));
+    assert_eq!(workspace.pose_store().populated_count(), 4);
+    let poses_before = workspace.pose_store().clone();
+    let landmarks_before = workspace.landmarks().clone();
+
+    // The shared pose would take out both of its views: refused, as is a list over the cap.
+    assert!(
+        remove_poses(&mut workspace, &[crate::PoseId::new(3)], 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        remove_poses(
+            &mut workspace,
+            &[crate::PoseId::new(1), crate::PoseId::new(2)],
+            1
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(workspace.pose_store(), &poses_before);
+    assert_eq!(workspace.landmarks(), &landmarks_before);
+
+    let report = remove_poses(&mut workspace, &[crate::PoseId::new(2)], 1).unwrap();
+    assert_eq!(report.removed_views, vec![ViewId::new(2)]);
+    assert!(!workspace.has_pose(ViewId::new(2)));
+    assert_eq!(workspace.registered_view_count(), 4);
 }

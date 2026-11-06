@@ -1314,6 +1314,423 @@ mod post_fixed_rotation_cleanup_tests {
         assert_eq!(workspace.landmarks().active_count(), 4);
     }
 
+    /// Three views that see eight landmarks in general position and three on one line, and a
+    /// fourth view that sees only the three on the line. Each landmark it sees has three other
+    /// views, so the counts determine its pose, but turning it about the line changes no residual.
+    fn collinear_view_workspace() -> SfmWorkspace {
+        collinear_views_workspace(&[COLLINEAR_LINE], &[])
+    }
+
+    /// The line of [`collinear_view_workspace`].
+    const COLLINEAR_LINE: [Point3<f64>; 3] = [
+        Point3::new(-0.5, 0.3, 5.0),
+        Point3::new(0.0, 0.3, 5.5),
+        Point3::new(0.5, 0.3, 6.0),
+    ];
+
+    /// [`collinear_view_workspace`] with one view per line of `lines` (at most four), views 3 and
+    /// up, each of which sees only the three landmarks of its line, and verified two-view models
+    /// that agree with the starting poses for the `pairs` of views.
+    fn collinear_views_workspace(
+        lines: &[[Point3<f64>; 3]],
+        pairs: &[(usize, usize)],
+    ) -> SfmWorkspace {
+        let centers = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(0.6, 0.4, -0.5),
+            Point3::new(-0.5, 0.6, -0.4),
+            Point3::new(0.4, -0.6, -0.6),
+            Point3::new(-0.6, -0.4, -0.5),
+        ];
+        let centers = &centers[..3 + lines.len()];
+        let mut points = vec![
+            Point3::new(-0.8, -0.6, 4.0),
+            Point3::new(0.9, -0.5, 4.5),
+            Point3::new(-0.4, 0.8, 5.0),
+            Point3::new(0.6, 0.7, 5.5),
+            Point3::new(0.1, -0.2, 6.0),
+            Point3::new(-0.9, 0.1, 6.5),
+            Point3::new(1.1, 0.3, 4.2),
+            Point3::new(0.3, 1.2, 4.8),
+        ];
+        let general = points.len();
+        points.extend(lines.iter().flatten().copied());
+        let tracks = TrackSet::try_new(
+            (0..points.len())
+                .map(|track| {
+                    let views = match track.checked_sub(general) {
+                        None => vec![0, 1, 2],
+                        Some(on_line) => vec![0, 1, 2, 3 + on_line / 3],
+                    };
+                    test_track(track, &views)
+                })
+                .collect(),
+        )
+        .unwrap();
+        let feature_sets = centers
+            .iter()
+            .map(|center| {
+                FeatureSet::try_new(
+                    points
+                        .iter()
+                        .map(|point| {
+                            let camera_point = point.coords - center.coords;
+                            Point2::new(
+                                500.0 * camera_point.x / camera_point.z + 320.0,
+                                500.0 * camera_point.y / camera_point.z + 240.0,
+                            )
+                        })
+                        .collect(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut workspace = SfmWorkspace::builder()
+            .image_meta(
+                (0..centers.len())
+                    .map(|image| ImageMeta::external_id(format!("image-{image}"), 640, 480))
+                    .collect::<Vec<_>>(),
+            )
+            .camera_models(vec![
+                Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap(),
+            ])
+            .shared_intrinsic(IntrinsicId::new(0))
+            .imported_pairs(
+                pairs
+                    .iter()
+                    .map(|&(first, second)| (ViewId::new(first), ViewId::new(second))),
+            )
+            .tracks(tracks, feature_sets)
+            .build()
+            .unwrap();
+        for (image, &center) in centers.iter().enumerate() {
+            workspace
+                .set_pose(PoseRecord {
+                    id: crate::PoseId::new(image),
+                    pose: WorldToCameraPose::from_rotation_center(Rotation3::identity(), center)
+                        .unwrap(),
+                    component: Some(crate::ComponentId::new(0)),
+                })
+                .unwrap();
+        }
+        workspace.landmarks = Landmarks::try_new(
+            points
+                .into_iter()
+                .enumerate()
+                .map(|(index, point)| {
+                    // Start the landmarks off their positions, so the solve has work to do.
+                    let offset = 0.01 * (index % 3) as f64 - 0.01;
+                    Landmark::active(
+                        LandmarkId::new(index),
+                        TrackId::new(index),
+                        point + Vector3::new(offset, -offset, 2.0 * offset),
+                        openmvg_core::PixelResidual::ZERO,
+                        ObservationSupport::default(),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        refresh_primary_component(&mut workspace);
+        for pair_index in 0..workspace.pair_graph().len() {
+            let pair = workspace
+                .pair_graph()
+                .pair(PairId::new(pair_index))
+                .unwrap();
+            let direction = centers[pair.second().index()] - centers[pair.first().index()];
+            workspace
+                .geometric_models
+                .set(
+                    pair_index,
+                    GeometricModel::Essential {
+                        matrix: Matrix3::identity(),
+                        relative_pose: RelativePose::from_baseline_direction(
+                            Rotation3::identity(),
+                            UnitVector3::new_normalize(direction),
+                        )
+                        .unwrap(),
+                        evidence: ModelEvidence::try_new(
+                            InlierMask::all_inliers(1),
+                            ErrorStats::from_values(&[0.0], &[1.0]),
+                            openmvg_core::PixelThreshold::ONE_PIXEL.into(),
+                            "collinear-test",
+                            1,
+                            TerminationReason::Converged,
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        workspace
+    }
+
+    /// The released-rotation full bundle adjustment's configuration for `workspace`.
+    fn released_rotation_config(workspace: &SfmWorkspace) -> crate::ba::config::BundleAdjustConfig {
+        crate::ops::reconstruction::pipeline_ba_config_for_workspace(
+            workspace,
+            crate::ba::config::BundleAdjustConfig::default()
+                .with_scope(crate::ba::config::OptimizationScope::PosesAndPoints)
+                .with_robust_loss(openmvg_ba::RobustLoss::Cauchy(
+                    openmvg_ba::ResidualScale::Pixels(openmvg_core::PixelThreshold::FOUR_PIXELS),
+                )),
+        )
+    }
+
+    #[test]
+    fn released_rotation_peels_the_view_a_rank_deficiency_lies_on_and_solves_again() {
+        let config = released_rotation_config(&collinear_view_workspace());
+        let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
+        let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
+
+        // The structural peel keeps view 3, and a plain bundle adjustment is rejected.
+        let mut workspace = collinear_view_workspace();
+        let structural =
+            crate::ops::reconstruction::remove_underdetermined_poses(&mut workspace, 6).unwrap();
+        assert!(structural.removed_views.is_empty());
+        let rejected = workspace.bundle_adjust(&backend, &config).unwrap_err();
+        assert!(
+            matches!(
+                &rejected,
+                crate::SfmError::BundleAdjustmentProposalRejected { reason, .. }
+                    if *reason == crate::BundleAdjustmentFailure::proposal_rejected(
+                        crate::ba::backend::BaCommitRejection::RankDeficient
+                    )
+            ),
+            "{rejected:?}"
+        );
+        assert!(workspace.has_pose(ViewId::new(3)));
+
+        let mut removed = Vec::new();
+        let report = super::super::bundle_adjust_peeling_rank_deficient_poses(
+            &mut workspace,
+            &backend,
+            &config,
+            &mut removed,
+        )
+        .unwrap();
+
+        assert_eq!(removed, vec![ViewId::new(3)]);
+        assert_eq!(report.adjusted_cameras, 3);
+        assert!(!workspace.has_pose(ViewId::new(3)));
+        assert_eq!(workspace.registered_view_count(), 3);
+        assert_eq!(workspace.landmarks().active_count(), 11);
+    }
+
+    /// View 3's line passes through view 0's center, so turning view 3 about it keeps their
+    /// distance, which is all the gauge holds of view 3: the solver locates the deficiency on
+    /// view 3 alone. Removing it would leave the next problem without a gauge, so the proposal
+    /// keeps its recoverable rejection and nothing changes.
+    #[test]
+    fn released_rotation_does_not_peel_a_view_of_the_fixed_baseline_gauge() {
+        let mut workspace = collinear_views_workspace(
+            &[[
+                Point3::new(-0.4, 0.24, 4.0),
+                Point3::new(-0.45, 0.27, 4.5),
+                Point3::new(-0.5, 0.3, 5.0),
+            ]],
+            &[],
+        );
+        let distance = (workspace.pose(ViewId::new(3)).unwrap().pose.center()
+            - workspace.pose(ViewId::new(0)).unwrap().pose.center())
+        .norm();
+        workspace.components[0].gauge_scale_policy = GaugeScalePolicy::FixedBaseline {
+            first: ViewId::new(0),
+            second: ViewId::new(3),
+            distance,
+            unit: crate::config::LengthUnit::Arbitrary,
+        };
+        let config = released_rotation_config(&workspace);
+        let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
+        let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
+        let attempt =
+            crate::ops::reconstruction::bundle_adjust_attempt(&mut workspace, &backend, &config)
+                .unwrap();
+        assert!(matches!(
+            attempt,
+            crate::ops::reconstruction::BundleAttempt::RankDeficient { ref poses, .. }
+                if poses == &[crate::PoseId::new(3)]
+        ));
+        let poses_before = workspace.pose_store().clone();
+        let landmarks_before = workspace.landmarks().clone();
+        let components_before = workspace.components().to_vec();
+
+        let mut removed = Vec::new();
+        let error = super::super::bundle_adjust_peeling_rank_deficient_poses(
+            &mut workspace,
+            &backend,
+            &config,
+            &mut removed,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                crate::SfmError::BundleAdjustmentProposalRejected { reason, .. }
+                    if *reason == crate::BundleAdjustmentFailure::proposal_rejected(
+                        crate::ba::backend::BaCommitRejection::RankDeficient
+                    )
+            ),
+            "{error:?}"
+        );
+        assert!(super::super::recoverable_refinement_round_error(&error));
+        assert!(removed.is_empty());
+        assert_eq!(workspace.pose_store(), &poses_before);
+        assert_eq!(workspace.landmarks(), &landmarks_before);
+        assert_eq!(workspace.components(), components_before);
+    }
+
+    /// Four views on their own lines leave four near-null directions, which the solver locates on
+    /// more views than the two that the peel may remove from seven: the proposal keeps its
+    /// recoverable rejection, and nothing changes.
+    #[test]
+    fn released_rotation_does_not_peel_more_views_than_its_cap() {
+        let mut workspace = collinear_views_workspace(
+            &[
+                COLLINEAR_LINE,
+                [
+                    Point3::new(-0.6, -0.5, 4.5),
+                    Point3::new(-0.3, -0.2, 5.0),
+                    Point3::new(0.0, 0.1, 5.5),
+                ],
+                [
+                    Point3::new(0.4, 0.6, 4.4),
+                    Point3::new(0.6, 0.2, 4.9),
+                    Point3::new(0.8, -0.2, 5.4),
+                ],
+                [
+                    Point3::new(-0.2, 0.9, 6.0),
+                    Point3::new(-0.6, 0.6, 6.2),
+                    Point3::new(-1.0, 0.3, 6.4),
+                ],
+            ],
+            &[],
+        );
+        let config = released_rotation_config(&workspace);
+        let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
+        let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
+        let attempt =
+            crate::ops::reconstruction::bundle_adjust_attempt(&mut workspace, &backend, &config)
+                .unwrap();
+        assert!(matches!(
+            attempt,
+            crate::ops::reconstruction::BundleAttempt::RankDeficient { ref poses, .. }
+                if poses.len() > 2
+        ));
+        let poses_before = workspace.pose_store().clone();
+        let landmarks_before = workspace.landmarks().clone();
+        let components_before = workspace.components().to_vec();
+
+        let mut removed = Vec::new();
+        let error = super::super::bundle_adjust_peeling_rank_deficient_poses(
+            &mut workspace,
+            &backend,
+            &config,
+            &mut removed,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                crate::SfmError::BundleAdjustmentProposalRejected { reason, .. }
+                    if *reason == crate::BundleAdjustmentFailure::proposal_rejected(
+                        crate::ba::backend::BaCommitRejection::RankDeficient
+                    )
+            ),
+            "{error:?}"
+        );
+        assert!(super::super::recoverable_refinement_round_error(&error));
+        assert!(removed.is_empty());
+        assert_eq!(workspace.pose_store(), &poses_before);
+        assert_eq!(workspace.landmarks(), &landmarks_before);
+        assert_eq!(workspace.components(), components_before);
+    }
+
+    /// Every verified pair has view 3, so the peel that removes it leaves the candidate without
+    /// graph evidence: the graph check rolls the full bundle adjustment back, view 3 returns, and
+    /// the report lists no removed view.
+    #[test]
+    fn a_full_bundle_adjustment_rolled_back_after_a_peel_lists_no_removed_view() {
+        let mut workspace = collinear_views_workspace(&[COLLINEAR_LINE], &[(0, 3), (1, 3), (2, 3)]);
+        let preparation = prepare_fixed_rotation_structure(&mut workspace).unwrap();
+        assert!(preparation.removed_views.is_empty());
+        let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
+        let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
+
+        let report = finish_global_ba_retriangulate_inner(
+            &mut workspace,
+            &backend,
+            &AcceptingTriangulator,
+            f64::INFINITY,
+            0,
+            GlobalBaIterationLimits::default(),
+            preparation,
+            None,
+            SfmEventBranch::Main,
+            &mut EventEmitter::disabled(),
+        )
+        .unwrap();
+
+        // The peeled solve reached the graph check, which rejected it.
+        assert!(
+            report
+                .pose_trust
+                .initial_full_ba_candidate_trapped_views
+                .is_some()
+        );
+        assert!(report.full_bundle_adjustment.is_none());
+        assert!(report.rejected_full_bundle_adjustment);
+        assert!(
+            report
+                .removed_views_before_full_bundle_adjustment
+                .is_empty()
+        );
+        assert!(workspace.has_pose(ViewId::new(3)));
+        assert_eq!(workspace.registered_view_count(), 4);
+    }
+
+    /// The robust rounds peel as the full bundle adjustment does. With the full bundle adjustment
+    /// rolled back as above, view 3 is back, and the robust round's bundle adjustment finds the
+    /// same rank deficiency on it: the round removes view 3 and solves again, instead of rolling
+    /// back on the rejected proposal, and reaches the graph check, which rolls it back for the
+    /// same missing graph evidence.
+    #[test]
+    fn a_robust_round_peels_the_view_a_rank_deficiency_lies_on() {
+        let mut workspace = collinear_views_workspace(&[COLLINEAR_LINE], &[(0, 3), (1, 3), (2, 3)]);
+        let preparation = prepare_fixed_rotation_structure(&mut workspace).unwrap();
+        let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
+        let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
+
+        let report = finish_global_ba_retriangulate_inner(
+            &mut workspace,
+            &backend,
+            &AcceptingTriangulator,
+            f64::INFINITY,
+            1,
+            GlobalBaIterationLimits::default(),
+            preparation,
+            None,
+            SfmEventBranch::Main,
+            &mut EventEmitter::disabled(),
+        )
+        .unwrap();
+
+        assert!(report.rejected_full_bundle_adjustment);
+        assert_eq!(report.rejected_robust_round_count, 1);
+        assert!(
+            report
+                .pose_trust
+                .rejected_robust_candidate_trapped_views
+                .is_some()
+        );
+        assert!(workspace.has_pose(ViewId::new(3)));
+    }
+
     fn test_track(track: usize, images: &[usize]) -> Track {
         Track::try_new(
             TrackId::new(track),

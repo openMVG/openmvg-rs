@@ -13,6 +13,10 @@ pub struct GlobalRetriangulationRoundReport {
     pub retriangulation: crate::ops::reconstruction::RetriangulationReport,
     /// Cauchy pose/point bundle adjustment after the retriangulation.
     pub bundle_adjustment: crate::ops::reconstruction::BundleReport,
+    /// Views that a rank-deficient solve of that bundle adjustment located its deficiency on,
+    /// removed before it solved again, as the full bundle adjustment removes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_views: Vec<ViewId>,
     /// Landmarks rejected by the reprojection cleanup after the BA.
     pub removed_landmark_count: usize,
     /// Observations removed by that cleanup from landmarks that stay active.
@@ -338,8 +342,10 @@ pub struct GlobalFinishReport {
     /// rejection is transactional: the fixed-rotation result remains the valid candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_bundle_adjustment: Option<crate::ops::reconstruction::BundleReport>,
-    /// Posed views whose support observes a translation but not a released-rotation pose,
-    /// removed before the first full BA. Empty when that BA is rejected and rolled back.
+    /// Posed views removed for the first full BA: before it, those whose support observes a
+    /// translation but not a released-rotation pose; during it, those a rank-deficient solve
+    /// located its deficiency on, removed before it solved again. Empty when that BA is rejected
+    /// and rolled back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_views_before_full_bundle_adjustment: Vec<ViewId>,
     /// Whether releasing rotations was attempted but rejected numerically or by graph sanity.

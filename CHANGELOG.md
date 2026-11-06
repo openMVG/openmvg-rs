@@ -11,7 +11,8 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 Bundle adjustment changes after 0.1.0: problems gain a view table and camera rigs,
 self-calibration accepts more problems, the linear solver choice no longer depends on the thread
 count, and multi-view solves no longer depend on the units of the scene. A rank-deficient solve
-names the poses its deficiency lies on.
+names the poses its deficiency lies on, and the Global engine removes a few such views and
+solves again instead of rejecting its full bundle adjustment.
 
 ### Added
 
@@ -137,6 +138,12 @@ names the poses its deficiency lies on.
   takes its scale from those: the problem holds the baseline's first pose under `Gauge::Free`,
   where `openmvg-ba` now refuses a fixed baseline on top of another scale and such an adjustment
   was not applicable. A held second center keeps the baseline.
+- When the Global engine's full bundle adjustment, or a robust round after it, ends rank
+  deficient on a few weakly attached views, it removes them with the landmarks only they support
+  and solves again, where it rolled the scene back and could fail the whole reconstruction. The
+  removed views stay unregistered and are listed in
+  `GlobalFinishReport::removed_views_before_full_bundle_adjustment` and
+  `GlobalRetriangulationRoundReport::removed_views`.
 
 ### Removed
 

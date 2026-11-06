@@ -434,6 +434,54 @@ pub(crate) fn remove_underdetermined_poses(
     Ok(report)
 }
 
+/// Remove the `poses` that a refinement located a near-null direction of its camera system on,
+/// and the landmarks they leave without enough posed support.
+///
+/// It removes nothing when none of the poses is posed, when they hold more than `max_views`
+/// views, when one of them is shared by several views, or when fewer than three posed poses would
+/// remain. Like the structural peels, it leaves a shared pose to the solver's certificate:
+/// removing it would take out all of its views at once.
+pub(crate) fn remove_poses(
+    workspace: &mut SfmWorkspace,
+    poses: &[crate::PoseId],
+    max_views: usize,
+) -> Result<PoseSupportCleanupReport> {
+    let mut report = PoseSupportCleanupReport::default();
+    let mut views_by_pose = BTreeMap::<crate::PoseId, Vec<ViewId>>::new();
+    for (view, _) in workspace.registered_views() {
+        if let Some(pose) = workspace.pose_id(view) {
+            views_by_pose.entry(pose).or_default().push(view);
+        }
+    }
+    let removed: Vec<crate::PoseId> = poses
+        .iter()
+        .copied()
+        .filter(|pose| views_by_pose.contains_key(pose))
+        .collect();
+    let views = removed
+        .iter()
+        .map(|pose| views_by_pose[pose].len())
+        .sum::<usize>();
+    if removed.is_empty()
+        || views > max_views
+        || removed.iter().any(|pose| views_by_pose[pose].len() > 1)
+        || views_by_pose.len() - removed.len() < 3
+    {
+        return Ok(report);
+    }
+    for pose in &removed {
+        report
+            .removed_views
+            .extend(views_by_pose[pose].iter().copied());
+        workspace.poses.take(pose.index())?;
+    }
+    report.rounds = 1;
+    report.removed_views.sort_unstable();
+    report.rejected_landmarks = retain_posed_landmark_support(workspace)?;
+    refresh_primary_component(workspace);
+    Ok(report)
+}
+
 /// Keep one vertex-biconnected block of the active pose--landmark incidence graph.
 ///
 /// Connectivity alone is insufficient for fixed-rotation BA: two otherwise rigid incidence

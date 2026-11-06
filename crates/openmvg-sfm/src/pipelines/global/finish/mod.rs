@@ -329,7 +329,12 @@ fn finish_global_ba_retriangulate_inner(
     let mut initial_full_ba_candidate_graph = None;
     cancellation_point(progress)?;
     let (full_bundle_adjustment, rejected_full_bundle_adjustment) =
-        match workspace.bundle_adjust(ba, &full_config) {
+        match bundle_adjust_peeling_rank_deficient_poses(
+            workspace,
+            ba,
+            &full_config,
+            &mut removed_views_before_full_bundle_adjustment,
+        ) {
             Ok(report) => {
                 let candidate_graph = graph_consistency_stats(workspace);
                 events.emit(
@@ -397,11 +402,14 @@ fn finish_global_ba_retriangulate_inner(
             max_reproj,
             None,
         )?;
-        let bundle_adjustment = match workspace.bundle_adjust(
+        let mut removed_views = Vec::new();
+        let bundle_adjustment = match bundle_adjust_peeling_rank_deficient_poses(
+            workspace,
             ba,
             &full_config
                 .clone()
                 .with_max_iterations(iteration_limits.post_retriangulation),
+            &mut removed_views,
         ) {
             Ok(report) => report,
             Err(error) if recoverable_refinement_round_error(&error) => {
@@ -449,6 +457,7 @@ fn finish_global_ba_retriangulate_inner(
         robust_rounds.push(GlobalRetriangulationRoundReport {
             retriangulation,
             bundle_adjustment,
+            removed_views,
             removed_landmark_count: cleanup.rejected_landmarks,
             removed_observation_count: cleanup.removed_observations,
         });
@@ -521,6 +530,74 @@ fn finish_global_ba_retriangulate_inner(
                 .map(|graph| graph.trapped_views),
             final_candidate_trapped_views: graph_after.trapped_views,
         },
+    })
+}
+
+/// Largest number of times the full bundle adjustment peels located rank-deficient poses and
+/// solves again.
+const MAX_RANK_DEFICIENT_PEELS: usize = 3;
+
+/// A bundle adjustment of `workspace` with rotations released, the full one or a robust round's,
+/// peeling the poses that a rank-deficient proposal lies on.
+///
+/// Before it releases the rotations, the finish peels the poses that structure leaves
+/// underdetermined, because one such pose would veto every other camera. A near-null direction of
+/// the camera system that the counts cannot see vetoes them the same way, through the rank audit.
+/// So when the audit rejects a proposal whose solve is rank deficient and the solver located the
+/// direction on a few poses ([`openmvg_ba::SolveReport::rank_deficient_poses`]), those poses are
+/// removed, with the landmarks they leave unsupported, and the bundle adjustment runs again, at
+/// most [`MAX_RANK_DEFICIENT_PEELS`] times. A deficiency on more views than 2% of the registered
+/// views (at least two), on a view of a fixed-baseline gauge, or on a pose shared by several
+/// views is not peeled: the proposal stays rejected. The removed views are added to
+/// `removed_views`; the caller's transaction restores them when it rolls back. The robust rounds
+/// peel by the same rule, so a weak pair is removed wherever it first leaves the camera system
+/// rank deficient.
+fn bundle_adjust_peeling_rank_deficient_poses(
+    workspace: &mut SfmWorkspace,
+    ba: &dyn BundleAdjustmentBackend,
+    config: &BundleAdjustConfig,
+    removed_views: &mut Vec<crate::ViewId>,
+) -> Result<crate::ops::reconstruction::BundleReport> {
+    use crate::ops::reconstruction::{BundleAttempt, bundle_adjust_attempt, remove_poses};
+    let mut peels = 0;
+    loop {
+        match bundle_adjust_attempt(workspace, ba, config)? {
+            BundleAttempt::Committed(report) => return Ok(report),
+            BundleAttempt::RankDeficient { error, poses } => {
+                if peels == MAX_RANK_DEFICIENT_PEELS || holds_fixed_baseline_view(workspace, &poses)
+                {
+                    return Err(error);
+                }
+                let max_views = (workspace.registered_views().count() / 50).max(2);
+                let removed = remove_poses(workspace, &poses, max_views)?;
+                if removed.is_empty() {
+                    return Err(error);
+                }
+                removed_views.extend(removed.removed_views);
+                removed_views.sort_unstable();
+                removed_views.dedup();
+                peels += 1;
+            }
+        }
+    }
+}
+
+/// Whether `poses` hold a view of a component's fixed-baseline gauge. The solver never lists the
+/// anchor, whose pose the gauge holds, but it can list the second view, of which the gauge holds
+/// only the distance to the anchor. Without that view the gauge loses its endpoint, and the next
+/// problem fails to build with an error the finish does not recover from.
+fn holds_fixed_baseline_view(workspace: &SfmWorkspace, poses: &[crate::PoseId]) -> bool {
+    workspace.components().iter().any(|component| {
+        let crate::config::GaugeScalePolicy::FixedBaseline { first, second, .. } =
+            component.gauge_scale_policy
+        else {
+            return false;
+        };
+        [first, second].into_iter().any(|view| {
+            workspace
+                .pose_id(view)
+                .is_some_and(|pose| poses.contains(&pose))
+        })
     })
 }
 

@@ -67,6 +67,7 @@ pub(crate) fn run_self_calibration(
             GlobalRetriangulationRoundReport {
                 retriangulation,
                 bundle_adjustment: refit,
+                removed_views: Vec::new(),
                 removed_landmark_count: refit_cleanup.rejected_landmarks,
                 removed_observation_count: refit_cleanup.removed_observations,
             },

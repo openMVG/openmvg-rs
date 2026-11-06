@@ -181,6 +181,33 @@ pub fn bundle_adjust(
     ba: &dyn BundleAdjustmentBackend,
     cfg: &BundleAdjustConfig,
 ) -> Result<BundleReport> {
+    match bundle_adjust_attempt(workspace, ba, cfg)? {
+        BundleAttempt::Committed(report) => Ok(report),
+        BundleAttempt::RankDeficient { error, .. } => Err(error),
+    }
+}
+
+/// What [`bundle_adjust_attempt`] did.
+pub(crate) enum BundleAttempt {
+    /// The proposal passed its audit and was committed.
+    Committed(BundleReport),
+    /// The proposal failed its audit, for any reason, while its solve ended with a rank-deficient
+    /// camera system ([`openmvg_ba::Observability::RankDeficient`]), and the solver located the
+    /// poses that the deficiency lies on. `error` is the audit's rejection; nothing was committed.
+    RankDeficient {
+        error: SfmError,
+        poses: Vec<crate::PoseId>,
+    },
+}
+
+/// [`bundle_adjust`], except that a proposal that fails its audit while its solve is rank
+/// deficient, and whose deficiency the solver located, comes back with the poses it lies on for
+/// the caller to remove.
+pub(crate) fn bundle_adjust_attempt(
+    workspace: &mut SfmWorkspace,
+    ba: &dyn BundleAdjustmentBackend,
+    cfg: &BundleAdjustConfig,
+) -> Result<BundleAttempt> {
     if workspace.landmarks().is_empty() {
         return Err(SfmError::MissingPrerequisite {
             prerequisite: "landmarks",
@@ -193,7 +220,22 @@ pub fn bundle_adjust(
     let prepared =
         prepare_bundle_adjustment_problem(workspace, cfg, &std::collections::BTreeSet::new())?;
     let solution = propose_bundle_adjustment(ba, &prepared.problem, cfg)?;
-    certify_bundle_adjustment(ba, &prepared.problem, cfg, &solution)?;
+    if let Err(error) = certify_bundle_adjustment(ba, &prepared.problem, cfg, &solution) {
+        let rank_deficient = matches!(
+            solution.report().diagnostics().observability(),
+            openmvg_ba::Observability::RankDeficient
+        );
+        let poses: Vec<crate::PoseId> = solution
+            .report()
+            .rank_deficient_poses()
+            .iter()
+            .filter_map(|&pose| prepared.pose_ids.get(pose).copied())
+            .collect();
+        if rank_deficient && !poses.is_empty() {
+            return Ok(BundleAttempt::RankDeficient { error, poses });
+        }
+        return Err(error);
+    }
     // Landmarks the adjuster held out of the system it solved and certified are nuisance
     // parameters: the cameras stand without them, and their positions mean nothing.
     let unobservable: std::collections::BTreeSet<_> =
@@ -302,13 +344,13 @@ pub fn bundle_adjust(
         refresh_primary_component(workspace);
     }
 
-    Ok(BundleReport {
+    Ok(BundleAttempt::Committed(BundleReport {
         adjusted_cameras: solution.poses().len(),
         adjusted_landmarks: solution.points().len(),
         rejected_landmarks: refresh.rejected_landmarks + unobservable.len(),
         removed_observations: refresh.removed_observations,
         ba: report,
-    })
+    }))
 }
 
 pub(super) fn config_with_complete_shared_pose_fixes(
