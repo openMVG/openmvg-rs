@@ -46,6 +46,8 @@ solver choice no longer depends on the thread count.
 
 #### `openmvg-ba`
 
+- Breaking: `StepRejections` is `#[non_exhaustive]`: read its fields, and build one with
+  `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
   every sparse workspace.
 - `LinearSolver::Auto` estimates each camera solver's workspace from the problem's topology, and
@@ -57,6 +59,16 @@ solver choice no longer depends on the thread count.
   camera system in parallel, which changes their results at rounding level, and with the exact
   solver they evaluate candidate points in parallel. Results stay identical at every thread
   count.
+- The iterative camera solver starts from the same damping as the exact solver and measures its
+  conjugate-gradient residual in a norm that does not depend on the units of the scene. Results
+  change.
+- The stop tests of a multi-view solve are relative to the cost, so problems whose cost is far
+  below one, such as angular residuals, take more iterations and stop closer to their minimum.
+  The `SolveConfig` tolerances and `ConvergenceReason` document what each test measures; the
+  formulas can change in a later release.
+- Multi-view solves step in world units, bound each camera step by the angle it turns the camera
+  and floor the damping of rotation and translation apart, so their steps and stop tests do not
+  depend on the units of the scene. Results change.
 - A native solve with fixed intrinsics projects every camera through the `openmvg-core` camera
   model: solves with pinhole or undistorted Brown-Conrady cameras change at rounding level and
   accept any depth whose reciprocal is finite.
@@ -80,12 +92,16 @@ solver choice no longer depends on the thread count.
 - Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
   observability probe never returned: a point it cannot project makes its track weak.
 - Breaking, with `unstable-internals`: `MultiViewMeasurements::Pixel` (give pinhole cameras as Core
-  cameras in `FixedPerspective`).
+  cameras in `FixedPerspective`) and the `normalization_scale` accessors of the multi-view
+  covariances (covariances are in world units).
 
 ### Fixed
 
 #### `openmvg-ba`
 
+- A multi-view solve whose cost reductions are lost in the rounding of the measurements, such as
+  one that starts at the minimum of exact data, ends `Converged` instead of `Stalled`, which
+  `Solution::audit_for_commit` refused.
 - `Solution` measures a pixel residual through a spherical camera the shorter way around the
   image, where a prediction and a measurement a pixel apart across its left and right edges
   counted almost a full image width.

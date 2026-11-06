@@ -632,7 +632,6 @@ fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumula
                 &mut local,
                 value,
                 &point_priors[prior_index],
-                gauge.scene_scale,
                 prior_sqrt_scale,
             );
         }
@@ -742,10 +741,24 @@ pub(in crate::kernel::multi_view) fn finalize_assembly<H: HessianAccumulator>(
     assembly
 }
 
+/// Floor the damping diagonal of every unit-homogeneous block: each camera's rotation and
+/// translation (or baseline sphere) coordinates apart, and each intrinsic block. A floor relative
+/// to a block that mixes radians with lengths would depend on the units of the scene.
 pub(super) fn prepare_damping_diagonal(diagonal: &mut [f64], layout: VariableLayout<'_>) -> usize {
     let mut clamped = 0;
-    for (&offset, &dimension) in layout.offsets.iter().zip(layout.pose_dimensions) {
-        clamped += clamp_damping_block(&mut diagonal[offset..offset + dimension]);
+    for (camera, (&offset, &dimension)) in layout
+        .offsets
+        .iter()
+        .zip(layout.pose_dimensions)
+        .enumerate()
+    {
+        let rotation = if layout.pose_mask(camera).rotation() {
+            dimension.min(3)
+        } else {
+            0
+        };
+        let (rotation, translation) = diagonal[offset..offset + dimension].split_at_mut(rotation);
+        clamped += clamp_damping_block(rotation) + clamp_damping_block(translation);
     }
     for (&offset, &dimension) in layout
         .intrinsic_offsets
@@ -938,13 +951,7 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
             .get(point_prior_index)
             .filter(|prior| prior.point == point);
         if let Some(prior) = point_prior {
-            accumulate_point_prior(
-                &mut local,
-                value,
-                prior,
-                gauge.scene_scale,
-                prior_sqrt_scale,
-            );
+            accumulate_point_prior(&mut local, value, prior, prior_sqrt_scale);
             point_prior_index += 1;
         }
         assembly.cost += local.cost;

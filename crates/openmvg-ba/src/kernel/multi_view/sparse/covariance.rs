@@ -31,7 +31,7 @@ use crate::kernel::multi_view::self_calibration::{
     RadialCamera, SelfCalibratingMeasurements, radial_model,
 };
 use crate::kernel::multi_view::{
-    BundleAdjustmentPriors, FixedVariableBlocks, ScaleGauge, optimizer,
+    BundleAdjustmentPriors, FixedVariableBlocks, ScaleGauge,
     schur::{self, GaugeState},
     validation,
 };
@@ -44,7 +44,7 @@ use crate::numerics::refine::{Loss, NoiseModel};
 /// Selected full six-coordinate camera-pose marginal.
 ///
 /// Coordinates are three left-multiplicative rotation radians followed by
-/// three translations divided by the result's normalization scale.
+/// three translations, in the world units of the solved poses.
 #[must_use = "camera marginal covariance should be inspected"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +58,7 @@ pub struct SparseCameraMarginalCovariance {
 
 /// Selected three-coordinate Euclidean-point marginal.
 ///
-/// Point coordinates are divided by the result's normalization scale.
+/// Point coordinates are in the world units of the solved points.
 #[must_use = "point marginal covariance should be inspected"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,16 +100,6 @@ pub struct SparseBundleAdjustmentMarginalCovariances {
     pub uncertainty_model: UncertaintyModel,
     /// True because the supplied observation noise is included in information.
     pub observation_noise_whitened: bool,
-    normalization_scale: f64,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl SparseBundleAdjustmentMarginalCovariances {
-    /// Physical scene scale used to normalize translation and point tangents.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn normalization_scale(&self) -> f64 {
-        self.normalization_scale
-    }
 }
 
 /// Failure to compute selected sparse BA marginal covariance.
@@ -429,8 +419,7 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         .try_reserve_exact(selected_points.len())
         .map_err(|_| SparseBundleAdjustmentCovarianceError::OutputAllocation)?;
 
-    let normalization_scale = optimizer::scene_scale(poses, points, gauge);
-    let gauge_state = GaugeState::new(gauge, poses, normalization_scale);
+    let gauge_state = GaugeState::new(gauge, poses);
     let zero_weight = loss.sqrt_weight(0.0);
     if !(zero_weight.is_finite() && zero_weight > 0.0) {
         return Err(SparseBundleAdjustmentCovarianceError::NonFiniteInformation);
@@ -491,7 +480,6 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         points: point_marginals,
         uncertainty_model: uncertainty_model_for_loss(loss),
         observation_noise_whitened: true,
-        normalization_scale,
     })
 }
 
@@ -639,12 +627,11 @@ pub(crate) fn intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
     workspace
         .ensure_direct_storage()
         .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
-    let normalization_scale = optimizer::scene_scale(poses, points, gauge);
     let assembly = assemble_sparse(
         model,
         poses,
         points,
-        GaugeState::new(gauge, poses, normalization_scale),
+        GaugeState::new(gauge, poses),
         loss,
         noise,
         CERTIFICATION_DAMPING,
@@ -782,7 +769,6 @@ fn point_marginal(
             &mut local,
             &points[point_index],
             &priors.points[prior_index],
-            gauge.scene_scale,
             prior_sqrt_scale,
         );
     }

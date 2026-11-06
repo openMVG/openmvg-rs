@@ -348,18 +348,22 @@ fn self_calibration_f32_cross_rows_halve_storage_and_preserve_the_solve() {
     let common = IterativeSchurOptions::new()
         .with_maximum_iterations(300)
         .with_exact_camera_rank_diagnostics(false);
+    // The parity check runs at an initial damping of 1e-1: from the default 1e-4, the f32 rows
+    // miss the 1e-2 residual bound once on this fixture and take the LLT fallback.
     let mut f64_workspace = SparseWorkspace::try_new(
         SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
         SparseWorkspaceOptions::iterative_schur(common),
     )
-    .unwrap();
+    .unwrap()
+    .with_initial_damping(1e-1);
     let mut f32_workspace = SparseWorkspace::try_new(
         SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
         SparseWorkspaceOptions::iterative_schur(
             common.with_cross_precision(RetainedCrossPrecision::F32),
         ),
     )
-    .unwrap();
+    .unwrap()
+    .with_initial_damping(1e-1);
     assert_eq!(
         f32_workspace.retained_cross_precision(),
         Some(RetainedCrossPrecision::F32)

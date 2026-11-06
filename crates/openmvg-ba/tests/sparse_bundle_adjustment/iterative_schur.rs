@@ -513,7 +513,7 @@ fn iterative_schur_is_explicit_opt_in_and_converges_without_required_fallback() 
     );
     assert!(power.retained_schur_bytes() > 0);
     assert!(power.direct_numeric_bytes() > 0);
-    assert_eq!(power_report.initial_damping, 1e-1);
+    assert_eq!(power_report.initial_damping, 1e-4);
     assert!(power_report.iterative_camera_steps() > 0);
     assert!(power_report.final_damping.is_finite() && power_report.final_damping > 0.0);
     assert!(power_report.last_gain_ratio.is_none_or(f64::is_finite));

@@ -89,9 +89,9 @@ fn candidate_metric_storage_is_counted_with_or_without_fixed_points() {
     fixed_points[0] = true;
     let one_fixed_point = workspace(&fixed_points);
 
-    // The parallel operator sums every point's candidate metrics in point order, a fixed point's
-    // too, and the working set counts that buffer on its own.
-    let metric_bytes = truth_points.len() * std::mem::size_of::<[f64; 3]>();
+    // The parallel operator sums every point's candidate metrics, its cost and damping norm, in
+    // point order, a fixed point's too, and the working set counts that buffer on its own.
+    let metric_bytes = truth_points.len() * std::mem::size_of::<[f64; 2]>();
     for workspace in [&no_mask, &explicit_free, &one_fixed_point] {
         assert_eq!(
             workspace.solver_specific_working_set_bytes(),

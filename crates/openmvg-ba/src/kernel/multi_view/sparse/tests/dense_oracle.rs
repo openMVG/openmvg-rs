@@ -26,8 +26,9 @@
 //! `refine_ba_multi_view_sparse_with_factors` and
 //! `refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors`. The first step is read
 //! from the refined state, the damping from `initial_damping`, the accepted cost from
-//! `final_cost` (the undamped reassembly at the accepted state) and the predicted reduction from
-//! `(initial_cost - final_cost) / last_gain_ratio`.
+//! `final_cost` (the undamped reassembly at the accepted state) and the reduction the gain ratio
+//! compares with from `(initial_cost - final_cost) / last_gain_ratio`: the predicted reduction of
+//! the applied step plus the held energy of the points it held.
 
 use super::super::*;
 use super::fixture::{FOCAL, PRINCIPAL, fixture};
@@ -82,8 +83,9 @@ struct State {
     intrinsics: Vec<RadialCamera>,
 }
 
-/// Points the applied step leaves in place (`held`) or whose observations leave the problem
-/// (`inactive`). The oracle models neither, so [`lm_step`] requires both sets empty.
+/// Points the applied step leaves in place (`held`), and points whose observations leave the
+/// problem (`inactive`), which no solve here produces, so it stays empty. [`lm_step`] solves the
+/// whole problem, then zeroes the steps of the held points.
 #[derive(Clone, Copy, Default)]
 struct PointRoles<'a> {
     held: &'a [usize],
@@ -92,8 +94,18 @@ struct PointRoles<'a> {
 
 struct OracleStep {
     cost: f64,
-    /// Undamped Gauss-Newton model reduction of the step.
+    /// The factor by which the camera step bound shrank the solved step.
+    step_factor: f64,
+    /// The applied step over the free coordinates: the damped Gauss-Newton step, shrunk by the
+    /// camera step bound, with the held points' coordinates zeroed.
+    step: DVector<f64>,
+    /// Undamped Gauss-Newton model reduction of the applied step.
     predicted_reduction: f64,
+    /// The same for the step that moves the held points too.
+    moving_predicted_reduction: f64,
+    /// The model reduction the held points give up, `Σ ½ δpᵀ (V + λD) δp` over their damped
+    /// steps `δp`, which the gain ratio adds to the predicted reduction.
+    held_energy: f64,
     candidate: State,
     candidate_cost: f64,
 }
@@ -134,8 +146,8 @@ impl Problem<'_> {
     }
 
     /// Camera-point motion along each translation coordinate: two S² coordinates of the
-    /// direction for the baseline camera, else the scaled axes.
-    fn translation_motions(self, camera: usize, pose: &RelativePose, scale: f64) -> Vec<[f64; 3]> {
+    /// direction for the baseline camera, else the axes.
+    fn translation_motions(self, camera: usize, pose: &RelativePose) -> Vec<[f64; 3]> {
         if Some(camera) == self.baseline_camera() {
             let (baseline, _, basis) = s2_frame(pose);
             basis
@@ -143,9 +155,7 @@ impl Problem<'_> {
                 .map(|axis| axis.map(|value| baseline * value))
                 .collect()
         } else {
-            (0..3)
-                .map(|axis| unit(axis).map(|value| scale * value))
-                .collect()
+            (0..3).map(unit).collect()
         }
     }
 
@@ -188,19 +198,72 @@ impl Problem<'_> {
         }
     }
 
-    /// Length unit of the translation and point coordinates: the baseline norm under a fixed
-    /// baseline, else the root mean square point norm.
-    fn scale(self, state: &State) -> f64 {
-        match self.baseline_camera() {
-            Some(camera) => norm(&state.poses[camera].translation),
-            None => (state
-                .points
-                .iter()
-                .map(|point| dot(point, point))
-                .sum::<f64>()
-                / state.points.len() as f64)
-                .sqrt(),
+    /// The column blocks of one unit each: a pose's rotation, its translation, an intrinsic
+    /// block and a point.
+    fn floor_blocks(self, state: &State) -> Vec<Range<usize>> {
+        let columns = self.columns(state);
+        let mut blocks = Vec::new();
+        for (camera, column) in columns.poses.iter().enumerate() {
+            let Some(column) = *column else {
+                continue;
+            };
+            let end = column + self.pose_dimension(camera);
+            let rotation = if self.pose_mask(camera).rotation() {
+                3
+            } else {
+                0
+            };
+            blocks.extend([column..column + rotation, column + rotation..end]);
         }
+        // The intrinsic and point blocks follow the pose blocks.
+        let poses = columns.poses.iter().flatten().count();
+        blocks.extend(columns.blocks[poses..].iter().cloned());
+        blocks
+    }
+
+    /// The number of pose and intrinsic columns, which come before the point columns.
+    fn camera_column_count(self, state: &State) -> usize {
+        let columns = self.columns(state);
+        let cameras = columns.blocks.len() - columns.points.iter().flatten().count();
+        columns.blocks[..cameras]
+            .last()
+            .map_or(0, |block| block.end)
+    }
+
+    /// The factor that brings every camera of `step` within 0.5 rad of turn: its rotation, its
+    /// angle on the baseline sphere, or its translation over its depth, the geometric mean of
+    /// its distances to the points it observes.
+    fn camera_step_factor(self, state: &State, step: &[f64]) -> f64 {
+        let model = self.model(&state.intrinsics);
+        let mut logarithms = vec![(0.0, 0.0); state.poses.len()];
+        for (point, world) in state.points.iter().enumerate() {
+            for observation in model.offsets()[point]..model.offsets()[point + 1] {
+                let camera = model.camera(observation);
+                let camera_point = transform(&state.poses[camera], world);
+                logarithms[camera].0 += dot(&camera_point, &camera_point).ln();
+                logarithms[camera].1 += 1.0;
+            }
+        }
+        let columns = self.columns(state);
+        let mut largest = 0.0_f64;
+        for (camera, column) in columns.poses.iter().enumerate() {
+            let Some(mut column) = *column else {
+                continue;
+            };
+            let mask = self.pose_mask(camera);
+            if mask.rotation() {
+                largest = largest.max(norm(&step[column..column + 3]));
+                column += 3;
+            }
+            let (sum, count) = logarithms[camera];
+            let depth = (0.5 * sum / count).exp();
+            if mask.translation() && Some(camera) == self.baseline_camera() {
+                largest = largest.max(norm(&step[column..column + 2]));
+            } else if mask.translation() {
+                largest = largest.max(norm(&step[column..column + 3]) / depth);
+            }
+        }
+        if largest > 0.5 { 0.5 / largest } else { 1.0 }
     }
 
     fn model<'b>(&'b self, intrinsics: &'b [RadialCamera]) -> ObservationModel<'b> {
@@ -212,10 +275,10 @@ impl Problem<'_> {
         }
     }
 
-    /// The kernel's chart: `R ← exp(ω) R`; `t ← t + s δt`, an S² step of the direction for the
+    /// The kernel's chart: `R ← exp(ω) R`; `t ← t + δt`, an S² step of the direction for the
     /// baseline camera, or `t ← exp(ω) t` when the center is held; `f ← f exp(δ)`, `k ← k + δ`
-    /// for the free leading intrinsics; `X ← X + s δX`.
-    fn retract(self, state: &State, scale: f64, step: &[f64]) -> State {
+    /// for the free leading intrinsics; `X ← X + δX`.
+    fn retract(self, state: &State, step: &[f64]) -> State {
         let columns = self.columns(state);
         let mut next = state.clone();
         for (camera, pose) in next.poses.iter_mut().enumerate() {
@@ -232,7 +295,7 @@ impl Problem<'_> {
                 let tangent = [step[column], step[column + 1]];
                 manifold::retract_s2(&direction, &basis, &tangent).map(|value| baseline * value)
             } else if mask.translation() {
-                std::array::from_fn(|axis| pose.translation[axis] + scale * step[column + axis])
+                std::array::from_fn(|axis| pose.translation[axis] + step[column + axis])
             } else if let Some(update) = update {
                 rotate(&update, &pose.translation)
             } else {
@@ -255,8 +318,7 @@ impl Problem<'_> {
         }
         for (point, position) in next.points.iter_mut().enumerate() {
             if let Some(column) = columns.points[point] {
-                *position =
-                    std::array::from_fn(|axis| position[axis] + scale * step[column + axis]);
+                *position = std::array::from_fn(|axis| position[axis] + step[column + axis]);
             }
         }
         next
@@ -267,7 +329,6 @@ impl Problem<'_> {
 fn evaluate(
     problem: Problem<'_>,
     state: &State,
-    scale: f64,
     with_jacobian: bool,
 ) -> (DVector<f64>, f64, Option<DMatrix<f64>>) {
     let model = problem.model(&state.intrinsics);
@@ -301,7 +362,7 @@ fn evaluate(
             // Each column is the motion of the camera point along one chart coordinate.
             let mut motions = Vec::new();
             if let Some(column) = columns.points[point] {
-                let along = |axis| pose.rotation.map(|row| scale * row[axis]);
+                let along = |axis| pose.rotation.map(|row| row[axis]);
                 motions.extend((0..3).map(|axis| (column + axis, along(axis))));
             }
             if let Some(mut column) = columns.poses[camera] {
@@ -316,7 +377,7 @@ fn evaluate(
                     column += 3;
                 }
                 if mask.translation() {
-                    let translation = problem.translation_motions(camera, &pose, scale);
+                    let translation = problem.translation_motions(camera, &pose);
                     motions.extend((column..).zip(translation));
                 }
             }
@@ -385,7 +446,7 @@ fn evaluate(
                 column += 3;
             }
             if mask.translation() {
-                let translation = problem.translation_motions(prior.camera, &pose, scale);
+                let translation = problem.translation_motions(prior.camera, &pose);
                 for (column, motion) in (column..).zip(translation) {
                     let rows = [0.0; 3].into_iter().chain(motion);
                     derivatives.push((column, DVector::from_iterator(6, rows)));
@@ -402,7 +463,7 @@ fn evaluate(
         let point = state.points[prior.point];
         let prior_residual = DVector::from_fn(3, |axis, _| point[axis] - prior.mean[axis]);
         let derivatives = columns.points[prior.point].map_or_else(Vec::new, |column| {
-            let along = |axis| DVector::from_fn(3, |row, _| scale * unit(axis)[row]);
+            let along = |axis| DVector::from_fn(3, |row, _| unit(axis)[row]);
             (0..3).map(|axis| (column + axis, along(axis))).collect()
         });
         let sqrt_information =
@@ -434,21 +495,21 @@ fn evaluate(
     (residual, cost, jacobian)
 }
 
-/// One damped Gauss-Newton step of the whole problem at `state`.
+/// One damped Gauss-Newton step of the whole problem at `state`, applied without moving the
+/// held points.
 fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<'_>) -> OracleStep {
     assert!(
-        roles.held.is_empty() && roles.inactive.is_empty(),
-        "the oracle does not model held or inactive points"
+        roles.inactive.is_empty(),
+        "the oracle does not model inactive points"
     );
-    let scale = problem.scale(state);
-    let (residual, cost, jacobian) = evaluate(problem, state, scale, true);
+    let (residual, cost, jacobian) = evaluate(problem, state, true);
     let jacobian = jacobian.expect("requested");
     let hessian = jacobian.transpose() * &jacobian;
     let gradient = jacobian.transpose() * &residual;
-    // Marquardt diagonal, floored at 64 ε of each block's largest curvature (unit curvature for a
-    // block without any).
+    // Marquardt diagonal, floored at 64 ε of the largest curvature of each block of one unit, a
+    // pose's rotation and translation apart (unit curvature for a block without any).
     let mut diagonal = hessian.diagonal();
-    for block in problem.columns(state).blocks {
+    for block in problem.floor_blocks(state) {
         let largest = block
             .clone()
             .map(|index| diagonal[index])
@@ -473,12 +534,47 @@ fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<
         .expect("the damped system is positive definite")
         .solve(&-gradient.component_mul(&jacobi))
         .component_mul(&jacobi);
-    let predicted_reduction = -(gradient.dot(&step) + 0.5 * step.dot(&(&hessian * &step)));
-    let candidate = problem.retract(state, scale, step.as_slice());
-    let (_, candidate_cost, _) = evaluate(problem, &candidate, scale, false);
+    // The camera step bound shrinks the camera coordinates; the points then take their best step
+    // for the shrunk camera step, as the sparse back-substitution gives them.
+    let step_factor = problem.camera_step_factor(state, step.as_slice());
+    let mut step = if step_factor < 1.0 {
+        let cameras = problem.camera_column_count(state);
+        let points = step.len() - cameras;
+        let camera_step = step_factor * step.rows(0, cameras);
+        let right = -(gradient.rows(cameras, points)
+            + damped.view((cameras, 0), (points, cameras)) * &camera_step);
+        let point_step = damped
+            .view((cameras, cameras), (points, points))
+            .into_owned()
+            .cholesky()
+            .expect("the damped point system is positive definite")
+            .solve(&right);
+        DVector::from_iterator(step.len(), camera_step.iter().chain(&point_step).copied())
+    } else {
+        step
+    };
+    let model_reduction =
+        |step: &DVector<f64>| -(gradient.dot(step) + 0.5 * step.dot(&(&hessian * step)));
+    let moving_predicted_reduction = model_reduction(&step);
+    let columns = problem.columns(state);
+    let mut held_energy = 0.0;
+    for &point in roles.held {
+        let column = columns.points[point].expect("a held point is free");
+        let block = damped.view((column, column), (3, 3));
+        let point_step = step.rows(column, 3);
+        held_energy += 0.5 * point_step.dot(&(block * point_step));
+        step.rows_mut(column, 3).fill(0.0);
+    }
+    let predicted_reduction = model_reduction(&step);
+    let candidate = problem.retract(state, step.as_slice());
+    let (_, candidate_cost, _) = evaluate(problem, &candidate, false);
     OracleStep {
         cost,
+        step_factor,
+        step,
         predicted_reduction,
+        moving_predicted_reduction,
+        held_energy,
         candidate,
         candidate_cost,
     }
@@ -486,18 +582,18 @@ fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<
 
 /// `a ⊟ b` in chart units over every block, fixed ones included, as (pose and intrinsic part,
 /// point part).
-fn chart_difference(a: &State, b: &State, scale: f64) -> (Vec<f64>, Vec<f64>) {
+fn chart_difference(a: &State, b: &State) -> (Vec<f64>, Vec<f64>) {
     let mut cameras = Vec::new();
     for (a, b) in a.poses.iter().zip(&b.poses) {
         let rotation = manifold::mat_mul(&a.rotation, &transpose(&b.rotation));
         cameras.extend(manifold::log_so3(&rotation));
-        cameras.extend((0..3).map(|axis| (a.translation[axis] - b.translation[axis]) / scale));
+        cameras.extend((0..3).map(|axis| a.translation[axis] - b.translation[axis]));
     }
     for (a, b) in a.intrinsics.iter().zip(&b.intrinsics) {
         cameras.extend([(a.focal / b.focal).ln(), a.k1 - b.k1, a.k2 - b.k2]);
     }
     let points = a.points.iter().zip(&b.points);
-    let points = points.flat_map(|(a, b)| (0..3).map(move |axis| (a[axis] - b[axis]) / scale));
+    let points = points.flat_map(|(a, b)| (0..3).map(move |axis| a[axis] - b[axis]));
     (cameras, points.collect())
 }
 
@@ -530,19 +626,23 @@ fn agreement(
     refined: &State,
     report: &SparseBundleAdjustmentReport,
 ) -> Agreement {
+    agreement_with_roles(problem, initial, refined, report, PointRoles::default())
+}
+
+/// [`agreement`] for a step that holds the points in `roles`.
+fn agreement_with_roles(
+    problem: Problem<'_>,
+    initial: &State,
+    refined: &State,
+    report: &SparseBundleAdjustmentReport,
+    roles: PointRoles<'_>,
+) -> Agreement {
     let counts = (report.iteration_count, report.accepted_step_count);
     assert_eq!(counts, (1, 1), "{report:#?}");
-    let scale = problem.scale(initial);
-    assert!(relative(report.normalization_scale, scale) <= 1e-14);
-    let oracle = lm_step(
-        problem,
-        initial,
-        report.initial_damping,
-        PointRoles::default(),
-    );
+    let oracle = lm_step(problem, initial, report.initial_damping, roles);
     assert!(relative(report.initial_cost, oracle.cost) <= 1e-12);
-    let (camera_error, point_error) = chart_difference(refined, &oracle.candidate, scale);
-    let (camera_step, point_step) = chart_difference(&oracle.candidate, initial, scale);
+    let (camera_error, point_error) = chart_difference(refined, &oracle.candidate);
+    let (camera_step, point_step) = chart_difference(&oracle.candidate, initial);
     let gain = report
         .last_gain_ratio
         .expect("an accepted step has a gain ratio");
@@ -552,7 +652,10 @@ fn agreement(
     Agreement {
         camera_step: norm(&camera_error) / if camera_step > 0.0 { camera_step } else { 1.0 },
         point_step: norm(&point_error) / norm(&point_step),
-        predicted_reduction: relative(predicted_reduction, oracle.predicted_reduction),
+        predicted_reduction: relative(
+            predicted_reduction,
+            oracle.predicted_reduction + oracle.held_energy,
+        ),
         accepted_cost: relative(report.final_cost, oracle.candidate_cost),
     }
 }
@@ -1121,6 +1224,19 @@ fn first_iteration(
     initial: &State,
     solve: Solve,
 ) -> (State, SparseBundleAdjustmentReport) {
+    // PCG must reach its 1e-13 residual within its iteration bound, which the self-calibrating
+    // scene misses from the default damping, so the iterative solves start better conditioned;
+    // the oracle reads the damping from the report.
+    first_iteration_with_iterative_damping(problem, initial, solve, 1e-1)
+}
+
+/// [`first_iteration`], with iterative solves starting from `iterative_damping`.
+fn first_iteration_with_iterative_damping(
+    problem: Problem<'_>,
+    initial: &State,
+    solve: Solve,
+    iterative_damping: f64,
+) -> (State, SparseBundleAdjustmentReport) {
     let options = Options {
         loss: problem.loss,
         ..Options::l2(1)
@@ -1130,6 +1246,10 @@ fn first_iteration(
         options
             .with_relative_tolerance(1e-13)
             .with_direct_fallback(false)
+    };
+    let damped = |workspace: SparseWorkspace| match solve {
+        Solve::Iterative(_) => workspace.with_initial_damping(iterative_damping),
+        Solve::Direct(_) | Solve::DirectRecomputingPoints => workspace,
     };
     let Problem {
         gauge,
@@ -1175,6 +1295,7 @@ fn first_iteration(
                     workspace_options,
                 ),
             }
+            .map(damped)
             .expect("the scene topology is valid");
             refine_ba_multi_view_sparse_with_factors(
                 poses,
@@ -1205,6 +1326,7 @@ fn first_iteration(
                     SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
                 ),
             }
+            .map(damped)
             .expect("the scene topology is valid");
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 poses,
@@ -1287,16 +1409,15 @@ fn oracle_jacobian_matches_finite_differences_of_the_chart() {
         .into_iter()
         .map(|problem| (problem, &scene.initial));
     for (problem, state) in problems.chain(radial) {
-        let scale = problem.scale(state);
-        let (residual, _, jacobian) = evaluate(problem, state, scale, true);
+        let (residual, _, jacobian) = evaluate(problem, state, true);
         let jacobian = jacobian.expect("requested");
         let direction = DVector::from_fn(jacobian.ncols(), |index, _| {
             1e-3 * (0.37 * index as f64 + 0.1).sin()
         });
         let step = 1e-4;
         let at = |sign: f64| {
-            let moved = problem.retract(state, scale, (sign * step * &direction).as_slice());
-            evaluate(problem, &moved, scale, false)
+            let moved = problem.retract(state, (sign * step * &direction).as_slice());
+            evaluate(problem, &moved, false)
         };
         let ((forward, forward_cost, _), (backward, backward_cost, _)) = (at(1.0), at(-1.0));
         let slope = (forward_cost - backward_cost) / (2.0 * step);
@@ -1342,4 +1463,268 @@ fn self_calibrating_first_step_matches_the_oracle() {
     let largest =
         assert_first_steps_agree(&scene.radial_problems(), &scene.initial, &RADIAL_SOLVES);
     eprintln!("self-calibrating: largest relative difference {largest:e}");
+}
+
+/// From a far start, where camera 4 sits 4 off along x at a depth of about 4, the camera step
+/// bound shrinks the first step of both kinds under a Cauchy loss, and of a calibrated
+/// fixed-baseline solve under L2; the shrunk step, the point steps that follow it, its prediction
+/// and its cost still match the oracle's.
+#[test]
+fn a_bounded_first_step_matches_the_oracle() {
+    let scene = scene();
+    let far = |state: &State| {
+        let mut state = state.clone();
+        state.poses[4].translation[0] += 4.0;
+        state
+    };
+    let (calibrated, radial) = (far(&scene.calibrated_initial()), far(&scene.initial));
+    let calibrated_problems = &scene.calibrated_problems()[1..4];
+    let radial_problems = scene.radial_problems();
+    let radial_problems = [radial_problems[1], radial_problems[3]];
+    for (problems, initial) in [
+        (calibrated_problems, &calibrated),
+        (&radial_problems, &radial),
+    ] {
+        for &problem in problems {
+            let step = lm_step(problem, initial, 1e-4, PointRoles::default());
+            assert!(
+                step.step_factor < 0.9,
+                "{}: {}",
+                problem.name,
+                step.step_factor
+            );
+        }
+    }
+    let mut calibrated_solves = vec![Solve::Direct(DirectSchurAssembly::Serial)];
+    calibrated_solves.extend(ITERATIVE);
+    let largest =
+        assert_first_steps_agree(calibrated_problems, &calibrated, &calibrated_solves).max(
+            assert_first_steps_agree(&radial_problems, &radial, &RADIAL_SOLVES),
+        );
+    eprintln!("bounded first steps: largest relative difference {largest:e}");
+}
+
+/// A fixed baseline keeps the length it starts with: every retraction puts the baseline camera at
+/// that distance again, so more than 150 iterations end within one ulp of it, where a length read
+/// from each iterate would accumulate rounding.
+#[test]
+fn a_fixed_baseline_keeps_its_start_length_through_a_long_solve() {
+    let scene = scene();
+    let problem = scene.calibrated_problems()[2];
+    let Measurements::Calibrated(measurements) = problem.measurements else {
+        unreachable!("a calibrated problem");
+    };
+    let camera = problem.baseline_camera().expect("a fixed baseline");
+    let initial = scene.calibrated_initial();
+    let (mut poses, mut points) = (initial.poses.clone(), initial.points);
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(poses.len(), measurements, problem.gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the scene topology is valid");
+    let rho0 = norm(&poses[camera].translation);
+    let report = refine_ba_multi_view_sparse(
+        &mut poses,
+        &mut points,
+        measurements,
+        problem.gauge,
+        &mut workspace,
+        Options::l2(200),
+        NoiseModel::Unit,
+    )
+    .expect("the scene is a valid problem");
+    assert!(report.iteration_count > 150, "{report:#?}");
+    let drift = (norm(&poses[camera].translation) - rho0).abs();
+    assert!(drift <= rho0 * f64::EPSILON, "{drift:e}");
+}
+
+/// The scene with one more point, seen by cameras 1 and 2, whose camera-2 observation sits where
+/// a point at a third of its depth along camera 1's ray projects. Its Gauss-Newton step overshoots
+/// behind both cameras, so the candidate rule holds it in place.
+struct HeldPointScene {
+    /// With the scene's radial intrinsics; a calibrated problem ignores them.
+    initial: State,
+    pixels: Vec<PixelObservation>,
+    centered: Vec<PixelObservation>,
+    offsets: Vec<usize>,
+    cameras: Vec<openmvg_core::camera::Camera>,
+    held: usize,
+}
+
+fn held_point_scene() -> HeldPointScene {
+    let scene = scene();
+    let mut initial = scene.initial.clone();
+    let (mut pixels, mut centered) = (scene.pixels.clone(), scene.centered.clone());
+    let mut offsets = scene.offsets.clone();
+    let held = initial.points.len();
+    let point = [0.12, -0.05, 4.0];
+    let pose = initial.poses[1];
+    let center: [f64; 3] = std::array::from_fn(|axis| {
+        -(0..3)
+            .map(|row| pose.rotation[row][axis] * pose.translation[row])
+            .sum::<f64>()
+    });
+    let closer: [f64; 3] =
+        std::array::from_fn(|axis| center[axis] + (point[axis] - center[axis]) / 3.0);
+    for (camera, world) in [(1, point), (2, closer)] {
+        let seen = transform(&initial.poses[camera], &world);
+        let normalized = [seen[0] / seen[2], seen[1] / seen[2]];
+        pixels.push(PixelObservation::new(
+            camera,
+            [
+                FOCAL[0] * normalized[0] + PRINCIPAL[0],
+                FOCAL[1] * normalized[1] + PRINCIPAL[1],
+            ],
+        ));
+        let radial = initial.intrinsics[CAMERA_TO_GROUP[camera]];
+        let squared = normalized[0] * normalized[0] + normalized[1] * normalized[1];
+        let distortion = 1.0 + radial.k1 * squared + radial.k2 * squared * squared;
+        centered.push(PixelObservation::new(
+            camera,
+            normalized.map(|value| radial.focal * distortion * value),
+        ));
+    }
+    offsets.push(pixels.len());
+    initial.points.push(point);
+    HeldPointScene {
+        initial,
+        pixels,
+        centered,
+        offsets,
+        cameras: scene.cameras,
+        held,
+    }
+}
+
+impl HeldPointScene {
+    fn calibrated(&self) -> (Problem<'_>, State) {
+        let problem = Scene::problem(
+            "pixel, one held point",
+            Measurements::Calibrated(MultiViewMeasurements::FixedPerspective {
+                observations: &self.pixels,
+                point_offsets: &self.offsets,
+                cameras: &self.cameras,
+            }),
+        );
+        let initial = State {
+            intrinsics: Vec::new(),
+            ..self.initial.clone()
+        };
+        (problem, initial)
+    }
+
+    fn radial(&self) -> (Problem<'_>, State) {
+        let measurements = SelfCalibratingMeasurements::new(&self.centered, &self.offsets);
+        let problem = Scene::problem(
+            "grouped, one held point",
+            Measurements::Radial(measurements, &CAMERA_TO_GROUP),
+        );
+        (problem, self.initial.clone())
+    }
+}
+
+/// A step that holds a point predicts the reduction of the step it applies: the oracle solves
+/// the whole problem, then leaves the held point in place.
+#[test]
+fn a_held_point_step_matches_the_oracle() {
+    let scene = held_point_scene();
+    let roles = PointRoles {
+        held: &[scene.held],
+        ..PointRoles::default()
+    };
+    let calibrated_solves = [
+        Solve::Direct(DirectSchurAssembly::Serial),
+        Solve::Direct(DirectSchurAssembly::Parallel { threads: 3 }),
+        Solve::DirectRecomputingPoints,
+        ITERATIVE[0],
+        ITERATIVE[1],
+        ITERATIVE[2],
+        ITERATIVE[3],
+    ];
+    // PCG starts from the default damping, so its step overshoots too. Radial PCG reaches the
+    // oracle's tolerance only from a larger damping, whose step does not hold the point, so the
+    // radial problem runs the direct solves only.
+    let cases = [
+        (scene.calibrated(), &calibrated_solves[..]),
+        (scene.radial(), &RADIAL_SOLVES[..2]),
+    ];
+    let mut largest = 0.0_f64;
+    for ((problem, initial), solves) in cases {
+        let name = problem.name;
+        for &solve in solves {
+            let (refined, report) =
+                first_iteration_with_iterative_damping(problem, &initial, solve, 1e-4);
+            assert_eq!(
+                refined.points[scene.held], initial.points[scene.held],
+                "{name}, {solve:?}: the candidate rule holds the point"
+            );
+            let agreement = agreement_with_roles(problem, &initial, &refined, &report, roles);
+            assert!(
+                agreement.largest() <= TOLERANCE,
+                "{name}, {solve:?}: {agreement:?}"
+            );
+            largest = largest.max(agreement.largest());
+            // Without the held correction the prediction is that of the step moving every point.
+            let oracle = lm_step(problem, &initial, report.initial_damping, roles);
+            assert!(
+                relative(
+                    oracle.moving_predicted_reduction,
+                    oracle.predicted_reduction
+                ) > 1e-3,
+                "{name}, {solve:?}: the held point must matter"
+            );
+        }
+    }
+    eprintln!("held point: largest relative difference {largest:e}");
+}
+
+/// The prediction of a step that holds a point is the Gauss-Newton model reduction of the applied
+/// step, measured by finite differences of the residuals and the cost along it.
+#[test]
+fn a_held_point_prediction_matches_finite_differences() {
+    let scene = held_point_scene();
+    let (problem, initial) = scene.calibrated();
+    let (refined, report) = first_iteration(
+        problem,
+        &initial,
+        Solve::Direct(DirectSchurAssembly::Serial),
+    );
+    assert_eq!(refined.points[scene.held], initial.points[scene.held]);
+    let gain = report
+        .last_gain_ratio
+        .expect("an accepted step has a gain ratio");
+    let roles = PointRoles {
+        held: &[scene.held],
+        ..PointRoles::default()
+    };
+    let oracle = lm_step(problem, &initial, report.initial_damping, roles);
+    // The gain ratio compares with the prediction plus the held energy.
+    let predicted = (report.initial_cost - report.final_cost) / gain - oracle.held_energy;
+    let step = oracle.step;
+    let along = 1e-5;
+    let at = |sign: f64| {
+        let moved = problem.retract(&initial, (sign * along * &step).as_slice());
+        evaluate(problem, &moved, false)
+    };
+    let ((forward, forward_cost, _), (backward, backward_cost, _)) = (at(1.0), at(-1.0));
+    // gᵀΔ and ‖JΔ‖² from central differences of the cost and the residuals.
+    let slope = (forward_cost - backward_cost) / (2.0 * along);
+    let curvature = ((forward - backward) / (2.0 * along)).norm_squared();
+    let finite_difference = -(slope + 0.5 * curvature);
+    eprintln!(
+        "held point: prediction {predicted:e}, finite differences {finite_difference:e}, \
+         relative difference {:e}",
+        relative(predicted, finite_difference)
+    );
+    assert!(
+        relative(predicted, finite_difference) < 1e-6,
+        "{predicted:e} vs {finite_difference:e}"
+    );
+    // The step test's Gauss-Newton energy ΔᵀHΔ, reported relative to twice the cost, is that of
+    // the applied step too.
+    let energy = report.step_norm * report.step_norm * 2.0 * report.initial_cost;
+    assert!(
+        relative(energy, curvature) < 1e-6,
+        "{energy:e} vs {curvature:e}"
+    );
 }

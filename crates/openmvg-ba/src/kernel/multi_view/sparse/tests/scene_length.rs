@@ -3,10 +3,10 @@
 
 //! The scene length of the candidate rule is not inflated by a far point.
 //!
-//! A camera counts as collapsed onto a point nearer than a fraction of the scene length. Taken as
-//! the root mean square of the point coordinates (the free kernel gauge) or the distance to the
-//! farthest camera (the native free-scale gauge), that length grew with one far point or camera,
-//! and every other point was then held at its input position while only the cameras moved.
+//! A camera counts as collapsed onto a point nearer than a fraction of the scene length. A scene
+//! length taken as the root mean square of the point coordinates, or as the distance to the
+//! farthest camera, grows with one far point or camera; every other point then falls under the
+//! fraction and is held at its input position while only the cameras move.
 
 use super::super::*;
 use super::fixture::{FOCAL, Fixture, PRINCIPAL, fixture, project};
@@ -139,7 +139,12 @@ fn one_far_point_does_not_hold_the_others_in_self_calibration() {
             SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
         ),
     };
-    for kind in 0..3 {
+    for kind in [
+        0,
+        #[cfg(feature = "parallel")]
+        1,
+        2,
+    ] {
         let mut poses = fixture.poses.clone();
         let mut points = fixture.points.clone();
         let mut groups = [RadialCamera::new(FOCAL[0], 0.0, 0.0)];

@@ -21,8 +21,7 @@ fn direct_assembly_is_thread_deterministic_and_matches_serial_numerically() {
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let model = ObservationModel::from(measurements);
-    let scene_scale = optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
-    let gauge_state = GaugeState::new(gauge, &fixture.poses, scene_scale);
+    let gauge_state = GaugeState::new(gauge, &fixture.poses);
     let mut fixed_poses = vec![false; fixture.poses.len()];
     fixed_poses[7] = true;
     let mut fixed_points = vec![false; fixture.points.len()];
@@ -175,7 +174,6 @@ fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
     };
     let gauge = ScaleGauge::Free;
     let model = ObservationModel::from(measurements);
-    let scene_scale = optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
     let mut workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
         SparseWorkspaceOptions::default(),
@@ -185,7 +183,7 @@ fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
         model,
         &fixture.poses,
         &fixture.points,
-        GaugeState::new(gauge, &fixture.poses, scene_scale),
+        GaugeState::new(gauge, &fixture.poses),
         Loss::L2,
         NoiseModel::Unit,
         0.0,

@@ -63,12 +63,11 @@ impl<'a> VariableLayout<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::kernel::multi_view) struct GaugeState {
     pub fixed_camera: Option<usize>,
+    /// The fixed-baseline camera's distance `rho0` from the anchor, the radius of the sphere its
+    /// translation moves on: its sphere columns and its retraction read it.
     pub baseline: f64,
-    /// Conditioning scale of the point and translation steps and of the priors; not a collapse
-    /// length.
-    pub scene_scale: f64,
-    /// The length a camera must not collapse onto in the candidate rule: `scene_scale` unless set
-    /// by [`Self::with_scene_length`], which the solves do with
+    /// The length a camera must not collapse onto in the candidate rule: zero, no length, unless
+    /// set by [`Self::with_scene_length`], which the solves do with
     /// [`ObservationModel::scene_length`](super::super::model::ObservationModel::scene_length).
     #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub scene_length: f64,
@@ -78,13 +77,12 @@ pub(in crate::kernel::multi_view) struct GaugeState {
 }
 
 impl GaugeState {
-    pub fn new(gauge: ScaleGauge, poses: &[RelativePose], scene_scale: f64) -> Self {
+    pub fn new(gauge: ScaleGauge, poses: &[RelativePose]) -> Self {
         match gauge {
             ScaleGauge::Free => Self {
                 fixed_camera: None,
                 baseline: 0.0,
-                scene_scale,
-                scene_length: scene_scale,
+                scene_length: 0.0,
                 direction: [0.0; 3],
                 basis: [[0.0; 3]; 2],
             },
@@ -94,8 +92,7 @@ impl GaugeState {
                 Self {
                     fixed_camera: Some(camera),
                     baseline,
-                    scene_scale,
-                    scene_length: scene_scale,
+                    scene_length: 0.0,
                     direction,
                     basis: manifold::s2_tangent_basis(&direction),
                 }
@@ -106,6 +103,18 @@ impl GaugeState {
     #[cfg(feature = "faer")]
     pub fn with_scene_length(mut self, scene_length: f64) -> Self {
         self.scene_length = scene_length;
+        self
+    }
+
+    /// The state with the baseline `rho0` in place of the current distance, which a solve reads
+    /// once at its start: each retraction puts the camera at that distance again, so rounding
+    /// cannot drift the baseline from one iteration to the next. The direction and its tangent
+    /// basis still follow the current pose.
+    #[cfg(feature = "faer")]
+    pub fn with_baseline(mut self, rho0: f64) -> Self {
+        if self.fixed_camera.is_some() {
+            self.baseline = rho0;
+        }
         self
     }
 }

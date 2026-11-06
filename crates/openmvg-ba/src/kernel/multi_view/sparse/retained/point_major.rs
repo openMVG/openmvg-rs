@@ -449,7 +449,7 @@ impl ShardWorkspace {
         steps: RecomputedSteps<'_>,
         candidate_poses: &[RelativePose],
         candidate_points: &mut [[f64; 3]],
-        point_metrics: &mut [[f64; 3]],
+        point_metrics: &mut [PointMetrics],
     ) -> bool {
         let Self {
             point_ranges,
@@ -643,7 +643,7 @@ fn evaluate_candidate_shards(
     point_ranges: &[usize],
     scratch: &mut [ShardScratch],
     candidate_points: &mut [[f64; 3]],
-    point_metrics: &mut [[f64; 3]],
+    point_metrics: &mut [PointMetrics],
     point_start: usize,
 ) -> bool {
     if let [shard] = scratch {

@@ -19,15 +19,16 @@
 //!   ▼
 //! Step 3: For each LM iteration of each loss stage (Cauchy: L2 first)
 //!   assemble    linearize every track, eliminate its point: S = U − Σ W V̂⁻¹ Wᵀ, ĝ
+//!   stop?       gradient test, or a cost at the rounding floor (final stage only)
 //!   solve       S δc = −ĝ by sparse LLT, or by PCG with an LLT fallback
-//!   candidate   bound (calibrated) and retract the cameras; each free point takes its
+//!   candidate   bound and retract the cameras; each free point takes its
 //!               conditional step δp = −V̂⁻¹ (g + Wᵀ δc) or stays where it is
 //!   gain ratio  ρ = actual / model reduction: accept and lower λ, or reject and raise it
-//!   stop?       gradient, step or relative cost test
+//!   stop?       step or cost test on the step (final stage only)
 //!   │
 //!   ▼
 //! Step 4: Undamped f64 reassembly: point conditioning and camera rank certificate
-//! Output: poses, points and lens groups in place, SparseBundleAdjustmentReport
+//! Output: poses, points and lenses in place, SparseBundleAdjustmentReport
 //! ```
 //!
 //! The method, the damping rule and the residual models are those of the
@@ -61,10 +62,13 @@
 //!
 //! # Stopping
 //!
-//! The stop tests are those of the [multi-view kernel](super): the scaled gradient, the step norm
-//! and the relative cost reduction. A step that met the step or cost test with a loose PCG
-//! residual is confirmed by a tighter solve first.
-
+//! The stop tests do not depend on coordinate units, residual scale or gauge: the largest
+//! column-scaled gradient entry against `√(2F)`, with `F` the cost (under L2, the largest cosine
+//! between a Jacobian column and the residual), the step's Gauss-Newton energy against the cost,
+//! and the cost reduction against the cost. A cost floor, the cost of residuals at the rounding
+//! level of the measurements, keeps them meaningful on exact data (`stop`). A step that met the
+//! step or cost test with a loose PCG residual is confirmed by a tighter solve first.
+//!
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::unwrap_used))]
 
 mod api;
@@ -85,6 +89,7 @@ mod prediction;
 mod quirks;
 mod retained;
 mod self_calibration;
+mod stop;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -137,8 +142,6 @@ use assembly::assemble_sparse;
 #[cfg(test)]
 use camera_step::materialize_retained_schur;
 #[cfg(test)]
-use direct::{
-    assess_camera_rank_with_expected_nullity, factor_camera_system, solve_factored_camera_system,
-};
+use direct::assess_camera_rank_with_expected_nullity;
 #[cfg(test)]
 use retained::RecomputedSchurContext;

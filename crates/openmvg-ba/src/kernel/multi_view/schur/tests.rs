@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::assembly::{DenseHessian, ReducedBuffers, prepare_damping_diagonal};
-use super::point::{
-    linearize_point_with_hessian, multiply_2x3_3x3, multiply_pose, pose_motion, scale_2x3,
-};
+use super::point::{linearize_point_with_hessian, multiply_2x3_3x3, multiply_pose, pose_motion};
 use super::priors::{pose_prior_jacobian, pose_prior_residual};
 use super::*;
 use crate::kernel::RelativePose;
@@ -35,6 +33,27 @@ fn block_local_damping_floor_does_not_cross_contaminate_parameter_blocks() {
     let first_block_floor = 64.0 * f64::EPSILON * 1.0e24;
     assert_eq!(clamped, 1);
     assert_eq!(diagonal, [1.0e24, first_block_floor, 4.0, 1.0]);
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn the_damping_floor_keeps_rotation_and_translation_apart() {
+    // A free pose whose translation curvature is 1e-20 of its rotation curvature, as world
+    // units of 1e10 make it, and a translation-only camera: neither floor binds.
+    let mut diagonal = [
+        1.0e4, 2.0e4, 3.0e4, 1.0e-16, 2.0e-16, 3.0e-16, 5.0, 1.0e-30, 1.0,
+    ];
+    let masks = [
+        crate::PoseVariables::FREE,
+        crate::PoseVariables::FIXED.with_translation(true),
+    ];
+    let layout = VariableLayout::calibrated(&[0, 6], &[6, 3]).with_pose_masks(&masks);
+    let unclamped = diagonal;
+
+    assert_eq!(prepare_damping_diagonal(&mut diagonal, layout), 1);
+    // Only the translation-only camera's coordinate below 64 eps of its block rises.
+    assert_eq!(diagonal[..7], unclamped[..7]);
+    assert_eq!(diagonal[7], 64.0 * f64::EPSILON * 5.0);
 }
 
 #[test]
@@ -160,7 +179,7 @@ fn tiny_global_normal_equations_match_dual_oracle() {
         cameras: &cameras,
     });
     let gauge_kind = ScaleGauge::FixedBaseline { camera: 1 };
-    let gauge = GaugeState::new(gauge_kind, &poses, 0.83);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let mut workspace = DenseBundleAdjustmentWorkspace::try_new(2, 1).unwrap();
     let camera_dimension = configure_layout(&mut workspace, 2, gauge_kind, 0);
     assert_eq!(camera_dimension, 5);
@@ -200,8 +219,7 @@ fn tiny_global_normal_equations_match_dual_oracle() {
     )
     .unwrap();
 
-    let fixed_camera_point =
-        oracle_fixed_camera_point(poses[0], point, camera_dimension, gauge.scene_scale);
+    let fixed_camera_point = oracle_fixed_camera_point(poses[0], point, camera_dimension);
     let moving_camera_point = oracle_camera_point(pose, point, gauge, camera_dimension);
     let dual_residuals = [
         oracle_pixel_residual(&camera, observations[0].point, &fixed_camera_point),
@@ -350,7 +368,7 @@ fn pose_prior_jacobian_matches_each_translation_chart() {
     let mean = RelativePose::new(manifold::exp_so3(&[-0.08, 0.04, 0.03]), [0.6, -0.1, 0.15]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     for gauge_kind in [ScaleGauge::Free, ScaleGauge::FixedBaseline { camera: 1 }] {
-        let gauge = GaugeState::new(gauge_kind, &poses, 0.9);
+        let gauge = GaugeState::new(gauge_kind, &poses);
         let dimension = if gauge.fixed_camera.is_some() { 5 } else { 6 };
         let residual = pose_prior_residual(&pose, &mean);
         let analytic = pose_prior_jacobian(&residual, gauge, dimension);
@@ -381,8 +399,7 @@ fn free_scale_direction_is_a_schur_null_vector() {
         cameras: &cameras,
     });
     let gauge_kind = ScaleGauge::Free;
-    let scene_scale = 0.8;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let mut workspace =
         DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
     let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
@@ -409,7 +426,7 @@ fn free_scale_direction_is_a_schur_null_vector() {
     for (camera, pose) in poses.iter().enumerate().skip(1) {
         let offset = workspace.camera_offsets[camera];
         for coordinate in 0..3 {
-            scale_direction[offset + 3 + coordinate] = pose.translation[coordinate] / scene_scale;
+            scale_direction[offset + 3 + coordinate] = pose.translation[coordinate];
         }
     }
     let product: Vec<f64> = (0..dimension)
@@ -432,18 +449,14 @@ fn check_retraction_jacobian(model: ObservationModel<'_>, gauge_kind: ScaleGauge
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
-    let scene_scale = 0.83;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let rotated = rotate(&pose, &point);
     let projection = model
         .project(0, &transform(&pose, &point))
         .expect("fixture is projectable");
     let camera_dimension = if gauge.fixed_camera == Some(1) { 5 } else { 6 };
     let analytic_pose = multiply_pose(&projection.jacobian, &pose_motion(&rotated, 1, gauge));
-    let analytic_point = scale_2x3(
-        multiply_2x3_3x3(&projection.jacobian, &pose.rotation),
-        scene_scale,
-    );
+    let analytic_point = multiply_2x3_3x3(&projection.jacobian, &pose.rotation);
     let epsilon = 2e-7;
     for parameter in 0..camera_dimension {
         let mut positive = [0.0; 6];
@@ -468,8 +481,8 @@ fn check_retraction_jacobian(model: ObservationModel<'_>, gauge_kind: ScaleGauge
     for coordinate in 0..3 {
         let mut plus = point;
         let mut minus = point;
-        plus[coordinate] += scene_scale * epsilon;
-        minus[coordinate] -= scene_scale * epsilon;
+        plus[coordinate] += epsilon;
+        minus[coordinate] -= epsilon;
         let plus_residual = model
             .project(0, &transform(&pose, &plus))
             .expect("positive perturbation is projectable")
@@ -551,7 +564,6 @@ fn oracle_camera_point(
     let point_delta: [OracleJet; 3] = std::array::from_fn(|coordinate| {
         OracleJet::constant(point[coordinate])
             + OracleJet::variable(0.0, camera_dimension + coordinate)
-                * OracleJet::constant(gauge.scene_scale)
     });
     let base_rotation = pose.rotation.map(|row| row.map(OracleJet::constant));
     let rotated = oracle_mat_vec(&base_rotation, &point_delta);
@@ -572,7 +584,7 @@ fn oracle_camera_point(
     } else {
         std::array::from_fn(|coordinate| {
             OracleJet::constant(pose.translation[coordinate])
-                + OracleJet::variable(0.0, 3 + coordinate) * OracleJet::constant(gauge.scene_scale)
+                + OracleJet::variable(0.0, 3 + coordinate)
         })
     };
     std::array::from_fn(|coordinate| rotated[coordinate] + translation[coordinate])
@@ -582,11 +594,9 @@ fn oracle_fixed_camera_point(
     pose: RelativePose,
     point: [f64; 3],
     point_offset: usize,
-    scene_scale: f64,
 ) -> [OracleJet; 3] {
     let point_delta = std::array::from_fn(|coordinate| {
-        OracleJet::constant(point[coordinate])
-            + OracleJet::variable(0.0, point_offset + coordinate) * OracleJet::constant(scene_scale)
+        OracleJet::constant(point[coordinate]) + OracleJet::variable(0.0, point_offset + coordinate)
     });
     let rotation = pose.rotation.map(|row| row.map(OracleJet::constant));
     let rotated = oracle_mat_vec(&rotation, &point_delta);
@@ -604,17 +614,14 @@ fn check_dual_retraction_jacobian(
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
-    let gauge = GaugeState::new(gauge_kind, &poses, 0.83);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let camera_dimension = if gauge.fixed_camera == Some(1) { 5 } else { 6 };
     let rotated = rotate(&pose, &point);
     let projection = model
         .project(0, &transform(&pose, &point))
         .expect("fixture is projectable");
     let analytic_pose = multiply_pose(&projection.jacobian, &pose_motion(&rotated, 1, gauge));
-    let analytic_point = scale_2x3(
-        multiply_2x3_3x3(&projection.jacobian, &pose.rotation),
-        gauge.scene_scale,
-    );
+    let analytic_point = multiply_2x3_3x3(&projection.jacobian, &pose.rotation);
     let dual_point = oracle_camera_point(pose, point, gauge, camera_dimension);
     let dual = oracle_pixel_residual(camera, observation, &dual_point);
     for row in 0..2 {
@@ -646,9 +653,7 @@ fn retract_test_pose(
         manifold::retract_s2(&gauge.direction, &gauge.basis, &[step[3], step[4]])
             .map(|value| gauge.baseline * value)
     } else {
-        std::array::from_fn(|coordinate| {
-            pose.translation[coordinate] + gauge.scene_scale * step[3 + coordinate]
-        })
+        std::array::from_fn(|coordinate| pose.translation[coordinate] + step[3 + coordinate])
     };
     RelativePose::new(rotation, translation)
 }
@@ -767,7 +772,7 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
         &poses,
         &point,
         0,
-        GaugeState::new(ScaleGauge::Free, &poses, 1.0),
+        GaugeState::new(ScaleGauge::Free, &poses),
         Loss::L2,
         NoiseModel::Unit,
         layout,
@@ -856,8 +861,7 @@ fn check_assembled_gradient(
     loss: Loss,
     priors: BundleAdjustmentPriors<'_>,
 ) {
-    let scene_scale = 1.0;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let mut workspace =
         DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
     let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
@@ -957,8 +961,8 @@ fn check_assembled_gradient(
         for coordinate in 0..3 {
             let mut plus = points.to_vec();
             let mut minus = points.to_vec();
-            plus[point_index][coordinate] += scene_scale * epsilon;
-            minus[point_index][coordinate] -= scene_scale * epsilon;
+            plus[point_index][coordinate] += epsilon;
+            minus[point_index][coordinate] -= epsilon;
             let numerical =
                 (total_cost(&poses, &plus) - total_cost(&poses, &minus)) / (2.0 * epsilon);
             assert_close(local.gradient[coordinate], numerical, tolerance);

@@ -8,7 +8,8 @@ use super::lower::Lowered;
 use super::raise::raise;
 use super::reporting::{map_native_error, solve_report};
 use super::{
-    Solved, check_workspace_budget, iterative_schur_options, solver_options, sparse_memory_budget,
+    SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE, Solved, check_workspace_budget,
+    iterative_schur_options, solver_options, sparse_memory_budget,
 };
 use crate::kernel::multi_view::sparse::{
     DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentReport,
@@ -344,7 +345,7 @@ fn refine_self_calibrating(
         lowered.gauge,
     )
     .with_fixed_blocks(fixed);
-    // Under Auto a self-calibrating solve keeps the default PCG tolerance, not the calibrated 1e-1.
+    // Under Auto a self-calibrating solve keeps the default PCG tolerance, 1e-2 on `‖r‖/‖b‖`.
     let workspace_options = match config.linear_solver() {
         LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
             sparse_memory_budget(config),
@@ -354,9 +355,9 @@ fn refine_self_calibrating(
             SparsePointBackSubstitution::Cached,
             DirectSchurAssembly::Auto,
         ),
-        LinearSolver::Iterative => {
-            SparseWorkspaceOptions::iterative_schur(iterative_schur_options())
-        }
+        LinearSolver::Iterative => SparseWorkspaceOptions::iterative_schur(
+            iterative_schur_options(SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE),
+        ),
     };
     let mut workspace =
         SparseWorkspace::try_new(topology, workspace_options).map_err(map_native_error)?;

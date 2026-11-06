@@ -30,14 +30,10 @@ pub(super) fn dot3(left: &[f64; 3], right: &[f64; 3]) -> f64 {
         .sum()
 }
 
+#[cfg(test)]
 pub(super) fn dot(left: &[f64], right: &[f64]) -> f64 {
     left.iter()
         .zip(right)
         .map(|(left, right)| left * right)
         .sum()
-}
-
-#[cfg(test)]
-pub(super) fn norm(vector: &[f64]) -> f64 {
-    vector.iter().map(|value| value * value).sum::<f64>().sqrt()
 }

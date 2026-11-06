@@ -133,10 +133,17 @@ impl LmRunState {
         }
     }
 
-    /// Record a committed step and return its target-stage stop candidate.
-    ///
-    /// The sparse driver decides whether its linear solve is accurate enough to
-    /// certify the returned reason; the two-view driver certifies it immediately.
+    /// Record a committed step whose stop tests the driver runs itself.
+    pub fn record_accepted(&mut self, step_norm: f64, target_stage: bool) {
+        self.accepted_steps += 1;
+        self.step_norm = step_norm;
+        if target_stage {
+            self.target_accepted_steps += 1;
+        }
+    }
+
+    /// Record a committed step and return its target-stage stop candidate, from the step and
+    /// cost tests of [`ConvergenceCriteria`]: the two-view driver certifies it at once.
     pub fn record_accepted_step(
         &mut self,
         step_norm: f64,
@@ -145,12 +152,10 @@ impl LmRunState {
         target_stage: bool,
         criteria: ConvergenceCriteria,
     ) -> Option<ConvergenceCriterion> {
-        self.accepted_steps += 1;
-        self.step_norm = step_norm;
+        self.record_accepted(step_norm, target_stage);
         if !target_stage {
             return None;
         }
-        self.target_accepted_steps += 1;
         let relative_cost_reduction = cost_reduction / (1.0 + previous_cost.abs());
         self.last_relative_cost_reduction = Some(relative_cost_reduction);
         if step_norm <= criteria.step {

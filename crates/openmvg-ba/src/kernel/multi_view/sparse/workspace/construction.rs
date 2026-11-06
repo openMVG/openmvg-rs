@@ -482,7 +482,7 @@ impl SparseWorkspace {
         let parallel_candidates = cfg!(feature = "parallel")
             && (direct_assembly_workspace.is_some() || retained_parallel);
         let candidate_point_metrics = if parallel_candidates {
-            vec![[0.0; 3]; point_count]
+            vec![[0.0; 2]; point_count]
         } else {
             Vec::new()
         };
@@ -530,6 +530,8 @@ impl SparseWorkspace {
             layout,
             anchored_six_camera_layout,
             candidate_poses: vec![identity; camera_count],
+            camera_depths: vec![0.0; camera_count],
+            camera_depth_counts: vec![0; camera_count],
             candidate_points: vec![[0.0; 3]; point_count],
             candidate_point_metrics,
             cholesky,

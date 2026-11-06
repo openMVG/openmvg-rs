@@ -34,7 +34,6 @@ fn camera_error(
     truth_poses: &[RelativePose; 3],
     estimate_cameras: &[RadialCamera; 3],
     truth_cameras: &[RadialCamera; 3],
-    scene_scale: f64,
 ) -> [f64; 20] {
     let mut error = [0.0; 20];
     intrinsic_error(&mut error[0..3], estimate_cameras[0], truth_cameras[0]);
@@ -69,9 +68,8 @@ fn camera_error(
     );
     error[11..14].copy_from_slice(&manifold::log_so3(&free_rotation));
     for coordinate in 0..3 {
-        error[14 + coordinate] = (truth_poses[2].translation[coordinate]
-            - estimate_poses[2].translation[coordinate])
-            / scene_scale;
+        error[14 + coordinate] =
+            truth_poses[2].translation[coordinate] - estimate_poses[2].translation[coordinate];
     }
     intrinsic_error(&mut error[17..20], estimate_cameras[2], truth_cameras[2]);
     error
@@ -232,7 +230,6 @@ fn self_calibration_covariance_coverage_200_trials() {
                     &truth_poses,
                     &cameras,
                     &truth_cameras,
-                    covariance.normalization_scale(),
                 ))
                 .expect("self-calibration camera error has dimension 20"),
         );
@@ -241,9 +238,8 @@ fn self_calibration_covariance_coverage_200_trials() {
             .zip(&truth_points)
             .enumerate()
             .map(|(index, (estimate, truth))| {
-                let error = std::array::from_fn(|coordinate| {
-                    (truth[coordinate] - estimate[coordinate]) / covariance.normalization_scale()
-                });
+                let error =
+                    std::array::from_fn(|coordinate| truth[coordinate] - estimate[coordinate]);
                 covariance
                     .point_nees(index, &error)
                     .expect("every self-calibration point has a marginal")

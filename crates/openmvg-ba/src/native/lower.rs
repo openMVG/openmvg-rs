@@ -67,10 +67,9 @@ impl<O> Lowered<O> {
     ///
     /// With `placeholders`, the poses and the fixed points that no observation sees enter as
     /// placeholders. Self-calibration lowers them like the others, because its kernel reads them:
-    /// a fixed pose's translation and a fixed point enter its expected gauge nullity, every point
-    /// enters the length that scales its coordinates under a free native scale, and an unobserved
-    /// free pose stays in the solve, which only the iterative solver accepts, and is raised back
-    /// with what its mask holds.
+    /// a fixed pose's translation and a fixed point enter its expected gauge nullity, and an
+    /// unobserved free pose stays in the solve, which only the iterative solver accepts, and is
+    /// raised back with what its mask holds.
     pub(super) fn try_new(
         problem: &BundleProblem,
         plan: CalibratedGaugePlan,

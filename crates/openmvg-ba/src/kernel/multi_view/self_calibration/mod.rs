@@ -54,8 +54,8 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 6: Accept or reject (Nielsen gain ratio)                        │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Same LM loop and stop tests as the calibrated kernel, without the
-//! calibrated camera-step bound.
+//! Same LM loop, camera-step bound (0.5 rad) and stop tests as the calibrated
+//! kernel.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐

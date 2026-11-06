@@ -279,8 +279,10 @@ pub enum SparseCameraSolver {
     ///
     /// The solver retains compact point and camera blocks and avoids forming
     /// the Schur matrix on successful attempts. Schur-Jacobi-preconditioned
-    /// PCG evaluates at most 600 iterations by default and accepts a true
-    /// relative linear residual of at most 1% by default. Both controls are
+    /// PCG evaluates at most 600 iterations by default and accepts a
+    /// recomputed residual of at most 1% by default, relative in the
+    /// preconditioned norm for calibrated cameras and in `‖r‖/‖b‖` with
+    /// intrinsic groups. Both controls are
     /// configurable through [`IterativeSchurOptions`]. A nonlinear rejection
     /// is retried by LM at higher damping; only a failed linear
     /// residual/curvature guard uses exact LLT. Direct numerical storage is
@@ -301,15 +303,11 @@ impl SparseCameraSolver {
         !matches!(self, Self::DirectLlt)
     }
 
-    /// Initial dimensionless LM damping selected for this solver family.
-    ///
-    /// Exact direct solves start from the low damping `1e-4`. Iterative
-    /// Schur starts more conservatively so its finite inner-solve budget is
-    /// not spent recovering from oversized first steps.
+    /// Return the initial dimensionless LM damping, `1e-4` for both solvers, so the solver
+    /// choice does not change where Levenberg-Marquardt starts.
     pub const fn default_initial_damping(self) -> f64 {
         match self {
-            Self::DirectLlt => DEFAULT_INITIAL_DAMPING,
-            Self::IterativeSchur => 1e-1,
+            Self::DirectLlt | Self::IterativeSchur => DEFAULT_INITIAL_DAMPING,
         }
     }
 }
@@ -404,7 +402,7 @@ pub struct IterativeSchurOptions {
 impl IterativeSchurOptions {
     /// Default finite guard used by the iterative camera solve.
     pub const DEFAULT_MAXIMUM_ITERATIONS: usize = 600;
-    /// Default accepted true relative residual for the PCG camera solve.
+    /// Default accepted relative residual for the PCG camera solve.
     pub const DEFAULT_RELATIVE_TOLERANCE: f64 = 1e-2;
 
     /// Default options: 600 PCG iterations, the fused retained operator,
@@ -427,7 +425,11 @@ impl IterativeSchurOptions {
         self
     }
 
-    /// Set the accepted true relative PCG residual for ordinary LM steps.
+    /// Set the accepted relative PCG residual for ordinary LM steps.
+    ///
+    /// For calibrated cameras the recomputed residual `r = b − S x` is
+    /// measured as `√(rᵀM⁻¹r / bᵀM⁻¹b)`, with `M` the block-diagonal
+    /// preconditioner; with intrinsic groups as `‖r‖/‖b‖`.
     ///
     /// Values must be finite and strictly between zero and one. Invalid
     /// values are reported when the workspace is constructed. If a step first
@@ -484,7 +486,7 @@ impl IterativeSchurOptions {
         self.maximum_iterations
     }
 
-    /// Configured accepted true relative PCG residual.
+    /// Configured accepted relative PCG residual.
     pub const fn relative_tolerance(self) -> f64 {
         f64::from_bits(self.relative_tolerance_bits)
     }
@@ -781,8 +783,6 @@ pub struct SparseBundleAdjustmentReport {
     pub status: RefinementStatus,
     /// Scale-gauge treatment used by the solve.
     pub scale_gauge: ScaleGauge,
-    /// Finite positive world-coordinate scale used by the local parameterization.
-    pub normalization_scale: f64,
     /// Camera-pose coordinates active in the solve.
     pub camera_pose_variables: CameraPoseVariables,
     /// Preserved baseline norm, or `None` for another gauge choice.
@@ -819,7 +819,8 @@ pub struct SparseBundleAdjustmentReport {
     /// Maximum diagonal-curvature-scaled camera-or-point gradient from a fresh
     /// final-state linearization with zero LM damping.
     pub gradient_inf_norm: f64,
-    /// Root-sum-square of camera and dimensionless point-step RMS values.
+    /// Size of the last accepted step that the step stop test measures: the square root of its
+    /// Gauss-Newton energy `ΔᵀHΔ` over twice the cost (or the cost floor, if larger).
     pub step_norm: f64,
     /// Initial dimensionless Nielsen damping value used by this solve.
     pub initial_damping: f64,
@@ -848,11 +849,13 @@ pub struct SparseBundleAdjustmentReport {
     pub unavailable_direct_fallback_steps: usize,
     /// Total retained inner iterations evaluated, including rejected attempts.
     pub retained_inner_iterations: usize,
-    /// Largest finite true relative camera residual among completed attempts.
+    /// Largest finite relative camera residual among completed attempts, in the
+    /// solve's stop measure.
     ///
     pub maximum_retained_relative_residual: Option<f64>,
-    /// True relative camera residual that confirmed outer step or cost
-    /// convergence, if iterative Schur supplied the terminating step.
+    /// Relative camera residual, in the solve's stop measure, that confirmed
+    /// outer step or cost convergence, if iterative Schur supplied the
+    /// terminating step.
     pub convergence_confirmation_relative_residual: Option<f64>,
     /// Largest finite residual reported by a linear-guard rejection.
     pub maximum_rejected_iterative_relative_residual: Option<f64>,
@@ -874,7 +877,6 @@ impl PartialEq for SparseBundleAdjustmentReport {
         self.loss == other.loss
             && self.status == other.status
             && self.scale_gauge == other.scale_gauge
-            && self.normalization_scale == other.normalization_scale
             && self.camera_pose_variables == other.camera_pose_variables
             && self.fixed_baseline == other.fixed_baseline
             && self.pose_count == other.pose_count
@@ -957,7 +959,8 @@ impl SparseBundleAdjustmentReport {
         }
     }
 
-    /// Largest finite true relative residual among iterative Schur attempts.
+    /// Largest finite relative residual among iterative Schur attempts, in the
+    /// solve's stop measure.
     #[cfg(feature = "unstable-internals")]
     pub const fn maximum_iterative_relative_residual(&self) -> Option<f64> {
         match self.camera_solve_quality {
@@ -972,8 +975,8 @@ impl SparseBundleAdjustmentReport {
         }
     }
 
-    /// True relative residual of the iterative step that confirmed outer
-    /// convergence, if any.
+    /// Relative residual, in the solve's stop measure, of the iterative step
+    /// that confirmed outer convergence, if any.
     #[cfg(feature = "unstable-internals")]
     pub const fn iterative_convergence_confirmation_relative_residual(&self) -> Option<f64> {
         self.convergence_confirmation_relative_residual

@@ -515,7 +515,7 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
         offsets.push(observations.len());
     }
 
-    let mut reference: Option<(usize, f64)> = None;
+    let mut reference = None;
     for scale in [1e-6, 1.0, 1e6] {
         let mut poses = initial_poses.clone();
         for pose in poses.iter_mut().skip(1) {
@@ -553,21 +553,13 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
             "scale={scale}"
         );
         assert!(!matches!(report.status, RefinementStatus::Degenerate));
-        // The camera curvature spread is read in scaled coordinates, so it does not depend on
-        // the scene unit.
-        let curvature_ratio = report.diagnostics.minimum_reduced_diagonal
-            / report.diagnostics.maximum_reduced_diagonal;
-        if let Some((iterations, reference_ratio)) = reference {
-            assert!(
-                report.iteration_count.abs_diff(iterations) <= 1,
-                "scale={scale}, {report:#?}"
-            );
-            assert!(
-                (curvature_ratio / reference_ratio - 1.0).abs() < 1e-5,
-                "scale={scale}, {report:#?}"
-            );
+        // The steps are taken in world units and every scale-dependent test is relative, so the
+        // solve takes the same path in any unit, up to rounding.
+        if let Some((iterations, status)) = reference {
+            assert_eq!(report.iteration_count, iterations, "scale={scale}");
+            assert_eq!(report.status, status, "scale={scale}");
         } else {
-            reference = Some((report.iteration_count, curvature_ratio));
+            reference = Some((report.iteration_count, report.status));
         }
     }
 }
@@ -863,20 +855,14 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
             NoiseModel::isotropic(sigma),
         )
         .expect("converged fixed-gauge problem has covariance");
-        let camera_error = camera_local_error(
-            &estimated_poses,
-            &truth_poses,
-            covariance.normalization_scale(),
-        );
+        let camera_error = camera_local_error(&estimated_poses, &truth_poses);
         camera_nees += covariance
             .camera_nees(&camera_error)
             .expect("camera error has the reported dimension");
         for (point_index, (estimate, truth)) in
             estimated_points.iter().zip(&truth_points).enumerate()
         {
-            let error = std::array::from_fn(|coordinate| {
-                (truth[coordinate] - estimate[coordinate]) / covariance.normalization_scale()
-            });
+            let error = std::array::from_fn(|coordinate| truth[coordinate] - estimate[coordinate]);
             point_nees += covariance
                 .point_nees(point_index, &error)
                 .expect("each estimated point has a marginal");
@@ -898,11 +884,7 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
 }
 
 #[cfg(feature = "faer")]
-fn camera_local_error(
-    estimate: &[RelativePose; 3],
-    truth: &[RelativePose; 3],
-    scene_scale: f64,
-) -> [f64; 11] {
+fn camera_local_error(estimate: &[RelativePose; 3], truth: &[RelativePose; 3]) -> [f64; 11] {
     let mut error = [0.0; 11];
     let fixed_rotation = manifold::mat_mul(&truth[1].rotation, &transpose(&estimate[1].rotation));
     error[..3].copy_from_slice(&manifold::log_so3(&fixed_rotation));
@@ -928,7 +910,7 @@ fn camera_local_error(
     error[5..8].copy_from_slice(&manifold::log_so3(&free_rotation));
     for coordinate in 0..3 {
         error[8 + coordinate] =
-            (truth[2].translation[coordinate] - estimate[2].translation[coordinate]) / scene_scale;
+            truth[2].translation[coordinate] - estimate[2].translation[coordinate];
     }
     error
 }

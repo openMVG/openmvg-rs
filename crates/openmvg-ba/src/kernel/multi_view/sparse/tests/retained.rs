@@ -18,7 +18,6 @@ fn retained_materialization_matches_direct_schur() {
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let model = ObservationModel::from(measurements);
-    let scene_scale = optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
     for damping in [0.0, 1e-4, 0.3] {
         let mut direct = SparseWorkspace::try_new(
             SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
@@ -30,7 +29,7 @@ fn retained_materialization_matches_direct_schur() {
             SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
         )
         .expect("retained topology is valid");
-        let gauge_state = GaugeState::new(gauge, &fixture.poses, scene_scale);
+        let gauge_state = GaugeState::new(gauge, &fixture.poses);
         let direct_assembly = assemble_sparse(
             model,
             &fixture.poses,
@@ -186,11 +185,7 @@ fn parallel_retained_assembly_with_fixed_cameras_matches_serial() {
         camera_poses: &fixed_cameras,
         ..FixedVariableBlocks::NONE
     };
-    let gauge_state = GaugeState::new(
-        gauge,
-        &fixture.poses,
-        optimizer::observed_scene_scale(&fixture.poses, &fixture.points, model, gauge),
-    );
+    let gauge_state = GaugeState::new(gauge, &fixture.poses);
     let (loss, damping) = (Loss::Cauchy { scale: 2.0 }, 1e-3);
     let assemble = |matvec, priors| {
         let mut workspace = SparseWorkspace::try_new(

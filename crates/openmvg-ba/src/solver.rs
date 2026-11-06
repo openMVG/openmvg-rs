@@ -58,7 +58,10 @@ pub enum LinearSolver {
 /// Values are checked by [`SolveConfig::validate`] when a solve starts. The defaults are 50
 /// iterations, a function tolerance of `1e-6`, a gradient tolerance of `1e-10`, a parameter
 /// tolerance of `1e-8`, [`LinearSolver::Auto`], and an automatic workspace budget
-/// (`NativeBundleAdjuster::AUTO_WORKSPACE_BYTES`, 1 GiB).
+/// (`NativeBundleAdjuster::AUTO_WORKSPACE_BYTES`, 1 GiB). Each tolerance says what its stop
+/// rule measures; the exact tests may change between releases. The defaults suit most problems:
+/// loosen a tolerance to stop sooner, or tighten it to settle closer to the minimum, within the
+/// iteration limit.
 ///
 /// It is plain data and `Copy`: the same `config` can go to a solve and then to
 /// [`Solution::audit_for_commit`].
@@ -83,13 +86,13 @@ pub struct SolveConfig {
 config_accessors!(SolveConfig {
     /// Maximum number of nonlinear iterations; must be positive.
     copy max_iterations, with_max_iterations: usize;
-    /// Stop when the accepted relative objective reduction is this small; must be finite
-    /// and positive.
+    /// Relative cost tolerance: how small the relative decrease of the objective over an
+    /// accepted step must be to stop; must be finite and positive.
     copy function_tolerance, with_function_tolerance: f64;
-    /// Stop when the scaled gradient norm is at most `gradient_tolerance * (1 + objective)`;
-    /// must be finite and positive.
+    /// Relative gradient tolerance: how small the gradient must be, relative to the objective,
+    /// to stop; must be finite and positive.
     copy gradient_tolerance, with_gradient_tolerance: f64;
-    /// Stop when the parameter step norm is this small; must be finite and positive.
+    /// Step tolerance: how small a step must be to stop; must be finite and positive.
     copy parameter_tolerance, with_parameter_tolerance: f64;
     /// Linear-solver policy of the native adjuster.
     copy linear_solver, with_linear_solver: LinearSolver;
@@ -160,11 +163,11 @@ impl Default for SolveConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConvergenceReason {
-    /// The accepted relative objective reduction reached [`SolveConfig::function_tolerance`].
+    /// The objective stopped decreasing, within [`SolveConfig::function_tolerance`].
     Objective,
-    /// The scaled gradient norm reached [`SolveConfig::gradient_tolerance`].
+    /// The gradient vanished, within [`SolveConfig::gradient_tolerance`].
     Gradient,
-    /// The parameter step norm reached [`SolveConfig::parameter_tolerance`].
+    /// The steps became negligible, within [`SolveConfig::parameter_tolerance`].
     Step,
 }
 
@@ -180,9 +183,8 @@ pub enum SolveStatus {
     Stalled,
     /// The final local information is rank deficient.
     Degenerate,
-    /// The input state is returned unchanged, for example when a converged solve only
-    /// raised the objective by round-off. Iteration and step counts retain work attempted
-    /// before that return.
+    /// The input state is returned unchanged, for example when a converged solve only raised the
+    /// objective by round-off. The iteration and step counts still count the work done.
     Skipped,
 }
 
@@ -237,7 +239,7 @@ impl ObservabilityDiagnostics {
         })
     }
 
-    /// Rank of the undamped gauge-reduced pose system.
+    /// Rank of the undamped gauge-reduced camera system, whose size is [`Self::pose_dimension`].
     ///
     /// The native adjuster reports [`Self::pose_dimension`] when the system has full rank and 0
     /// when it finds any deficiency; it does not count the missing directions.
@@ -246,8 +248,10 @@ impl ObservabilityDiagnostics {
         self.pose_rank
     }
 
-    /// Free pose coordinates after gauge removal; positive. Four free poses under a fixed
-    /// baseline, for example, have 4 × 6 = 24 coordinates, of which the gauge fixes 7, leaving 17.
+    /// Free coordinates of the camera system after gauge removal; positive. They are the free
+    /// pose coordinates, plus the free intrinsic coordinates when intrinsics are refined. Four
+    /// free poses under a fixed baseline, for example, have 4 × 6 = 24 pose coordinates, of
+    /// which the gauge fixes 7, leaving 17.
     #[must_use]
     pub const fn pose_dimension(self) -> usize {
         self.pose_dimension
@@ -269,7 +273,9 @@ pub struct StationarityAudit {
 
 impl StationarityAudit {
     /// For adjuster implementers: record the scaled gradient computed at the returned state with
-    /// zero damping; it must be finite and non-negative.
+    /// zero damping.
+    ///
+    /// Fails with [`SolutionError::InvalidStationarityAudit`] when it is negative or not finite.
     pub fn try_from_fresh_zero_damping(
         scaled_gradient_inf_norm: f64,
     ) -> Result<Self, SolutionError> {
@@ -293,8 +299,8 @@ impl StationarityAudit {
     }
 }
 
-/// Deterministic diagnostics of the final state: step counts, rank, conditioning and
-/// stationarity, which [`Solution::audit_for_commit`] reads.
+/// Diagnostics of the final state: step counts, rank, weak points and stationarity, which
+/// [`Solution::audit_for_commit`] reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolveDiagnostics {
     accepted_step_count: usize,
@@ -514,7 +520,7 @@ impl SolveReport {
         })
     }
 
-    /// Record the free intrinsic groups the solve held at their input values, because their
+    /// Record the free intrinsic blocks the solve held at their input values, because their
     /// observations did not constrain them or because their refined values no longer unprojected
     /// every pixel of the image. The list describes the solve attempt, so it stays when the
     /// adjuster returns the input state instead of its result.
@@ -1325,7 +1331,8 @@ impl Solution {
     }
 }
 
-/// Evaluate one retained observation domain in the public problem's exact residual units.
+/// The objective and RMSE, in the problem's residual unit, over the observations of `active`
+/// points, at the input state or at `solution`'s state.
 fn active_objective_metrics(
     problem: &BundleProblem,
     active: &[bool],
@@ -1450,7 +1457,8 @@ fn residual_norm(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuditError {
-    /// Returned blocks or residual units violate the problem this audit received.
+    /// The solution does not match the audited problem: its shape, residual space, fixed blocks,
+    /// gauge or quarantine.
     #[error("bundle-adjustment proposal violates the problem: {0}")]
     InvalidSolution(#[source] SolutionError),
     /// The final objective exceeds the initial one by more than round-off.
@@ -1459,7 +1467,10 @@ pub enum AuditError {
     /// The report is [`Observability::RankDeficient`].
     #[error("bundle-adjustment result is rank deficient")]
     RankDeficient,
-    /// The report is [`Observability::NotAssessed`].
+    /// The report does not carry the rank check, the weak-point count or the count of
+    /// noninvertible observations of the returned state: [`Observability::NotAssessed`], or no
+    /// [`SolveDiagnostics::weak_point_count`] or
+    /// [`SolveDiagnostics::noninvertible_observation_count`].
     #[error("bundle-adjustment observability was not assessed")]
     ObservabilityNotAssessed,
     /// The report is [`Observability::OnlyExpectedGauge`] but the problem's gauge fixes
@@ -1472,8 +1483,9 @@ pub enum AuditError {
         /// Number of weak point blocks.
         count: usize,
     },
-    /// Gradient convergence is claimed, but the config is invalid or the zero-damping
-    /// stationarity exceeds [`SolveConfig::gradient_tolerance`].
+    /// The report carries no stationarity check, or it claims convergence on the gradient while
+    /// the config is invalid or the zero-damping stationarity exceeds
+    /// [`SolveConfig::gradient_tolerance`].
     #[error("zero-damping stationarity does not satisfy the convergence tolerance")]
     StationarityNotCertified,
     /// The iteration budget ran out without an accepted step that lowered the objective.
@@ -1484,7 +1496,7 @@ pub enum AuditError {
     Status(SolveStatus),
 }
 
-/// Error returned by a bundle adjustment (BA) implementation.
+/// Error of a [`BundleAdjuster::solve`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SolveError {

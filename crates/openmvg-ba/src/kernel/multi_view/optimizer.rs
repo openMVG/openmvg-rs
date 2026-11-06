@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The retraction, camera-step bound and model-reduction arithmetic of the sparse driver, and the
-//! scene scale it shares with the covariance.
+//! The retraction, camera-step bound and model-reduction arithmetic of the sparse driver.
 
 #[cfg(feature = "faer")]
 use crate::numerics::manifold;
 
+#[cfg(feature = "faer")]
 use super::super::RelativePose;
-use super::ScaleGauge;
 #[cfg(feature = "faer")]
 use super::schur::{GaugeState, VariableLayout};
 #[cfg(feature = "faer")]
@@ -17,9 +16,9 @@ use super::self_calibration::RadialCamera;
 /// Retract `step` onto every camera's pose chart and, with `lenses`, onto every free lens group.
 ///
 /// A camera with no pose block keeps its pose. Otherwise its mask in `layout` picks the chart: a
-/// free rotation moves as `Exp(omega) R`; a free translation moves by `scene_scale` times its
-/// coordinates, or on the sphere of radius `baseline` for the fixed-baseline camera; a
-/// rotation-only camera keeps its center `C = -R^T t`. Sparse layouts list every camera's mask;
+/// free rotation moves as `Exp(omega) R`; a free translation moves by its coordinates, or on the
+/// sphere of radius `baseline` for the fixed-baseline camera; a rotation-only camera keeps its
+/// center `C = -Rᵀ t`. Sparse layouts list every camera's mask;
 /// an empty list leaves every camera with a pose block free. A lens group moves its free prefix
 /// as `f exp(d)`, `k1 + d`, `k2 + d` and keeps the rest of its parameters.
 #[cfg(feature = "faer")]
@@ -77,8 +76,7 @@ pub(super) fn retract(
             direction.map(|value| gauge.baseline * value)
         } else {
             std::array::from_fn(|coordinate| {
-                pose.translation[coordinate]
-                    + gauge.scene_scale * step[offset + translation_start + coordinate]
+                pose.translation[coordinate] + step[offset + translation_start + coordinate]
             })
         };
         *candidate = RelativePose::new(rotation, translation);
@@ -97,54 +95,79 @@ pub(super) fn retract(
     }
 }
 
-/// The largest norm [`limit_camera_step`] lets a camera block of the step take.
+/// The largest angle, in radians, by which one step may turn a camera.
 #[cfg(feature = "faer")]
-const CAMERA_BLOCK_STEP_LIMIT: f64 = 0.5;
+const CAMERA_STEP_ANGLE_LIMIT: f64 = 0.5;
 
-/// Shrink the whole of `step` so that no block of the first `camera_count` cameras exceeds norm
-/// [`CAMERA_BLOCK_STEP_LIMIT`]. A camera's blocks are its first three coordinates and the rest:
-/// its rotation and translation, or the whole translation of a camera with a fixed rotation.
+/// Shrink the whole of `step` so that no camera of `layout` turns by more than
+/// [`CAMERA_STEP_ANGLE_LIMIT`], and return the factor applied: 1 for a step within the bound.
 ///
-/// Calibrated solves bound their camera step this way before they retract it; self-calibration
-/// does not. The gain ratio rejects a step its model does not predict, yet from a far start a
-/// translation-only solve can accept long steps that leave it stalled far from the minimum or
-/// settled in a wrong one; the bound keeps it on the way to the minimum. It reads scaled
-/// coordinates, so it depends on the conditioning length.
+/// A camera turns by its rotation, by its angle on the baseline sphere, and by about
+/// `‖δt‖ / dᵢ` for a translation `δt`: the angle that moves its rays to points at its depth `dᵢ`
+/// (`camera_depths`, the geometric mean of its distances to the points it observes; zero leaves
+/// its translation unbounded). Each is an angle, so the bound does not depend on world units,
+/// and a camera far from its points may move as far as its own depth allows. The gain ratio
+/// rejects a step its model does not predict, yet from a far start a translation-only solve can
+/// accept long steps that leave it stalled far from the minimum or settled in a wrong one; the
+/// bound keeps it on the way to the minimum. The camera and intrinsic coordinates shrink together
+/// and the points then take their best step for the shrunk camera step, so the model reduction of
+/// the applied step stays exact.
 #[cfg(feature = "faer")]
-pub(super) fn limit_camera_step(
+pub(super) fn bound_camera_step(
+    layout: VariableLayout<'_>,
+    gauge: GaugeState,
+    camera_depths: &[f64],
     step: &mut [f64],
-    offsets: &[usize],
-    dimensions: &[usize],
-    camera_count: usize,
-) {
-    let mut largest_block = 0.0f64;
-    for camera in 0..camera_count {
-        let offset = offsets[camera];
-        if dimensions[camera] == 0 {
+) -> f64 {
+    let mut largest = 0.0f64;
+    for (camera, (&offset, &dimension)) in layout
+        .offsets
+        .iter()
+        .zip(layout.pose_dimensions)
+        .enumerate()
+    {
+        if dimension == 0 {
             continue;
         }
-        let first_dimension = dimensions[camera].min(3);
-        largest_block = largest_block.max(norm(&step[offset..offset + first_dimension]));
-        largest_block = largest_block.max(norm(
-            &step[offset + first_dimension..offset + dimensions[camera]],
-        ));
-    }
-    if largest_block > CAMERA_BLOCK_STEP_LIMIT {
-        let scale = CAMERA_BLOCK_STEP_LIMIT / largest_block;
-        for value in step {
-            *value *= scale;
+        let mask = layout.pose_mask(camera);
+        let mut start = offset;
+        if mask.rotation() {
+            largest = largest.max(norm(&step[start..start + 3]));
+            start += 3;
+        }
+        if !mask.translation() {
+            continue;
+        }
+        let depth = camera_depths[camera];
+        if gauge.fixed_camera == Some(camera) {
+            largest = largest.max(norm(&step[start..start + 2]));
+        } else if depth > 0.0 {
+            largest = largest.max(norm(&step[start..start + 3]) / depth);
         }
     }
+    if largest <= CAMERA_STEP_ANGLE_LIMIT {
+        return 1.0;
+    }
+    let factor = CAMERA_STEP_ANGLE_LIMIT / largest;
+    for value in step {
+        *value *= factor;
+    }
+    factor
 }
 
+#[cfg(feature = "faer")]
 pub(super) fn norm(vector: &[f64]) -> f64 {
     squared_norm(vector).sqrt()
 }
 
+#[cfg(feature = "faer")]
 pub(super) fn squared_norm(vector: &[f64]) -> f64 {
     vector.iter().map(|value| value * value).sum()
 }
 
+/// The model reduction of the reduced camera step `step`: the point elimination's constant
+/// `point_model_reduction`, minus `gᵀ δc`, minus half the quadratic `δcᵀ S δc` passed as
+/// `hessian_quadratic`.
 #[cfg(feature = "faer")]
 pub(super) fn reduced_model_reduction(
     point_model_reduction: f64,
@@ -161,6 +184,9 @@ pub(super) fn reduced_model_reduction(
         - 0.5 * hessian_quadratic
 }
 
+/// The undamped model reduction of a step from its damped one: adds back `½ λ δᵀ D δ`, over the
+/// camera coordinates with their damping `diagonal` and over the points through
+/// `point_damping_norm`.
 #[cfg(feature = "faer")]
 pub(super) fn undamped_model_reduction(
     damped_reduction: f64,
@@ -177,80 +203,53 @@ pub(super) fn undamped_model_reduction(
     damped_reduction + 0.5 * damping * (camera_damping_norm + point_damping_norm)
 }
 
-pub(super) fn scene_scale(poses: &[RelativePose], points: &[[f64; 3]], gauge: ScaleGauge) -> f64 {
-    if let ScaleGauge::FixedBaseline { camera } = gauge {
-        return norm(&poses[camera].translation);
-    }
-    let point_rms =
-        (points.iter().map(|point| squared_norm(point)).sum::<f64>() / points.len() as f64).sqrt();
-    point_rms.max(f64::MIN_POSITIVE)
-}
-
-/// Conditioning length from observations only; inactive inventory is not geometry.
-#[cfg(feature = "faer")]
-pub(super) fn observed_scene_scale(
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    model: crate::kernel::multi_view::model::ObservationModel<'_>,
-    gauge: ScaleGauge,
-) -> f64 {
-    if let ScaleGauge::FixedBaseline { camera } = gauge {
-        return norm(&poses[camera].translation);
-    }
-    let mut scale = 0.0_f64;
-    let mut squared = 1.0_f64;
-    let mut count = 0usize;
-    for (point, track) in points.iter().zip(model.offsets().windows(2)) {
-        if track[0] == track[1] {
-            continue;
-        }
-        count += 1;
-        for &coordinate in point {
-            let magnitude = coordinate.abs();
-            if magnitude == 0.0 {
-                continue;
-            }
-            if scale < magnitude {
-                let ratio = scale / magnitude;
-                squared = 1.0 + squared * ratio * ratio;
-                scale = magnitude;
-            } else {
-                let ratio = magnitude / scale;
-                squared += ratio * ratio;
-            }
-        }
-    }
-    if scale == 0.0 || count == 0 {
-        return f64::MIN_POSITIVE;
-    }
-    let rms = scale * (squared / count as f64).sqrt();
-    // This is a coordinate-conditioning length, not a physical constraint.
-    // If the Euclidean RMS exceeds f64 range, the largest finite coordinate
-    // still gives a usable scaling without changing the requested objective.
-    if rms.is_finite() {
-        rms.max(f64::MIN_POSITIVE)
-    } else {
-        scale
-    }
-}
-
 #[cfg(all(test, feature = "faer"))]
 mod tests {
     use super::*;
+    use crate::kernel::multi_view::ScaleGauge;
 
     #[test]
-    fn the_camera_step_limit_shrinks_the_whole_step_to_its_longest_block() {
-        let mut camera_zero_step = [2.0, 0.0, 0.0];
-        limit_camera_step(&mut camera_zero_step, &[0], &[3], 1);
-        assert_eq!(camera_zero_step, [0.5, 0.0, 0.0]);
-        // A full pose then a baseline camera's two sphere coordinates: the sphere block is the
-        // longest, and the pose block shrinks with it.
-        let mut sphere_step = [0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 2.0, 0.0];
-        limit_camera_step(&mut sphere_step, &[0, 6], &[6, 2], 2);
-        assert_eq!(sphere_step, [0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.5, 0.0]);
-        let mut short_step = [0.3, 0.0, 0.0, 0.0, 0.4, 0.0];
-        limit_camera_step(&mut short_step, &[0], &[6], 1);
-        assert_eq!(short_step, [0.3, 0.0, 0.0, 0.0, 0.4, 0.0]);
+    fn the_camera_step_bound_shrinks_the_whole_step_to_the_camera_that_turns_most() {
+        let poses = [RelativePose::new(manifold::exp_so3(&[0.0; 3]), [0.0, 0.0, 2.0]); 3];
+        let free = GaugeState::new(ScaleGauge::Free, &poses);
+        let full = VariableLayout::calibrated(&[0, 6], &[6, 6]);
+        let depths = [10.0, 100.0];
+        // A rotation of 2 rad in the second camera: the whole step shrinks to a quarter.
+        let mut rotation_step = [0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            bound_camera_step(full, free, &depths, &mut rotation_step),
+            0.25
+        );
+        assert_eq!(
+            rotation_step,
+            [
+                0.025, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0
+            ]
+        );
+        // A translation of 8 at a depth of 10 turns the rays by about 0.8 rad, and a rotation of
+        // 0.4 rad stays within the bound: the translation sets the factor. The second camera's
+        // translation of 40 at its depth of 100 turns it by 0.4 rad only.
+        let mut translation_step = [0.4, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0];
+        assert_eq!(
+            bound_camera_step(full, free, &depths, &mut translation_step),
+            0.625
+        );
+        assert_eq!(translation_step[4], 5.0);
+        // A baseline camera turns by its two sphere coordinates, whatever its depth, and a
+        // camera without depth has no translation bound.
+        let baseline = GaugeState::new(ScaleGauge::FixedBaseline { camera: 1 }, &poses);
+        let mut sphere_step = [0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+        let with_sphere = VariableLayout::calibrated(&[0, 6], &[6, 5]);
+        assert_eq!(
+            bound_camera_step(with_sphere, baseline, &[0.0, 1.0e-3], &mut sphere_step),
+            0.25
+        );
+        assert_eq!(sphere_step[9], 0.5);
+        // A step within the bound is left as it is.
+        let mut short_step = [0.3, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+        let expected = short_step;
+        assert_eq!(bound_camera_step(full, free, &depths, &mut short_step), 1.0);
+        assert_eq!(short_step, expected);
     }
 
     #[test]
@@ -271,7 +270,7 @@ mod tests {
         ];
         retract(
             VariableLayout::calibrated(&offsets, &dimensions).with_pose_masks(&masks),
-            GaugeState::new(ScaleGauge::Free, &poses, 1.0),
+            GaugeState::new(ScaleGauge::Free, &poses),
             &step,
             &poses,
             &mut candidates,
@@ -293,21 +292,6 @@ mod tests {
         }
         assert_ne!(candidates[2].rotation, poses[2].rotation);
         assert_eq!(candidates[3], poses[3]);
-
-        let observations = [crate::kernel::multi_view::AngularObservation::new(
-            0,
-            [0.0, 0.0, 1.0],
-        )];
-        let measurements = crate::kernel::multi_view::MultiViewMeasurements::Angular {
-            observations: &observations,
-            point_offsets: &[0, 1, 1],
-        };
-        let model = crate::kernel::multi_view::model::ObservationModel::from(measurements);
-        let inventory = [[3.0, 4.0, 0.0], [1.0e200, -1.0e200, 1.0e200]];
-        assert_eq!(
-            observed_scene_scale(&poses, &inventory, model, ScaleGauge::Free),
-            5.0
-        );
     }
 
     #[test]
@@ -329,7 +313,7 @@ mod tests {
                 #[cfg(feature = "faer")]
                 pose_variables: super::super::CameraPoseVariables::RotationAndTranslation,
             },
-            GaugeState::new(ScaleGauge::Free, &[], 1.0),
+            GaugeState::new(ScaleGauge::Free, &[]),
             &step,
             &[],
             &mut [],

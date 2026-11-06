@@ -581,12 +581,12 @@ fn workspace_options(config: &SolveConfig) -> SparseWorkspaceOptions {
     match config.linear_solver() {
         LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
             sparse_memory_budget(config),
-            iterative_schur_options().relative_tolerance(),
+            CALIBRATED_PCG_RELATIVE_TOLERANCE,
         ),
         LinearSolver::Direct => direct_workspace_options(),
-        LinearSolver::Iterative => {
-            SparseWorkspaceOptions::iterative_schur(iterative_schur_options())
-        }
+        LinearSolver::Iterative => SparseWorkspaceOptions::iterative_schur(
+            iterative_schur_options(CALIBRATED_PCG_RELATIVE_TOLERANCE),
+        ),
     }
 }
 
@@ -601,9 +601,14 @@ fn direct_workspace_options() -> SparseWorkspaceOptions {
     }
 }
 
-fn iterative_schur_options() -> IterativeSchurOptions {
+/// Calibrated PCG tolerance, on the relative preconditioned residual.
+const CALIBRATED_PCG_RELATIVE_TOLERANCE: f64 = 1e-2;
+/// Self-calibrating PCG tolerance under [`LinearSolver::Iterative`], on `‖r‖/‖b‖`.
+const SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE: f64 = 1e-1;
+
+fn iterative_schur_options(relative_tolerance: f64) -> IterativeSchurOptions {
     let options = IterativeSchurOptions::new()
-        .with_relative_tolerance(1e-1)
+        .with_relative_tolerance(relative_tolerance)
         .with_direct_fallback(false);
     #[cfg(feature = "parallel")]
     let options = options.with_matvec(RetainedSchurMatvec::Auto);

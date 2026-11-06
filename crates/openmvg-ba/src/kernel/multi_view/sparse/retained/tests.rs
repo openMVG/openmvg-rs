@@ -58,7 +58,6 @@ fn retained_fixture_with_options(
         cameras: &fixture.cameras,
     };
     let model = ObservationModel::from(measurements);
-    let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
     let mut workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
         SparseWorkspaceOptions::iterative_schur(options),
@@ -68,7 +67,7 @@ fn retained_fixture_with_options(
         model,
         &fixture.poses,
         &fixture.points,
-        GaugeState::new(gauge, &fixture.poses, scene_scale),
+        GaugeState::new(gauge, &fixture.poses),
         Loss::L2,
         NoiseModel::Unit,
         damping,
@@ -94,12 +93,11 @@ fn context_with_gauge<'a>(
     model: ObservationModel<'a>,
     gauge: ScaleGauge,
 ) -> RecomputedSchurContext<'a> {
-    let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
     RecomputedSchurContext {
         model,
         poses: &fixture.poses,
         points: &fixture.points,
-        gauge: GaugeState::new(gauge, &fixture.poses, scene_scale),
+        gauge: GaugeState::new(gauge, &fixture.poses),
         loss: Loss::L2,
         noise: NoiseModel::Unit,
     }
@@ -640,53 +638,31 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
     );
 }
 
+/// The prediction reads `s^T S s` of an iterative step from the product its PCG solve leaves,
+/// scaled with the step when the step bound shrinks it.
 #[test]
-fn damped_quadratic_prediction_includes_point_elimination_constant() {
+fn the_pcg_product_is_the_reduced_system_times_its_solution() {
     let fixture = fixture(12, 192, 7);
     let (model, mut workspace, mut retained) = retained_fixture(&fixture, 1e-2);
+    let SchurAttempt::Accepted(_) = retained.solve(context(&fixture, model), &workspace.core, None)
+    else {
+        panic!("retained PCG rejected a well-posed fixture");
+    };
+    let mut step = vec![0.0; workspace.core.step.len()];
+    retained.copy_step_to(&mut step);
     workspace
         .ensure_direct_storage()
         .expect("direct oracle storage is available");
     assert!(retained.materialize_schur(context(&fixture, model), &mut workspace.core, true));
-    assert!(super::super::factor_camera_system(&mut workspace.core));
-    assert!(super::super::solve_factored_camera_system(
-        &mut workspace.core
-    ));
-
-    let point_reduction = workspace
-        .core
-        .point_cache_valid
-        .iter()
-        .zip(&workspace.core.point_inverse_gradients)
-        .zip(&retained.point_hessians)
-        .filter(|((valid, _), _)| **valid)
-        .map(|((_, inverse_gradient), hessian)| {
-            0.5 * hessian.bilinear(inverse_gradient, inverse_gradient)
-        })
-        .sum::<f64>();
-    let expected = point_reduction - 0.5 * dot(&workspace.core.gradient, &workspace.core.step);
-    let step = workspace.core.step.clone();
-    let predicted = retained
-        .reapplied_reduction(context(&fixture, model), &workspace.core, &step, 0.0)
-        .expect("the damped model predicts a positive reduction");
-    let relative_error = (predicted - expected).abs() / expected.abs().max(f64::MIN_POSITIVE);
-    assert!(
-        relative_error <= 2e-12,
-        "predicted={predicted:e} expected={expected:e} error={relative_error:e}"
-    );
-
-    let clipped: Vec<_> = step.iter().map(|value| 0.37 * value).collect();
-    let retained = retained
-        .reapplied_reduction(context(&fixture, model), &workspace.core, &clipped, 0.0)
-        .expect("the clipped step also predicts a reduction");
-    let quadratic = super::super::direct::hessian_quadratic_form(&workspace.core, &clipped);
-    let direct = crate::kernel::multi_view::optimizer::reduced_model_reduction(
-        point_reduction,
-        &workspace.core.gradient,
-        &clipped,
-        quadratic,
-    );
-    assert!((retained - direct).abs() <= 2e-12 * retained.abs().max(1.0));
+    for scale in [1.0, 0.37] {
+        let scaled: Vec<_> = step.iter().map(|value| scale * value).collect();
+        let from_product = scale * dot(&scaled, retained.solve_product());
+        let explicit = super::super::direct::hessian_quadratic_form(&workspace.core, &scaled);
+        assert!(
+            (from_product - explicit).abs() <= 1e-12 * explicit.abs(),
+            "scale {scale}: {from_product:e} vs {explicit:e}"
+        );
+    }
 }
 
 #[cfg(feature = "parallel")]
@@ -766,8 +742,7 @@ fn retained_direct_relinearization_matches_serial_for_f64_and_f32() {
     };
     let model = ObservationModel::from(measurements);
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
-    let gauge_state = GaugeState::new(gauge, &fixture.poses, scene_scale);
+    let gauge_state = GaugeState::new(gauge, &fixture.poses);
 
     for precision in [RetainedCrossPrecision::F64, RetainedCrossPrecision::F32] {
         let mut serial = SparseWorkspace::try_new(
@@ -861,13 +836,11 @@ fn retained_pcg_meets_the_true_residual_guard() {
     let fixture = fixture(32, 512, 8);
     for damping in [1e-1, 1e-4] {
         let (model, workspace, mut retained) = retained_fixture(&fixture, damping);
-        let initial_norm = norm(&workspace.core.gradient);
         let attempt = retained.solve(context(&fixture, model), &workspace.core, None);
         let SchurAttempt::Accepted(evidence) = attempt else {
             panic!("retained PCG rejected a well-posed fixture at damping {damping:e}");
         };
-        let oracle =
-            retained.true_residual_ratio(context(&fixture, model), &workspace.core, initial_norm);
+        let oracle = retained.true_residual_ratio(context(&fixture, model), &workspace.core);
         assert!(evidence.terms <= IterativeSchurOptions::DEFAULT_MAXIMUM_ITERATIONS);
         assert!(oracle <= IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE);
         assert!((oracle - evidence.relative_residual).abs() <= 1e-12 * oracle.max(1.0));
@@ -1126,10 +1099,10 @@ fn the_point_major_estimate_counts_one_candidate_metric_per_point() {
         .build()
         .expect("test pool is constructible");
     let estimate = |points| pool.install(|| auto_point_major_bytes(32, 16, points, 138, 65_536));
-    assert!(estimate(POINT_COUNT) > POINT_COUNT * std::mem::size_of::<[f64; 3]>());
+    assert!(estimate(POINT_COUNT) > POINT_COUNT * std::mem::size_of::<PointMetrics>());
     assert_eq!(
         estimate(POINT_COUNT + 1),
-        estimate(POINT_COUNT) + std::mem::size_of::<[f64; 3]>()
+        estimate(POINT_COUNT) + std::mem::size_of::<PointMetrics>()
     );
 }
 

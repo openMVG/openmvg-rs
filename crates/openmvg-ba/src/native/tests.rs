@@ -274,6 +274,12 @@ fn translated_non_identity_fixture(
     .unwrap()
 }
 
+/// The angle between two poses' rotations, to first order: the chordal distance
+/// `‖R − R'‖_F / √2`, which, unlike the arccosine of the trace, resolves angles below 1.5e-8 rad.
+fn rotation_difference(left: &WorldToCameraPose, right: &WorldToCameraPose) -> f64 {
+    (left.rotation().matrix() - right.rotation().matrix()).norm() / std::f64::consts::SQRT_2
+}
+
 fn solve_stress_fixture(problem: &BundleProblem) -> Solution {
     let config = SolveConfig::default();
     let solution = NativeBundleAdjuster::new()
@@ -730,13 +736,19 @@ fn world_origin_shift_preserves_non_identity_solution() {
     let offset = Vector3::new(1000.0, -700.0, 500.0) * scene_scale;
     let shifted = translated_non_identity_fixture(offset, order, 0, false);
 
-    // At this origin, rounded world coordinates cannot certify the requested
-    // sub-unit baseline at the public relative tolerance. The refusal is separate
-    // from coordinate equivariance of the unconstrained-scale objective.
-    assert!(matches!(
-        NativeBundleAdjuster::new().solve(&shifted, SolveConfig::default()),
-        Err(SolveError::Numerical(message)) if message.contains("fixed-baseline")
-    ));
+    // At this origin, world coordinates round the requested sub-unit baseline to
+    // about the public relative tolerance, so whether the solution certifies it
+    // depends on its last bits. The solve either refuses or returns a solution
+    // that passes the audit; this is separate from coordinate equivariance of the
+    // unconstrained-scale objective.
+    let config = SolveConfig::default();
+    match NativeBundleAdjuster::new().solve(&shifted, config) {
+        Ok(solution) => solution
+            .audit_for_commit(&shifted, &config)
+            .expect("a returned fixed-baseline solution certifies its baseline"),
+        Err(SolveError::Numerical(message)) => assert!(message.contains("fixed-baseline")),
+        Err(error) => panic!("unexpected refusal: {error}"),
+    }
     let without_metric_baseline = |problem: &BundleProblem| {
         BundleProblem::builder(
             problem.poses().to_vec(),
@@ -760,7 +772,7 @@ fn world_origin_shift_preserves_non_identity_solution() {
         .poses()
         .iter()
         .zip(shifted_solution.poses())
-        .map(|(left, right)| left.rotation().angle_to(right.rotation()))
+        .map(|(left, right)| rotation_difference(left, right))
         .fold(0.0_f64, f64::max);
     let max_center_error = origin_solution
         .poses()
@@ -775,7 +787,7 @@ fn world_origin_shift_preserves_non_identity_solution() {
         .map(|(left, right)| (left - (right - offset)).norm())
         .fold(0.0_f64, f64::max);
     assert!(
-        max_rotation_error < 1.0e-7,
+        max_rotation_error < 1.0e-9,
         "rotation changed by {max_rotation_error:e} radians"
     );
     assert!(
@@ -815,7 +827,7 @@ fn observation_permutation_preserves_native_solution() {
         .poses()
         .iter()
         .zip(permuted_solution.poses())
-        .map(|(left, right)| left.rotation().angle_to(right.rotation()))
+        .map(|(left, right)| rotation_difference(left, right))
         .fold(0.0_f64, f64::max);
     let max_center_error = canonical_solution
         .poses()
@@ -2410,11 +2422,11 @@ fn two_view_link(pose: usize, point: usize) -> bool {
 }
 
 /// A far start on the translation-only route: cameras 2 to 7 start 5 units off, alternately
-/// along and against one direction. The calibrated camera step limit binds there: without it,
-/// the squared-loss solve runs its 50 iterations to an objective of 5.6e4, and the Cauchy solve
-/// with outliers to 428.
+/// along and against one direction, about their depth. The camera step bound binds there, and
+/// both the squared-loss solve and the Cauchy solve with outliers converge to their minimum
+/// within 15 iterations.
 #[test]
-fn the_camera_step_limit_brings_a_far_translation_only_start_to_its_minimum() {
+fn the_camera_step_bound_brings_a_far_translation_only_start_to_its_minimum() {
     let camera = Camera::try_pinhole(700.0, 700.0, 320.0, 240.0).unwrap();
     let baseline = |poses: &[WorldToCameraPose]| Gauge::FixedBaseline {
         first: 0,
@@ -2455,8 +2467,8 @@ fn the_camera_step_limit_brings_a_far_translation_only_start_to_its_minimum() {
         openmvg_core::PixelThreshold::FOUR_PIXELS,
     ));
     for (loss, outliers, minimum, iterations) in [
-        (crate::RobustLoss::Squared, false, 33.034_614_572_6, 30),
-        (cauchy, true, 108.924_356_335, 30),
+        (crate::RobustLoss::Squared, false, 33.034_614_572_6, 15),
+        (cauchy, true, 108.924_356_335, 15),
     ] {
         let problem = far_start(fixed_rotation_fixture(
             &camera, &camera, baseline, loss, outliers, false,

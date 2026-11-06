@@ -4,7 +4,8 @@
 //! Retained Schur camera solve by block-Jacobi preconditioned conjugate gradients, for both
 //! kinds of solve: one block per camera pose and, for self-calibration, one per intrinsic group
 //! with the pose-to-intrinsic edges. The step is rejected when a block fails to factor or the
-//! recomputed relative residual is non-finite or above the tolerance.
+//! recomputed relative residual (preconditioned for calibrated cameras, Euclidean with intrinsic
+//! groups) is non-finite or above the tolerance.
 
 mod block;
 mod common;
@@ -31,8 +32,8 @@ pub(super) use plan::RetainedMatvecPlan;
 pub(super) use runs::{BlockRun, BlockRuns, GroupRuns};
 
 #[cfg(test)]
-use common::norm;
-use common::{dot, dot3};
+use common::dot;
+use common::dot3;
 use matvec::SchurMatvecWorkspace;
 use operator::{
     BlockFactor, ReducedBlocks, accumulate_diagonal_coupling_range, blocks_are_finite, rejected,
@@ -51,7 +52,9 @@ use super::super::schur::{self, HessianAccumulator, PointCrossCacheMut};
 use super::api::IterativeSchurOptions;
 use super::api::{RetainedSchurMatvec, SparseBundleAdjustmentError, SparseCameraSolver};
 #[cfg(feature = "parallel")]
-use super::candidate::{CandidateExecutor, CandidateInputs, RecomputedSteps, evaluate_point};
+use super::candidate::{
+    CandidateExecutor, CandidateInputs, PointMetrics, RecomputedSteps, evaluate_point,
+};
 use super::direct::add_sparse_symmetric;
 #[cfg(feature = "parallel")]
 use super::direct_assembly::DirectSchurAssemblyWorkspace;
@@ -258,7 +261,7 @@ fn auto_point_major_bytes(
                             )
                     });
             let candidate_point_metrics =
-                point_count.saturating_mul(std::mem::size_of::<[f64; 3]>());
+                point_count.saturating_mul(std::mem::size_of::<super::candidate::PointMetrics>());
             matvec
                 .saturating_add(linearization)
                 .saturating_add(candidate_point_metrics)
@@ -425,6 +428,9 @@ pub(super) struct RetainedSchurWorkspace {
     fallback_materializer: Option<Box<DirectSchurAssemblyWorkspace>>,
     maximum_iterations: usize,
     relative_tolerance_bits: u64,
+    /// The residual measure PCG stops on: preconditioned for calibrated cameras, Euclidean with
+    /// intrinsic groups.
+    pcg_stop: super::pcg::PcgStop,
 }
 
 impl RetainedSchurWorkspace {
@@ -503,6 +509,11 @@ impl RetainedSchurWorkspace {
             fallback_materializer: None,
             maximum_iterations,
             relative_tolerance_bits: relative_tolerance.to_bits(),
+            pcg_stop: if camera_to_group.is_empty() {
+                super::pcg::PcgStop::PreconditionedResidual
+            } else {
+                super::pcg::PcgStop::EuclideanResidual
+            },
         })
     }
 
@@ -735,7 +746,7 @@ impl RetainedSchurWorkspace {
         steps: RecomputedSteps<'_>,
         candidate_poses: &[RelativePose],
         candidate_points: &mut [[f64; 3]],
-        point_metrics: &mut [[f64; 3]],
+        point_metrics: &mut [PointMetrics],
     ) -> bool {
         let SchurMatvecWorkspace::RecomputedParallel(shards) = &mut self.matvec else {
             return false;
@@ -784,6 +795,7 @@ impl RetainedSchurWorkspace {
             preconditioned,
             direction,
             product,
+            pcg_stop,
             ..
         } = self;
         let blocks = ReducedBlocks {
@@ -805,6 +817,7 @@ impl RetainedSchurWorkspace {
                 maximum_iterations,
                 relative_tolerance,
                 require_bounded_residual: true,
+                stop: *pcg_stop,
             },
             |input, output| {
                 matvec.apply_reduced_system(context, sparse, blocks, point_hessians, input, output);
@@ -818,6 +831,10 @@ impl RetainedSchurWorkspace {
                     preconditioned,
                 );
             },
+            |residual| match pcg_stop {
+                super::pcg::PcgStop::PreconditionedResidual => super::pcg::norm(residual),
+                super::pcg::PcgStop::EuclideanResidual => sparse.camera_angle_norm(residual),
+            },
         )
     }
 
@@ -825,74 +842,12 @@ impl RetainedSchurWorkspace {
         step.copy_from_slice(&self.solution);
     }
 
-    /// Reduction of the damped quadratic model after point elimination, applying the operator
-    /// to `camera_step` again: `point_reduction - g^T s - 1/2 s^T S s`. Cached rows take the
-    /// point-only constant removed by the Schur complement from the point cache; recomputed rows
-    /// use `point_reduction`.
-    pub fn reapplied_reduction(
-        &mut self,
-        context: RecomputedSchurContext<'_>,
-        sparse: &SparseWorkspaceCore,
-        camera_step: &[f64],
-        point_reduction: f64,
-    ) -> Option<f64> {
-        let point_reduction = if self.uses_recomputed_cross_rows() {
-            point_reduction
-        } else {
-            sparse
-                .point_cache_valid
-                .iter()
-                .zip(&sparse.point_inverse_gradients)
-                .zip(&self.point_hessians)
-                .filter(|((valid, _), _)| **valid)
-                .map(|((_, inverse_gradient), hessian)| {
-                    0.5 * hessian.bilinear(inverse_gradient, inverse_gradient)
-                })
-                .sum::<f64>()
-        };
-        let Self {
-            blocks,
-            edges,
-            block_offsets,
-            block_dimensions,
-            point_hessians,
-            matvec,
-            product,
-            ..
-        } = self;
-        let blocks = ReducedBlocks {
-            blocks,
-            edges,
-            offsets: block_offsets,
-            dimensions: block_dimensions,
-        };
-        matvec.apply_reduced_system(
-            context,
-            sparse,
-            blocks,
-            point_hessians,
-            camera_step,
-            product,
-        );
-        let camera_reduction =
-            -dot(&sparse.gradient, camera_step) - 0.5 * dot(camera_step, product);
-        let predicted = point_reduction + camera_reduction;
-        (predicted.is_finite() && predicted > 0.0).then_some(predicted)
-    }
-
-    /// Reduction of the damped quadratic model after point elimination, from the product
-    /// `S s` the accepted PCG solve leaves.
-    pub fn solve_product_reduction(
-        &self,
-        gradient: &[f64],
-        point_reduction: f64,
-        step: &[f64],
-    ) -> Option<f64> {
-        // Accepted PCG exits only after a confirming true-residual evaluation,
-        // which leaves `product` equal to A*x for the returned solution.
-        let camera_reduction = -dot(gradient, step) - 0.5 * dot(step, &self.product);
-        let predicted = point_reduction + camera_reduction;
-        (predicted.is_finite() && predicted > 0.0).then_some(predicted)
+    /// The product `S x` of the reduced system and the solution of the last accepted solve.
+    ///
+    /// PCG accepts a solve only after recomputing the true residual `b − S x`, which leaves
+    /// `S x` in `product`; a zero right-hand side leaves a zero product.
+    pub fn solve_product(&self) -> &[f64] {
+        &self.product
     }
 
     /// Form the exact retained Schur matrix in the direct storage, for an exact fallback step:
@@ -1123,21 +1078,25 @@ impl RetainedSchurWorkspace {
         }
     }
 
+    /// Return the relative block-Jacobi norm `√(rᵀB⁻¹r / bᵀB⁻¹b)` of the true residual
+    /// `r = b − S x` of the current solution, with `b = −g`.
     #[cfg(test)]
     fn true_residual_ratio(
         &mut self,
         context: RecomputedSchurContext<'_>,
         sparse: &SparseWorkspaceCore,
-        initial_norm: f64,
     ) -> f64 {
         let Self {
             blocks,
             edges,
             block_offsets,
             block_dimensions,
+            factors,
             point_hessians,
             matvec,
             solution,
+            residual,
+            preconditioned,
             direction,
             ..
         } = self;
@@ -1148,10 +1107,28 @@ impl RetainedSchurWorkspace {
             dimensions: block_dimensions,
         };
         matvec.apply_reduced_system(context, sparse, blocks, point_hessians, solution, direction);
-        for (residual, gradient) in direction.iter_mut().zip(&sparse.gradient) {
-            *residual = -*gradient - *residual;
+        for (value, gradient) in direction.iter_mut().zip(&sparse.gradient) {
+            *value = -*gradient - *value;
         }
-        norm(direction) / initial_norm
+        solve_blocks(
+            factors,
+            blocks.offsets,
+            blocks.dimensions,
+            direction,
+            preconditioned,
+        );
+        let residual_energy = dot(direction, preconditioned);
+        for (initial, gradient) in residual.iter_mut().zip(&sparse.gradient) {
+            *initial = -*gradient;
+        }
+        solve_blocks(
+            factors,
+            blocks.offsets,
+            blocks.dimensions,
+            residual,
+            preconditioned,
+        );
+        (residual_energy / dot(residual, preconditioned)).sqrt()
     }
 }
 

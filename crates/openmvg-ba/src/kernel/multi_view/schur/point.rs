@@ -4,6 +4,8 @@
 //! Per-point linearization, cross rows, and point steps.
 
 use super::assembly::{HessianAccumulator, IgnoredHessian, PointLinearization, ReducedBuffers};
+#[cfg(feature = "faer")]
+use super::dot3;
 use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout};
 #[cfg(feature = "faer")]
 use super::priors::accumulate_point_prior;
@@ -261,10 +263,7 @@ fn accumulate_observation<
     let inverse_sigma = noise.inverse_standard_deviation(observation);
     let residual_norm = norm(&projection.residual);
     let sqrt_weight = inverse_sigma * loss.sqrt_weight(residual_norm * inverse_sigma);
-    let point_jacobian = scale_2x3(
-        multiply_2x3_3x3(&projection.jacobian, &poses[camera].rotation),
-        gauge.scene_scale,
-    );
+    let point_jacobian = multiply_2x3_3x3(&projection.jacobian, &poses[camera].rotation);
     let mut factor = ReprojectionLinearization::new(
         projection,
         [[0.0; MAX_CAMERA_BLOCK_DIMENSION]; 2],
@@ -494,6 +493,7 @@ pub(in crate::kernel::multi_view) fn point_step_with_prior_and_damping_norm(
         parameter_marks,
         prior,
     )
+    .map(|point_step| (point_step.step, point_step.damping_norm))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,6 +530,73 @@ pub(in crate::kernel::multi_view) fn point_step_with_prior_and_damping_norm_tran
         parameter_marks,
         prior,
     )
+    .map(|point_step| (point_step.step, point_step.damping_norm))
+}
+
+/// The held-point terms of free point `point_index` for `camera_step`: `½ δpᵀ V̂ δp` and
+/// `gᵀ δp`, with `δp = −V̂⁻¹ (g + Wᵀ δc)` its conditional step, `V̂` its damped block and `g` its
+/// gradient, priors included, linearized at the current state as the assembly linearizes it.
+///
+/// The reduced model credits every point with its conditional step. A candidate that keeps the
+/// point in place loses `½ δpᵀ (V + 2λD) δp` of model reduction, of which the damping norms of
+/// the moved points already leave out `½ λ δpᵀ D δp`, and `−gᵀΔ` loses `−gᵀ δp`.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn held_point_terms(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    gauge: GaugeState,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    damping: f64,
+    camera_step: &[f64],
+    layout: VariableLayout<'_>,
+    cross: &mut [f64],
+    active_parameters: &mut [usize],
+    parameter_marks: &mut [bool],
+    prior: Option<&PointPrior>,
+) -> Option<(f64, f64)> {
+    let point_step = match layout.pose_variables {
+        super::super::CameraPoseVariables::RotationAndTranslation => {
+            point_step_with_prior_and_damping_norm_impl::<false>
+        }
+        super::super::CameraPoseVariables::TranslationOnly => {
+            point_step_with_prior_and_damping_norm_impl::<true>
+        }
+    };
+    point_step(
+        model,
+        poses,
+        point,
+        point_index,
+        gauge,
+        loss,
+        noise,
+        damping,
+        camera_step,
+        layout,
+        cross,
+        active_parameters,
+        parameter_marks,
+        prior,
+    )
+    .map(|point_step| (point_step.held_energy, point_step.gradient_step))
+}
+
+/// One free point's conditional step and the terms of the prediction it enters.
+#[derive(Clone, Copy)]
+#[cfg(feature = "faer")]
+struct ConditionalPointStep {
+    /// `δp = −V̂⁻¹ b`, with `b = g + Wᵀ δc`.
+    step: [f64; 3],
+    /// `δpᵀ D δp`.
+    damping_norm: f64,
+    /// `½ δpᵀ V̂ δp = ½ bᵀ V̂⁻¹ b`.
+    held_energy: f64,
+    /// `gᵀ δp`.
+    gradient_step: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,7 +616,7 @@ fn point_step_with_prior_and_damping_norm_impl<const TRANSLATION_ONLY: bool>(
     active_parameters: &mut [usize],
     parameter_marks: &mut [bool],
     prior: Option<&PointPrior>,
-) -> Option<([f64; 3], f64)> {
+) -> Option<ConditionalPointStep> {
     let (mut local, active_count) =
         linearize_point_with_hessian_and_active::<true, TRANSLATION_ONLY, IgnoredHessian>(
             model,
@@ -568,7 +635,7 @@ fn point_step_with_prior_and_damping_norm_impl<const TRANSLATION_ONLY: bool>(
             )),
         )?;
     if let Some(prior) = prior {
-        accumulate_point_prior(&mut local, point, prior, gauge.scene_scale, 1.0);
+        accumulate_point_prior(&mut local, point, prior, 1.0);
     }
     let factor = PointBlockFactor::new(&local.hessian, damping)?;
     let mut right = local.gradient;
@@ -592,7 +659,12 @@ fn point_step_with_prior_and_damping_norm_impl<const TRANSLATION_ONLY: bool>(
         .enumerate()
         .map(|(coordinate, row)| row[coordinate].max(floor) * step[coordinate] * step[coordinate])
         .sum();
-    Some((step, damping_norm))
+    Some(ConditionalPointStep {
+        step,
+        damping_norm,
+        held_energy: -0.5 * dot3(&right, &step),
+        gradient_step: dot3(&local.gradient, &step),
+    })
 }
 
 /// A held control has no estimated depth, so parallax is not an acceptance gate.
@@ -630,8 +702,8 @@ pub(in crate::kernel::multi_view) struct CandidatePoint {
 /// Evaluate one free point of a candidate step.
 ///
 /// A point whose step would leave it behind a camera or degenerate keeps its previous position,
-/// so one point running to infinity no longer vetoes the step of every camera and point. The step
-/// is rejected only when the camera step puts the previous position behind a camera or collapses a
+/// so one point running to infinity does not veto the step of every camera and point. The step is
+/// rejected only when the camera step puts the previous position behind a camera or collapses a
 /// camera onto it against the scene; a previous position that already was so is held as is.
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "faer")]
@@ -724,7 +796,7 @@ pub(super) fn pose_motion(
         }
     } else {
         for (coordinate, row) in motion.iter_mut().enumerate() {
-            row[3 + coordinate] = gauge.scene_scale;
+            row[3 + coordinate] = 1.0;
         }
     }
     motion
@@ -739,7 +811,7 @@ fn translation_motion(camera: usize, gauge: GaugeState) -> [[f64; 3]; 3] {
         }
     } else {
         for (coordinate, row) in motion.iter_mut().enumerate() {
-            row[coordinate] = gauge.scene_scale;
+            row[coordinate] = 1.0;
         }
     }
     motion
@@ -776,15 +848,6 @@ pub(super) fn multiply_2x3_3x3(left: &[[f64; 3]; 2], right: &[[f64; 3]; 3]) -> [
                 .sum()
         })
     })
-}
-
-pub(super) fn scale_2x3(mut matrix: [[f64; 3]; 2], scale: f64) -> [[f64; 3]; 2] {
-    for row in &mut matrix {
-        for value in row {
-            *value *= scale;
-        }
-    }
-    matrix
 }
 
 #[inline(always)]

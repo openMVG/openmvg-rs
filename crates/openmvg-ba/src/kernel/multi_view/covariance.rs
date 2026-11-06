@@ -29,13 +29,13 @@ use super::{
 ///
 /// Camera ranges start with left-multiplicative rotation radians. The
 /// fixed-baseline camera then has two `S2` translation coordinates; other
-/// cameras have three translations divided by
-/// [`normalization_scale`](Self::normalization_scale). Camera 0 has no pose
+/// cameras have three translations in the world units of the solved poses.
+/// Camera 0 has no pose
 /// coordinates. Per-view self-calibration appends `(log_focal, k1, k2)` to
 /// every camera range, including camera 0. Grouped self-calibration stores
 /// those coordinates in separate ranges returned by
 /// [`intrinsic_group_parameter_range`](Self::intrinsic_group_parameter_range).
-/// Points are also divided by the normalization scale.
+/// Points are in the world units of the solved points.
 #[must_use = "covariance diagnostics should be checked before use"]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiViewBundleAdjustmentCovariance {
@@ -51,7 +51,6 @@ pub struct MultiViewBundleAdjustmentCovariance {
     pub observation_noise_whitened: bool,
     /// Final undamped rank and conditioning evidence.
     pub diagnostics: MultiViewBundleAdjustmentDiagnostics,
-    normalization_scale: f64,
     camera_offsets: Vec<usize>,
     camera_dimensions: Vec<usize>,
     intrinsic_group_offsets: Vec<usize>,
@@ -86,11 +85,6 @@ impl MultiViewBundleAdjustmentCovariance {
             .get(group)
             .zip(self.intrinsic_group_dimensions.get(group))?;
         Some(offset..offset + dimension)
-    }
-
-    /// Physical scene scale used to normalize translations and points.
-    pub const fn normalization_scale(&self) -> f64 {
-        self.normalization_scale
     }
 
     /// Camera-marginal normalized estimation error squared.
@@ -400,8 +394,7 @@ fn covariance_with_configured_model(
     noise: NoiseModel<'_>,
     dimension: usize,
 ) -> Result<MultiViewBundleAdjustmentCovariance, MultiViewBundleAdjustmentCovarianceError> {
-    let normalization_scale = super::optimizer::scene_scale(poses, points, gauge);
-    let gauge_state = GaugeState::new(gauge, poses, normalization_scale);
+    let gauge_state = GaugeState::new(gauge, poses);
     let zero_weight = loss.sqrt_weight(0.0);
     let assembly = schur::assemble_problem(
         schur::BaProblemView {
@@ -434,10 +427,24 @@ fn covariance_with_configured_model(
     let schur_information = DMatrix::from_fn(dimension, dimension, |row, column| {
         workspace.hessian[row * dimension + column]
     });
-    let Some(camera_inverse) = schur_information
-        .clone()
-        .cholesky()
-        .map(|factor| factor.inverse())
+    // Jacobi equilibration keeps the inverse as accurate whatever the units of the coordinates.
+    let jacobi = schur_information
+        .diagonal()
+        .map(|curvature| curvature.sqrt().recip());
+    let equilibrated = DMatrix::from_fn(dimension, dimension, |row, column| {
+        jacobi[row] * schur_information[(row, column)] * jacobi[column]
+    });
+    let Some(camera_inverse) = jacobi
+        .iter()
+        .all(|scale| scale.is_finite())
+        .then(|| equilibrated.cholesky())
+        .flatten()
+        .map(|factor| {
+            let inverse = factor.inverse();
+            DMatrix::from_fn(dimension, dimension, |row, column| {
+                jacobi[row] * inverse[(row, column)] * jacobi[column]
+            })
+        })
     else {
         return Err(
             MultiViewBundleAdjustmentCovarianceError::CameraRankDeficient {
@@ -499,13 +506,7 @@ fn covariance_with_configured_model(
             .get(point_prior_index)
             .filter(|prior| prior.point == point_index);
         if let Some(prior) = point_prior {
-            schur::accumulate_point_prior(
-                &mut local,
-                point,
-                prior,
-                normalization_scale,
-                zero_weight,
-            );
+            schur::accumulate_point_prior(&mut local, point, prior, zero_weight);
             point_prior_index += 1;
         }
         let point_block = DMatrix::from_fn(3, 3, |row, column| local.hessian[row][column]);
@@ -549,7 +550,6 @@ fn covariance_with_configured_model(
         uncertainty_model: uncertainty_model_for_loss(loss),
         observation_noise_whitened: true,
         diagnostics,
-        normalization_scale,
         camera_offsets: workspace.camera_offsets[..poses.len()].to_vec(),
         camera_dimensions: workspace.camera_dimensions[..poses.len()].to_vec(),
         intrinsic_group_offsets,

@@ -16,7 +16,6 @@ pub(in crate::kernel::multi_view) fn accumulate_point_prior(
     local: &mut PointLinearization,
     point: &[f64; 3],
     prior: &PointPrior,
-    scene_scale: f64,
     prior_sqrt_scale: f64,
 ) {
     let residual = std::array::from_fn(|index| point[index] - prior.mean[index]);
@@ -24,7 +23,7 @@ pub(in crate::kernel::multi_view) fn accumulate_point_prior(
         .map(|value| value * prior_sqrt_scale);
     let weighted_jacobian: [[f64; 3]; 3] = prior
         .sqrt_information
-        .map(|row| row.map(|value| value * scene_scale * prior_sqrt_scale));
+        .map(|row| row.map(|value| value * prior_sqrt_scale));
     local.cost += 0.5 * dot3(&weighted_residual, &weighted_residual);
     for row in 0..3 {
         local.gradient[row] += (0..3)
@@ -249,7 +248,7 @@ pub(super) fn pose_prior_jacobian(
         }
     } else {
         for coordinate in 0..3 {
-            jacobian[3 + coordinate][3 + coordinate] = gauge.scene_scale;
+            jacobian[3 + coordinate][3 + coordinate] = 1.0;
         }
     }
     jacobian
@@ -272,7 +271,7 @@ fn pose_prior_translation_jacobian(
     } else {
         debug_assert_eq!(dimension, 3);
         for coordinate in 0..3 {
-            jacobian[3 + coordinate][coordinate] = gauge.scene_scale;
+            jacobian[3 + coordinate][coordinate] = 1.0;
         }
     }
     jacobian

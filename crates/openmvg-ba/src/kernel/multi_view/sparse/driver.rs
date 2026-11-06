@@ -29,14 +29,12 @@ use super::api::{
     SparseCameraRankAssessment, SparseCameraSolver,
 };
 use super::assembly::assemble_sparse;
-use super::camera_step::{
-    CameraSolveStatistics, CameraStep, CameraStepOutcome, retained_damped_reduction,
-    solve_camera_step,
-};
+use super::camera_step::{CameraSolveStatistics, CameraStep, CameraStepOutcome, solve_camera_step};
 use super::candidate::{CandidateInputs, EvaluatedCandidate, evaluate_candidate};
 use super::direct::assess_camera_rank_with_expected_nullity;
-use super::prediction::predicted_reduction;
+use super::prediction::model_reduction;
 use super::retained::RecomputedSchurContext;
+use super::stop::{StopTolerances, TrialStep, cost_floor, relative_step};
 use super::workspace::SparseWorkspace;
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::model::ObservationModel;
@@ -49,11 +47,11 @@ use crate::kernel::multi_view::{
     MultiViewBundleAdjustmentError, MultiViewMeasurements, ScaleGauge, optimizer, validation,
 };
 use crate::numerics::refine::nonlinear::{LmRunState, StepRejection, final_stage_index, stages};
-use crate::numerics::refine::{NoiseModel, Options};
+use crate::numerics::refine::{ConvergenceCriterion, NoiseModel, Options};
 
-/// Upper bound on the true relative residual that confirms a convergence an iterative step met. The
-/// solve tightens it to `√relative_cost` when smaller: the error of the quadratic model is
-/// second order in the linear residual.
+/// Upper bound on the relative PCG residual, in the solve's stop measure, that confirms a
+/// convergence an iterative step met. The solve tightens it to `√relative_cost` when smaller: the
+/// error of the quadratic model is second order in the linear residual.
 const MAXIMUM_ITERATIVE_CONVERGENCE_RELATIVE_TOLERANCE: f64 = 1e-6;
 
 /// Where a sparse solve takes its observation model from.
@@ -207,14 +205,15 @@ pub(super) fn refine(
     if workspace.core.exact_camera_rank_diagnostics {
         workspace.ensure_direct_storage()?;
     }
-    let quirks = workspace.quirks();
     let dimension = workspace.core.layout.dimension();
-    let scene_scale = if explicit_pose_masks {
-        optimizer::observed_scene_scale(poses, points, model, gauge)
-    } else {
-        optimizer::scene_scale(poses, points, gauge)
-    };
     let scene_length = model.scene_length(poses, points);
+    let core = &mut workspace.core;
+    model.camera_depths(
+        poses,
+        points,
+        &mut core.camera_depths,
+        &mut core.camera_depth_counts,
+    );
     let schedule = stages(options);
     let reuse_initial_assembly = schedule
         .iter()
@@ -228,18 +227,23 @@ pub(super) fn refine(
             + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
         initial_metrics = Some((initial_cost, initial_rmse));
     }
+    // The baseline `rho0` is read once: every iteration charts and retracts the baseline camera
+    // at this distance.
+    let rho0 = GaugeState::new(gauge, poses).baseline;
     let fixed_baseline = match gauge {
         ScaleGauge::Free => None,
         ScaleGauge::FixedBaseline { camera } => Some(optimizer::norm(&poses[camera].translation)),
     };
     let target_stage = final_stage_index(&schedule);
+    let tolerances = StopTolerances::from(options.convergence);
+    let cost_floor = cost_floor(model, schedule[target_stage].loss, noise);
     let iterative_convergence_tolerance = options
         .convergence
         .relative_cost
         .sqrt()
         .min(MAXIMUM_ITERATIVE_CONVERGENCE_RELATIVE_TOLERANCE);
-    // Workspace construction resolves Auto before selecting the route-aware initial damping. An
-    // explicit workspace override remains authoritative.
+    // The workspace holds the initial damping: the same on both camera solvers unless the
+    // workspace overrode it.
     let mut run = LmRunState::with_initial_damping(workspace.core.initial_damping);
     let mut convergence_confirmation_relative_residual = None;
     let mut camera_solve_statistics = CameraSolveStatistics::default();
@@ -249,8 +253,9 @@ pub(super) fn refine(
         let mut confirm_iterative_convergence = false;
         for _ in 0..stage.max_iterations {
             run.begin_iteration();
-            let gauge_state =
-                GaugeState::new(gauge, poses, scene_scale).with_scene_length(scene_length);
+            let gauge_state = GaugeState::new(gauge, poses)
+                .with_scene_length(scene_length)
+                .with_baseline(rho0);
             let model = source.model(lenses);
             let context = RecomputedSchurContext {
                 model,
@@ -284,12 +289,21 @@ pub(super) fn refine(
             }
             let current_cost = assembly.cost;
             if stage_index == target_stage
-                && run.gradient_converged(
+                && tolerances.gradient_converged(
                     assembly.scaled_gradient_inf_norm,
                     current_cost,
-                    options.convergence,
+                    cost_floor,
                 )
             {
+                run.certify_convergence(Some(ConvergenceCriterion::Gradient));
+                break 'optimization;
+            }
+            // A cost at the rounding level of the measurements is a minimum no step can
+            // lower: the gradient test, relative to that cost, cannot pass there, and the cost
+            // test reads only accepted steps, so a solve that starts there would reject every
+            // step and stall.
+            if stage_index == target_stage && current_cost <= cost_floor {
+                run.certify_convergence(Some(ConvergenceCriterion::Cost));
                 break 'optimization;
             }
             let confirmation_tolerance = (confirm_iterative_convergence
@@ -340,7 +354,12 @@ pub(super) fn refine(
                 lenses: candidate_lenses,
                 ..
             } = &mut *workspace;
-            quirks.step_bound.apply(core, poses.len());
+            let step_factor = optimizer::bound_camera_step(
+                core.layout.variable_layout(&core.signature),
+                gauge_state,
+                &core.camera_depths,
+                &mut core.step,
+            );
             optimizer::retract(
                 core.layout.variable_layout(&core.signature),
                 gauge_state,
@@ -362,37 +381,50 @@ pub(super) fn refine(
                     priors,
                 },
                 route.executor,
-                quirks,
             );
             let Some(EvaluatedCandidate {
-                point_step_rms,
                 point_damping_norm,
+                held_energy,
+                held_gradient_step,
                 cost: candidate_cost,
             }) = candidate
             else {
                 run.reject_failure(StepRejection::Candidate);
                 continue;
             };
-            let SparseWorkspace { core, backend, .. } = &mut *workspace;
-            let predicted_reduction = predicted_reduction(
-                core,
-                quirks.prediction,
+            // The damping adapts to the model's reduction for the step it solved, every point
+            // at its conditional step. A step that realizes little of it because it holds
+            // points then raises the damping until they can move, where the applied step's own
+            // ratio would lower it. The step test reads the applied step's reduction: the
+            // model's, less the held energy that the points the candidate kept in place gave up.
+            let model_reduction = model_reduction(
+                &workspace.core,
+                &workspace.backend,
                 camera_step,
+                step_factor,
                 assembly.point_model_reduction,
                 run.damping(),
                 point_damping_norm,
-                || {
-                    retained_damped_reduction(
-                        quirks.prediction,
-                        context,
-                        assembly.point_model_reduction,
-                        core,
-                        backend,
-                    )
-                },
             );
+            let predicted_reduction = model_reduction - held_energy;
             let reduction = current_cost - candidate_cost;
-            if run.accept_gain(reduction, predicted_reduction) {
+            let core = &workspace.core;
+            let step = TrialStep {
+                cost: current_cost,
+                reduction,
+                predicted_reduction,
+                gradient_reduction: 2.0 * assembly.point_model_reduction
+                    - core
+                        .gradient
+                        .iter()
+                        .zip(&core.step)
+                        .map(|(gradient, step)| gradient * step)
+                        .sum::<f64>()
+                    + held_gradient_step,
+                held_energy,
+            };
+            let is_target = stage_index == target_stage;
+            if run.accept_gain(reduction, model_reduction) {
                 poses.copy_from_slice(&workspace.core.candidate_poses);
                 points.copy_from_slice(&workspace.core.candidate_points);
                 if let Some(candidates) = &workspace.lenses {
@@ -404,19 +436,10 @@ pub(super) fn refine(
                     // state instead of pinning all later iterations to the expensive direct path.
                     failed_retained_lambda = None;
                 }
-                let camera_step_rms = (optimizer::squared_norm(&workspace.core.step)
-                    / dimension.max(1) as f64)
-                    .sqrt();
-                let step_norm =
-                    (camera_step_rms * camera_step_rms + point_step_rms * point_step_rms).sqrt();
-                let is_target = stage_index == target_stage;
-                let candidate_convergence = run.record_accepted_step(
-                    step_norm,
-                    reduction,
-                    current_cost,
-                    is_target,
-                    options.convergence,
-                );
+                run.record_accepted(relative_step(step, cost_floor), is_target);
+                let candidate_convergence = is_target
+                    .then(|| tolerances.accepted_step_converged(step, cost_floor))
+                    .flatten();
                 if is_target {
                     let converged = match camera_step {
                         CameraStep::Iterative(result)
@@ -441,12 +464,34 @@ pub(super) fn refine(
                         break 'optimization;
                     }
                 }
+            } else if is_target
+                && let Some(convergence) = tolerances.rejected_step_converged(step, cost_floor)
+            {
+                // A step lost in the rounding of the cost ends the solve at the current state,
+                // once an iterative step was solved to the confirmation tolerance.
+                match camera_step {
+                    CameraStep::Iterative(result)
+                        if result.relative_residual > iterative_convergence_tolerance =>
+                    {
+                        confirm_iterative_convergence = true;
+                    }
+                    CameraStep::Iterative(_)
+                    | CameraStep::Direct
+                    | CameraStep::DirectFallback(_) => {
+                        run.certify_convergence(Some(convergence));
+                        if let CameraStep::Iterative(result) = camera_step {
+                            convergence_confirmation_relative_residual =
+                                Some(result.relative_residual);
+                        }
+                        break 'optimization;
+                    }
+                }
             }
         }
     }
 
     let model = source.model(lenses);
-    let final_gauge = GaugeState::new(gauge, poses, scene_scale);
+    let final_gauge = GaugeState::new(gauge, poses).with_baseline(rho0);
     // Exact diagnostics use a fresh f64 assembly, whatever precision the retained steps used, so
     // a rounded cross-row cache cannot add curvature to a null direction and certify its rank.
     let final_assembly = assemble_sparse(
@@ -541,7 +586,6 @@ pub(super) fn refine(
         loss: options.loss,
         status,
         scale_gauge: gauge,
-        normalization_scale: scene_scale,
         camera_pose_variables: workspace.camera_pose_variables(),
         fixed_baseline,
         pose_count: poses.len(),

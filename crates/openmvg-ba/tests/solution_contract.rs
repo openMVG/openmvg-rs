@@ -979,10 +979,10 @@ mod fixed_contract_regressions {
                 )
             })
             .collect();
-        // The angular solve starts off the exact solution: at it, the cost is already at the
-        // rounding floor, and whether a step still lowers it depends on the rounding of the
-        // observations.
-        let angular_poses = translation_poses
+        // The angular solve starts at the exact solution, where the cost is already at the
+        // rounding floor and no step lowers it: it converges at once instead of stalling. It
+        // also starts off the solution, where it takes its steps.
+        let offset_poses: Vec<_> = translation_poses
             .iter()
             .enumerate()
             .map(|(pose, block)| {
@@ -997,34 +997,46 @@ mod fixed_contract_regressions {
                 BundlePose::new(start, block.variables())
             })
             .collect();
-        let angular = BundleProblem::builder(
-            angular_poses,
-            base.intrinsics().to_vec(),
-            base.points().to_vec(),
-            base.observations().to_vec(),
-        )
-        .with_residual_space(openmvg_ba::ResidualSpace::Angular)
-        .build()
-        .unwrap();
-        let angular_probe = NativeBundleAdjuster::new()
-            .preflight(&angular, &config)
+        for (start, angular_poses) in [
+            ("exact", translation_poses.clone()),
+            ("offset", offset_poses),
+        ] {
+            let angular = BundleProblem::builder(
+                angular_poses,
+                base.intrinsics().to_vec(),
+                base.points().to_vec(),
+                base.observations().to_vec(),
+            )
+            .with_residual_space(openmvg_ba::ResidualSpace::Angular)
+            .build()
             .unwrap();
-        assert_eq!(
-            angular_probe.status,
-            openmvg_ba::NativePreflightStatus::Proceed
-        );
-        assert_eq!(
-            angular_probe.pose_dimension, None,
-            "pixel probe must not reinterpret angular residuals"
-        );
-        let angular_solution = NativeBundleAdjuster::new().solve(&angular, config).unwrap();
-        angular_solution
-            .audit_for_commit(&angular, &config)
-            .unwrap();
-        assert_eq!(
-            angular_solution.report().diagnostics().observability(),
-            Observability::FullRank
-        );
+            let angular_probe = NativeBundleAdjuster::new()
+                .preflight(&angular, &config)
+                .unwrap();
+            assert_eq!(
+                angular_probe.status,
+                openmvg_ba::NativePreflightStatus::Proceed
+            );
+            assert_eq!(
+                angular_probe.pose_dimension, None,
+                "pixel probe must not reinterpret angular residuals"
+            );
+            let angular_solution = NativeBundleAdjuster::new().solve(&angular, config).unwrap();
+            angular_solution
+                .audit_for_commit(&angular, &config)
+                .unwrap_or_else(|error| panic!("{start} start: {error:?}"));
+            assert!(
+                matches!(
+                    angular_solution.report().status(),
+                    openmvg_ba::SolveStatus::Converged(_)
+                ),
+                "{start} start"
+            );
+            assert_eq!(
+                angular_solution.report().diagnostics().observability(),
+                Observability::FullRank
+            );
+        }
 
         let mut metric_poses = translation_poses;
         metric_poses[1] = BundlePose::new(base.poses()[1].pose().clone(), PoseVariables::FIXED);

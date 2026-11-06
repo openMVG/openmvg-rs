@@ -71,7 +71,6 @@ fn residuals(
     observations: &[PixelObservation],
     selectors: &[usize],
     calibrations: &[Calibration; 4],
-    scale: f64,
     delta: &[f64; 18],
 ) -> DVector<f64> {
     DVector::from_fn(2 * observations.len(), |row, _| {
@@ -80,13 +79,13 @@ fn residuals(
         let mut x = Vector3::from(points[point_index]);
         if point_index >= 4 {
             let offset = 6 + 3 * (point_index - 4);
-            x += scale * Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
+            x += Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
         }
         let mut r = rotation(poses[observation.camera]);
         let mut t = Vector3::from(poses[observation.camera].translation);
         if observation.camera == 1 {
             r = Rotation3::new(Vector3::new(delta[0], delta[1], delta[2])).into_inner() * r;
-            t += scale * Vector3::new(delta[3], delta[4], delta[5]);
+            t += Vector3::new(delta[3], delta[4], delta[5]);
         }
         calibrations[selectors[row / 2]].project(r * x + t)[row % 2] - observation.point[row % 2]
     })
@@ -97,7 +96,6 @@ fn normal_terms(
     observations: &[PixelObservation],
     selectors: &[usize],
     calibrations: &[Calibration; 4],
-    scale: f64,
 ) -> (DMatrix<f64>, DVector<f64>) {
     let mut j = DMatrix::zeros(2 * observations.len(), 18);
     for column in 0..18 {
@@ -105,23 +103,9 @@ fn normal_terms(
         let mut minus = [0.0; 18];
         plus[column] = 1.0e-6;
         minus[column] = -1.0e-6;
-        let derivative = (residuals(
-            poses,
-            points,
-            observations,
-            selectors,
-            calibrations,
-            scale,
-            &plus,
-        ) - residuals(
-            poses,
-            points,
-            observations,
-            selectors,
-            calibrations,
-            scale,
-            &minus,
-        )) / (2.0e-6);
+        let derivative = (residuals(poses, points, observations, selectors, calibrations, &plus)
+            - residuals(poses, points, observations, selectors, calibrations, &minus))
+            / (2.0e-6);
         j.set_column(column, &derivative);
     }
     let r = residuals(
@@ -130,7 +114,6 @@ fn normal_terms(
         observations,
         selectors,
         calibrations,
-        scale,
         &[0.0; 18],
     );
     (j.transpose() * &j, j.transpose() * r)
@@ -262,20 +245,12 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         x[1] += 0.018;
         x[2] -= 0.03;
     }
-    let scale = (initial_points
-        .iter()
-        .flat_map(|p| p.iter())
-        .map(|x| x * x)
-        .sum::<f64>()
-        / 8.0)
-        .sqrt();
     let (h, g) = normal_terms(
         &initial_poses,
         &initial_points,
         &observations,
         &selectors,
         &calibrations,
-        scale,
     );
     let a = h.view((0, 0), (6, 6)).into_owned();
     let b = h.view((0, 6), (6, 12)).into_owned();
@@ -448,14 +423,8 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
                 "{name}: point{point}"
             );
         }
-        let (final_h, final_g) = normal_terms(
-            &poses,
-            &points,
-            &observations,
-            &selectors,
-            &calibrations,
-            report.normalization_scale,
-        );
+        let (final_h, final_g) =
+            normal_terms(&poses, &points, &observations, &selectors, &calibrations);
         let final_gradient = scaled_gradient(&final_h, &final_g);
         assert!(
             (report.gradient_inf_norm - final_gradient).abs() < 2.0e-8 * (1.0 + final_gradient),

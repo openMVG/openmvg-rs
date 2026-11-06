@@ -377,7 +377,7 @@ fn run_full_point_assembly(
             priors: BundleAdjustmentPriors::NONE,
         },
         schur::LinearizationPolicy {
-            gauge: GaugeState::new(ScaleGauge::Free, &fixture.poses, 1.0),
+            gauge: GaugeState::new(ScaleGauge::Free, &fixture.poses),
             loss: Loss::L2,
             noise: NoiseModel::Unit,
             damping: 1e-3,

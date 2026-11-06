@@ -46,18 +46,22 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 5: Recover the points and retract                               │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! δpᵢ = −V̂ᵢ⁻¹ (gᵢ + Wᵢᵀ δc). Pose blocks are capped at norm 0.5;
-//! R ← exp(ω) R, t ← t + s δt (S² chart for a baseline camera), X ← X + s δp;
-//! s is the scene scale: RMS point norm, or the baseline norm if fixed. A point
-//! whose step is unusable keeps its position.
+//! The camera step shrinks so that no camera turns by more than 0.5 rad: its
+//! rotation, its angle on the baseline sphere, or ‖δt‖ over its depth (the
+//! geometric-mean distance to the points it observes).
+//! δpᵢ = −V̂ᵢ⁻¹ (gᵢ + Wᵢᵀ δc). R ← exp(ω) R, t ← t + δt (S² chart for a
+//! baseline camera), X ← X + δp, in world units: no step depends on a scene
+//! scale. A point whose step is unusable keeps its position.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 6: Accept or reject (Nielsen gain ratio)                        │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! ρ = actual / predicted cost reduction. ρ > 0 accepts and lowers λ, else λ
-//! grows. Stops on gradient, step, relative cost, or the iteration budget;
-//! otherwise the next iteration starts again at Step 2.
+//! ρ = actual / predicted cost reduction, the prediction counting the steps of
+//! the points kept in place. ρ > 0 accepts and lowers λ, else λ grows. Stops
+//! on gradient, step, relative cost, or the iteration budget; a step that kept
+//! points in place giving up more than the cost tolerance stops nothing.
+//! Otherwise the next iteration starts again at Step 2.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -81,14 +85,23 @@
 //! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S².
 //!
 //! The damping `λ` scales the pre-elimination diagonals of `U` and `Vᵢ`,
-//! floored per block at `64 ε` times the block maximum. The predicted reduction
-//! is that of the undamped model, including the constant that point elimination
-//! removes. A step with `ρ > 0` is accepted and sets `λ ← λ·max(1/3,
+//! floored at `64 ε` times the maximum of each block of one unit: a camera's
+//! rotation, its translation, an intrinsic group, a point. The predicted
+//! reduction is that of the undamped model at the applied step, including the
+//! constant that point elimination removes; the sparse path reads `S δc` from
+//! one product, the materialized system for a direct step or the product PCG
+//! leaves for an iterative one, so a truncated step is predicted exactly too. A
+//! step with `ρ > 0` is accepted and sets `λ ← λ·max(1/3,
 //! 1−(2ρ−1)³)`; a rejection multiplies `λ` by `ν`, which doubles per
-//! consecutive rejection. `λ` starts at 1e-4 (1e-1 for retained PCG). The stop
-//! tests are scaled gradient ≤ `gradient·(1+cost)`, step norm ≤ `step`, and
-//! relative cost reduction ≤ `relative_cost` (1e-10, 1e-10, 1e-12 in
-//! `ConvergenceCriteria::DEFAULT`).
+//! consecutive rejection. `λ` starts at 1e-4 on both camera solvers. The stop
+//! tests read the `gradient`, `step` and `relative_cost` tolerances of the
+//! solve's `ConvergenceCriteria` in a scale-free form: the largest gradient
+//! entry, divided by the square root of its diagonal curvature, at most
+//! `gradient` times `√(2F)`, with `F` the cost (under L2, the largest cosine
+//! between a Jacobian column and the residual at most `gradient`); the step's
+//! Gauss-Newton energy `ΔᵀHΔ` at most `step²` times twice the cost; a reduction
+//! at most `relative_cost` times the cost, or a cost at the rounding level of
+//! the measurements.
 //!
 //! The sparse path runs this loop once for calibrated and self-calibrating
 //! problems: a calibrated problem is a self-calibrating one with no intrinsic
@@ -100,12 +113,17 @@
 //!
 //! The retained solver applies `S x = U x − Σᵢ Wᵢ V̂ᵢ⁻¹ Wᵢᵀ x` point by point,
 //! from cached `V̂ᵢ⁻¹ Wᵢᵀ` rows (`f64` or `f32`) or rows recomputed per
-//! application, and preconditions with the block diagonal of `S`. A solve is
-//! accepted when the recomputed `‖b−S x‖/‖b‖` is at most the tolerance (default
-//! 1e-2); ordinary steps run at most `min(maximum_iterations, D)` iterations
-//! (default 600). A rejected solve falls back to LLT when `direct_fallback` is
-//! set (default). A step or cost stop with a residual above
+//! application, and preconditions with the block diagonal `M` of `S`. A solve
+//! is accepted when the recomputed residual `r = b−S x` is at most the
+//! tolerance (default 1e-2) relative to `b`: in the preconditioned norm,
+//! `√(rᵀM⁻¹r / bᵀM⁻¹b)`, for calibrated cameras, which does not depend on the
+//! camera units, and as `‖r‖/‖b‖` with intrinsic groups, each
+//! translation entry times its camera's depth so that world units drop out.
+//! Ordinary steps run at most `min(maximum_iterations, D)` iterations (default
+//! 600). A rejected solve falls back to LLT when `direct_fallback` is set
+//! (default). A step or cost stop with a residual above
 //! `min(√relative_cost, 1e-6)` is confirmed by a tighter re-solve first.
+//!
 //! Covariance (`unstable-internals`) inverts the undamped information and sets
 //! `Cov(Xᵢ) = Vᵢ⁻¹ + Vᵢ⁻¹ Wᵢᵀ S⁻¹ Wᵢ Vᵢ⁻¹`.
 //!
@@ -114,11 +132,13 @@
 //! Invalid input returns `MultiViewBundleAdjustmentError` before any update.
 //! Inside the loop, a non-finite assembly, an unfactorable point block, a
 //! Cholesky pivot at most `64 ε` times the largest diagonal, or a non-positive
-//! PCG curvature rejects the iteration and raises `λ`; so does a candidate that
-//! puts a point on a camera center, without parallax, or outside a projection
-//! domain. No accepted step in the final loss stage gives `Stalled`.
-//! `Degenerate` means the final undamped system has a point block with
-//! reciprocal condition number at most `3·64 ε`, or a camera rank other than
+//! PCG curvature rejects the iteration and raises `λ`. A point whose step would
+//! put it on a camera center, without parallax, or outside a projection domain
+//! keeps its previous position; the iteration is rejected only when the camera
+//! step collapses a camera onto that position or leaves it unprojectable. No
+//! accepted step in the final loss stage gives `Stalled`. `Degenerate` means
+//! the final undamped system has a point block with reciprocal condition
+//! number at most `3·64 ε`, or a camera rank other than
 //! `D` minus the expected gauge nullity. With exact rank diagnostics off the
 //! camera rank is unassessed (`NotAssessed` in the sparse report) and
 //! `is_well_constrained` does not fail on it. Covariance returns
@@ -130,14 +150,16 @@
 //! `kernel::two_view` handles exactly two cameras with a fixed-size 5×5 camera
 //! Schur system; the native adjuster routes to it through `can_use_two_view`.
 //! Translation-only problems, distorted cameras included, use this kernel with
-//! `CameraPoseVariables::TranslationOnly`, and `kernel::fixed_rotation` probes
-//! their observability before the solve. `self_calibration` adds
-//! focal length and radial coefficients as variables. The native adjuster uses
+//! `CameraPoseVariables::TranslationOnly`, and
+//! `probe_fixed_rotation_observability` checks their observability before the
+//! solve. `self_calibration` adds focal length and radial coefficients as
+//! variables. The native adjuster uses
 //! the sparse path, where `LinearSolver::Auto` picks LLT when its memory
 //! estimate fits four fifths of the budget (1 GiB default), cached retained PCG
 //! first for 250 000 or more observations with D ≥ 768 when it fits, and
 //! retained PCG when LLT does not fit. `Direct` forces LLT; `Iterative` forces
-//! PCG with tolerance 1e-1 and no LLT fallback.
+//! PCG with no LLT fallback, at tolerance 1e-2 for calibrated cameras and 1e-1
+//! with intrinsic groups.
 
 mod api;
 #[cfg(any(test, feature = "unstable-internals"))]

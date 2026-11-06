@@ -443,6 +443,41 @@ impl<'a> ObservationModel<'a> {
         self.point_offsets
     }
 
+    /// Each camera's depth at `poses` and `points`: the geometric mean of its distances to the
+    /// points it observes, from their squares, like [`scene_length`](crate::kernel::scene_length);
+    /// zero for a camera without a positive finite distance. `counts` is scratch of the same
+    /// length as `depths`, one entry per camera.
+    #[cfg(feature = "faer")]
+    pub fn camera_depths(
+        self,
+        poses: &[RelativePose],
+        points: &[[f64; 3]],
+        depths: &mut [f64],
+        counts: &mut [usize],
+    ) {
+        depths.fill(0.0);
+        counts.fill(0);
+        let offsets = self.offsets();
+        for (point_index, point) in points.iter().enumerate() {
+            for observation in offsets[point_index]..offsets[point_index + 1] {
+                let camera = self.camera(observation);
+                let camera_point = transform(&poses[camera], point);
+                let squared = camera_point.iter().map(|value| value * value).sum::<f64>();
+                if squared.is_finite() && squared > 0.0 {
+                    depths[camera] += squared.ln();
+                    counts[camera] += 1;
+                }
+            }
+        }
+        for (depth, &count) in depths.iter_mut().zip(counts.iter()) {
+            *depth = if count == 0 {
+                0.0
+            } else {
+                (0.5 * *depth / count as f64).exp()
+            };
+        }
+    }
+
     /// [`scene_length`](crate::kernel::scene_length) of every observation at `poses` and `points`.
     #[cfg(feature = "faer")]
     pub fn scene_length(self, poses: &[RelativePose], points: &[[f64; 3]]) -> f64 {
@@ -453,6 +488,28 @@ impl<'a> ObservationModel<'a> {
                 camera_point.iter().map(|value| value * value).sum::<f64>()
             })
         }))
+    }
+
+    /// The largest absolute coordinate of a measurement, in the units of its residual: pixels,
+    /// raw for a fixed camera and centered on the principal point for a radial lens group, or 1
+    /// for a bearing, whose residual is an angle between unit vectors. A spherical pixel counts at
+    /// least the image width: its prediction carries the rounding of a longitude up to π scaled
+    /// to the width, even at a pixel near the image origin.
+    #[cfg(feature = "faer")]
+    pub fn measurement_magnitude(self, observation: usize) -> f64 {
+        match self.space {
+            Space::Angular(_) => 1.0,
+            Space::Pixel { observations, .. } => {
+                let point = observations[observation].point;
+                let magnitude = point[0].abs().max(point[1].abs());
+                match self.lens(observation) {
+                    Some(Lens::Fixed(Camera::Spherical(camera))) => {
+                        magnitude.max(f64::from(camera.width()))
+                    }
+                    _ => magnitude,
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -2194,5 +2251,11 @@ mod tests {
         assert!(model.observation_bearing(3).is_none());
         assert_eq!(model.noninvertible_measurement_count(), 2);
         assert!(model.validate(3, 1).is_ok());
+        #[cfg(feature = "faer")]
+        {
+            // A spherical pixel near the image origin carries the rounding of the full width.
+            assert_eq!(model.measurement_magnitude(0), 512.0 + 300.0 * 1.9);
+            assert_eq!(model.measurement_magnitude(1), 2048.0);
+        }
     }
 }

@@ -38,8 +38,9 @@ pub(super) use layout::{GaugeState, VariableLayout};
 pub(super) use point::linearize_point;
 #[cfg(feature = "faer")]
 pub(super) use point::{
-    add_scaled_pair, cross_row, point_step_with_prior_and_damping_norm_translation_only,
-    recompute_point_cross_rows, recompute_point_cross_rows_translation_only,
+    add_scaled_pair, cross_row, held_point_terms,
+    point_step_with_prior_and_damping_norm_translation_only, recompute_point_cross_rows,
+    recompute_point_cross_rows_translation_only,
 };
 #[cfg(feature = "faer")]
 pub(super) use point::{candidate_point, fixed_point_cost, point_step_with_prior_and_damping_norm};

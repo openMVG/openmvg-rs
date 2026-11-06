@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Allocation-free PCG recurrence shared by retained Schur backends.
+//!
+//! The calibrated route stops on the relative preconditioned residual `√(rᵀM⁻¹r / r₀ᵀM⁻¹r₀)`,
+//! with `M` the block-diagonal preconditioner and `r₀ = b` (the solve starts at zero). Unlike
+//! `‖r‖/‖b‖`, which the self-calibrating route uses, it does not depend on the units of
+//! the camera coordinates. A recursive residual that passes is recomputed as `b − S x` and must
+//! pass again.
 
 use super::retained::{RejectedSchurSolve, SchurAttempt, SchurSolve};
 
@@ -13,11 +19,21 @@ pub(super) struct PcgBuffers<'a> {
     pub(super) product: &'a mut [f64],
 }
 
+/// Residual measure that the stop test compares with the relative tolerance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PcgStop {
+    /// `‖r‖/‖b‖`, in the norm the caller gives.
+    EuclideanResidual,
+    /// `√(rᵀM⁻¹r / bᵀM⁻¹b)`, invariant to a block-diagonal change of camera units.
+    PreconditionedResidual,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PcgOptions {
     pub(super) maximum_iterations: usize,
     pub(super) relative_tolerance: f64,
     pub(super) require_bounded_residual: bool,
+    pub(super) stop: PcgStop,
 }
 
 pub(super) fn solve(
@@ -26,6 +42,7 @@ pub(super) fn solve(
     options: PcgOptions,
     mut apply_operator: impl FnMut(&[f64], &mut [f64]),
     mut apply_preconditioner: impl FnMut(&[f64], &mut [f64]),
+    residual_norm: impl Fn(&[f64]) -> f64,
 ) -> SchurAttempt {
     let PcgBuffers {
         solution,
@@ -38,7 +55,7 @@ pub(super) fn solve(
     for (value, gradient) in residual.iter_mut().zip(gradient) {
         *value = -*gradient;
     }
-    let initial_euclidean_norm = norm(residual);
+    let initial_euclidean_norm = residual_norm(residual);
     if !initial_euclidean_norm.is_finite() {
         return rejected(0, None);
     }
@@ -53,6 +70,8 @@ pub(super) fn solve(
     if !(rho.is_finite() && rho > 0.0) {
         return rejected(0, None);
     }
+    let initial_rho = rho;
+    let euclidean = options.stop == PcgStop::EuclideanResidual;
 
     for iteration in 1..=options.maximum_iterations {
         apply_operator(direction, product);
@@ -69,13 +88,16 @@ pub(super) fn solve(
             residual[index] -= alpha * product[index];
         }
 
-        let recursive_ratio = norm(residual) / initial_euclidean_norm;
+        let recursive_ratio = residual_norm(residual) / initial_euclidean_norm;
         if !recursive_ratio.is_finite() {
             return rejected(iteration, None);
         }
-        if options.require_bounded_residual && recursive_ratio <= options.relative_tolerance {
+        if euclidean
+            && options.require_bounded_residual
+            && recursive_ratio <= options.relative_tolerance
+        {
             recompute_residual(gradient, solution, residual, product, &mut apply_operator);
-            let true_ratio = norm(residual) / initial_euclidean_norm;
+            let true_ratio = residual_norm(residual) / initial_euclidean_norm;
             if true_ratio.is_finite() && true_ratio <= options.relative_tolerance {
                 return accepted(iteration, true_ratio);
             }
@@ -96,6 +118,27 @@ pub(super) fn solve(
         if !(next_rho.is_finite() && next_rho > 0.0) {
             return rejected(iteration, None);
         }
+        if !euclidean
+            && options.require_bounded_residual
+            && (next_rho / initial_rho).sqrt() <= options.relative_tolerance
+        {
+            recompute_residual(gradient, solution, residual, product, &mut apply_operator);
+            apply_preconditioner(residual, preconditioned);
+            let true_rho = dot(residual, preconditioned);
+            let true_ratio = (true_rho / initial_rho).sqrt();
+            if !true_ratio.is_finite() {
+                return rejected(iteration, None);
+            }
+            if true_ratio <= options.relative_tolerance {
+                return accepted(iteration, true_ratio);
+            }
+            if true_rho <= 0.0 {
+                return rejected(iteration, Some(true_ratio));
+            }
+            direction.copy_from_slice(preconditioned);
+            rho = true_rho;
+            continue;
+        }
         let beta = next_rho / rho;
         if !beta.is_finite() {
             return rejected(iteration, None);
@@ -107,7 +150,12 @@ pub(super) fn solve(
     }
 
     recompute_residual(gradient, solution, residual, product, &mut apply_operator);
-    let relative_residual = norm(residual) / initial_euclidean_norm;
+    let relative_residual = if euclidean {
+        residual_norm(residual) / initial_euclidean_norm
+    } else {
+        apply_preconditioner(residual, preconditioned);
+        (dot(residual, preconditioned) / initial_rho).sqrt()
+    };
     if relative_residual.is_finite() && !options.require_bounded_residual {
         accepted(options.maximum_iterations, relative_residual)
     } else {
@@ -152,7 +200,7 @@ fn dot(left: &[f64], right: &[f64]) -> f64 {
         .sum()
 }
 
-fn norm(values: &[f64]) -> f64 {
+pub(super) fn norm(values: &[f64]) -> f64 {
     dot(values, values).sqrt()
 }
 
@@ -180,9 +228,11 @@ mod tests {
                 maximum_iterations: 2,
                 relative_tolerance: 1e-2,
                 require_bounded_residual: true,
+                stop: PcgStop::PreconditionedResidual,
             },
             |_, output| output.fill(f64::NAN),
             |_, output| output.fill(f64::NAN),
+            norm,
         );
         let SchurAttempt::Accepted(evidence) = attempt else {
             panic!("zero right-hand side was rejected");
@@ -191,5 +241,108 @@ mod tests {
         assert_eq!(evidence.relative_residual, 0.0);
         assert_eq!(solution, [0.0; 2]);
         assert_eq!(product, [0.0; 2]);
+    }
+
+    /// Solve `S x = -g` for two 2x2 camera blocks, with the exact block-diagonal preconditioner;
+    /// the iteration count and the returned relative residual.
+    fn block_jacobi_solve(
+        system: [[f64; 4]; 4],
+        gradient: [f64; 4],
+        stop: PcgStop,
+    ) -> (usize, f64) {
+        let block_inverse = |offset: usize| {
+            let [a, b, c, d] = [
+                system[offset][offset],
+                system[offset][offset + 1],
+                system[offset + 1][offset],
+                system[offset + 1][offset + 1],
+            ];
+            let determinant = a * d - b * c;
+            [
+                d / determinant,
+                -b / determinant,
+                -c / determinant,
+                a / determinant,
+            ]
+        };
+        let inverses = [block_inverse(0), block_inverse(2)];
+        let (mut solution, mut residual, mut preconditioned) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+        let (mut direction, mut product) = ([0.0; 4], [0.0; 4]);
+        let attempt = solve(
+            &gradient,
+            PcgBuffers {
+                solution: &mut solution,
+                residual: &mut residual,
+                preconditioned: &mut preconditioned,
+                direction: &mut direction,
+                product: &mut product,
+            },
+            PcgOptions {
+                maximum_iterations: 4,
+                relative_tolerance: 0.3,
+                require_bounded_residual: true,
+                stop,
+            },
+            |input, output| {
+                for (row, output) in output.iter_mut().enumerate() {
+                    *output = (0..4)
+                        .map(|column| system[row][column] * input[column])
+                        .sum();
+                }
+            },
+            |input, output| {
+                for (block, inverse) in inverses.iter().enumerate() {
+                    let offset = 2 * block;
+                    output[offset] = inverse[0] * input[offset] + inverse[1] * input[offset + 1];
+                    output[offset + 1] =
+                        inverse[2] * input[offset] + inverse[3] * input[offset + 1];
+                }
+            },
+            norm,
+        );
+        let SchurAttempt::Accepted(evidence) = attempt else {
+            panic!("a well-posed 4x4 system was rejected");
+        };
+        (evidence.terms, evidence.relative_residual)
+    }
+
+    #[test]
+    fn the_preconditioned_stop_does_not_depend_on_camera_units() {
+        let system = [
+            [4.0, 1.0, 1.0, 0.5],
+            [1.0, 3.0, 0.2, 0.7],
+            [1.0, 0.2, 5.0, 1.5],
+            [0.5, 0.7, 1.5, 2.0],
+        ];
+        let gradient = [1.0, -2.0, 0.5, 1.0];
+        // Change the units of the second camera: S -> T S T and g -> T g with T = diag(1, 1,
+        // 1e-3, 1e-3). PCG with the block-diagonal preconditioner runs the same iteration in the
+        // new units, so the preconditioned stop takes the same decisions.
+        let scale = [1.0, 1.0, 1e-3, 1e-3];
+        let scaled_system: [[f64; 4]; 4] = std::array::from_fn(|row| {
+            std::array::from_fn(|column| scale[row] * system[row][column] * scale[column])
+        });
+        let scaled_gradient: [f64; 4] = std::array::from_fn(|row| scale[row] * gradient[row]);
+        let (terms, residual) =
+            block_jacobi_solve(system, gradient, PcgStop::PreconditionedResidual);
+        let (scaled_terms, scaled_residual) = block_jacobi_solve(
+            scaled_system,
+            scaled_gradient,
+            PcgStop::PreconditionedResidual,
+        );
+        assert_eq!(terms, scaled_terms);
+        assert!(
+            (residual - scaled_residual).abs() <= 1e-12,
+            "{residual} vs {scaled_residual}"
+        );
+        assert!(residual <= 0.3);
+        // The Euclidean residual weighs the camera in the larger units most, so it moves.
+        let (_, euclidean) = block_jacobi_solve(system, gradient, PcgStop::EuclideanResidual);
+        let (_, scaled_euclidean) =
+            block_jacobi_solve(scaled_system, scaled_gradient, PcgStop::EuclideanResidual);
+        assert!(
+            (euclidean - scaled_euclidean).abs() > 1e-3,
+            "{euclidean} vs {scaled_euclidean}"
+        );
     }
 }

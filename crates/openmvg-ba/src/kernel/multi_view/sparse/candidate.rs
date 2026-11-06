@@ -13,20 +13,20 @@
 //!   |               or the same step re-linearized from the track              recomputed
 //!   |           ->  candidate rule: Moved(p + s dp) | Held(p) | reject
 //!   v
-//! [cost, |dp|^2, dp^T D_p dp] per point, summed in index order at any thread count
-//!   ->  point-step RMS, point damping norm, cost + priors
+//! [cost, dp^T D_p dp] per point, summed in index order at any thread count
+//!   ->  point damping norm, cost + priors
 //!       a failed or non-finite point rejects the candidate
+//!   ->  every free point left at its current position, serially in index order:
+//!       1/2 dp^T V̂ dp and g_p^T dp re-linearized from its track, for the prediction
 //! ```
 
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::BundleAdjustmentPriors;
 use crate::kernel::multi_view::CameraPoseVariables;
 use crate::kernel::multi_view::model::ObservationModel;
-use crate::kernel::multi_view::optimizer::squared_norm;
 use crate::kernel::multi_view::schur::{self, VariableLayout};
 use crate::kernel::multi_view::self_calibration::RadialCamera;
 use crate::kernel::multi_view::sparse::api::SparsePointBackSubstitution;
-use crate::kernel::multi_view::sparse::quirks::DriverQuirks;
 use crate::kernel::multi_view::sparse::retained::{
     BlockRun, BlockRuns, PointCrossRows, RecomputedSchurContext, RetainedSchurWorkspace,
 };
@@ -51,12 +51,18 @@ pub(super) struct CandidateInputs<'a> {
     pub(super) priors: BundleAdjustmentPriors<'a>,
 }
 
+/// One point's cost at the candidate and the damping norm `dp^T D_p dp` of its step, zero unless
+/// it moves.
+pub(super) type PointMetrics = [f64; 2];
+
 /// The point metrics and the objective of an evaluated candidate.
 pub(super) struct EvaluatedCandidate {
-    /// RMS of the point steps taken, over the points [`DriverQuirks::point_rms`] counts.
-    pub(super) point_step_rms: f64,
     /// `dp^T D_p dp` summed over the points that moved.
     pub(super) point_damping_norm: f64,
+    /// `1/2 dp^T V̂ dp` summed over the free points the candidate keeps at their current position.
+    pub(super) held_energy: f64,
+    /// `g_p^T dp` summed over the same points.
+    pub(super) held_gradient_step: f64,
     /// Objective at the candidate, priors included.
     pub(super) cost: f64,
 }
@@ -126,38 +132,99 @@ pub(super) fn evaluate_candidate(
     core: &mut SparseWorkspaceCore,
     inputs: CandidateInputs<'_>,
     executor: CandidateExecutor<'_>,
-    quirks: DriverQuirks,
 ) -> Option<EvaluatedCandidate> {
     let sums = match core.point_back_substitution {
         SparsePointBackSubstitution::Cached => evaluate_cached(core, &inputs, executor)?,
         SparsePointBackSubstitution::Recompute => evaluate_recomputed(core, &inputs, executor)?,
     };
-    let point_count = inputs.current.points.len();
     let prior_cost = schur::prior_cost(
         inputs.candidate_model,
         &core.candidate_poses,
         &core.candidate_points,
         inputs.priors,
     )?;
+    let held = held_point_terms(core, &inputs)?;
     Some(EvaluatedCandidate {
-        point_step_rms: (sums.squared_step
-            / quirks
-                .point_rms
-                .denominator(inputs.fixed_points, point_count))
-        .sqrt(),
         point_damping_norm: sums.damping_norm,
+        held_energy: held.energy,
+        held_gradient_step: held.gradient_step,
         cost: sums.cost + prior_cost,
     })
 }
 
-/// Evaluate point `point` of the candidate: its position and its `[cost, |dp|^2, dp^T D_p dp]`,
-/// the last two zero unless it moves. `step` gives a free point's step and damping norm.
+/// The held-point terms of a candidate, summed in index order.
+#[derive(Default)]
+struct HeldTerms {
+    energy: f64,
+    gradient_step: f64,
+}
+
+/// The terms of the free points the candidate leaves at their current position, recomputed from
+/// each such point's track at the current state; `None` when one fails or is not finite.
+///
+/// The candidate rule holds a point by keeping its current position, so a point whose candidate
+/// equals its current position took no step, whatever the rule said. Held points are rare, and
+/// the serial pass needs no storage beyond the recomputed-step scratch.
+fn held_point_terms(
+    core: &mut SparseWorkspaceCore,
+    inputs: &CandidateInputs<'_>,
+) -> Option<HeldTerms> {
+    let SparseWorkspaceCore {
+        signature,
+        layout,
+        candidate_points,
+        step,
+        cross,
+        active_parameters,
+        parameter_marks,
+        ..
+    } = core;
+    let current = inputs.current;
+    let layout = layout.variable_layout(signature);
+    let priors = inputs.priors.points;
+    let mut terms = HeldTerms::default();
+    for (point, (candidate, position)) in candidate_points.iter().zip(current.points).enumerate() {
+        let fixed = !inputs.fixed_points.is_empty() && inputs.fixed_points[point];
+        if fixed || candidate != position {
+            continue;
+        }
+        let prior = priors
+            .binary_search_by_key(&point, |prior| prior.point)
+            .ok()
+            .map(|index| &priors[index]);
+        let (energy, gradient_step) = schur::held_point_terms(
+            current.model,
+            current.poses,
+            position,
+            point,
+            current.gauge,
+            current.loss,
+            current.noise,
+            inputs.damping,
+            step,
+            layout,
+            cross,
+            active_parameters,
+            parameter_marks,
+            prior,
+        )?;
+        if !(energy.is_finite() && gradient_step.is_finite()) {
+            return None;
+        }
+        terms.energy += energy;
+        terms.gradient_step += gradient_step;
+    }
+    Some(terms)
+}
+
+/// Evaluate point `point` of the candidate: its position and its metrics. `step` gives a free
+/// point's step and damping norm.
 pub(super) fn evaluate_point(
     inputs: &CandidateInputs<'_>,
     candidate_poses: &[RelativePose],
     point: usize,
     step: impl FnOnce() -> Option<([f64; 3], f64)>,
-) -> Option<([f64; 3], [f64; 3])> {
+) -> Option<([f64; 3], PointMetrics)> {
     let current = inputs.current;
     let position = &current.points[point];
     if !inputs.fixed_points.is_empty() && inputs.fixed_points[point] {
@@ -169,7 +236,7 @@ pub(super) fn evaluate_point(
             current.loss,
             current.noise,
         )?;
-        return Some((*position, [cost, 0.0, 0.0]));
+        return Some((*position, [cost, 0.0]));
     }
     let (step, damping_norm) = step()?;
     let evaluated = schur::candidate_point(
@@ -177,18 +244,16 @@ pub(super) fn evaluate_point(
         current.poses,
         candidate_poses,
         position,
-        std::array::from_fn(|coordinate| {
-            position[coordinate] + current.gauge.scene_scale * step[coordinate]
-        }),
+        std::array::from_fn(|coordinate| position[coordinate] + step[coordinate]),
         point,
         current.loss,
         current.noise,
         current.gauge.scene_length,
     )?;
     let metrics = if evaluated.moved {
-        [evaluated.cost, squared_norm(&step), damping_norm]
+        [evaluated.cost, damping_norm]
     } else {
-        [evaluated.cost, 0.0, 0.0]
+        [evaluated.cost, 0.0]
     };
     Some((evaluated.position, metrics))
 }
@@ -324,24 +389,22 @@ impl<R: PointCrossRows> CachedSteps<'_, R> {
 #[derive(Default)]
 struct PointSums {
     cost: f64,
-    squared_step: f64,
     damping_norm: f64,
 }
 
 impl PointSums {
     /// Add one point's metrics; `None` when one is not finite.
-    fn add(&mut self, [cost, squared_step, damping_norm]: [f64; 3]) -> Option<()> {
-        if !(cost.is_finite() && squared_step.is_finite() && damping_norm.is_finite()) {
+    fn add(&mut self, [cost, damping_norm]: PointMetrics) -> Option<()> {
+        if !(cost.is_finite() && damping_norm.is_finite()) {
             return None;
         }
         self.cost += cost;
-        self.squared_step += squared_step;
         self.damping_norm += damping_norm;
         Some(())
     }
 
     #[cfg(feature = "parallel")]
-    fn of(point_metrics: &[[f64; 3]]) -> Option<Self> {
+    fn of(point_metrics: &[PointMetrics]) -> Option<Self> {
         let mut sums = Self::default();
         for &metrics in point_metrics {
             sums.add(metrics)?;
@@ -420,7 +483,7 @@ fn evaluate_cached_steps<R: PointCrossRows>(
     steps: CachedSteps<'_, R>,
     candidate_poses: &[RelativePose],
     candidate_points: &mut [[f64; 3]],
-    point_metrics: &mut [[f64; 3]],
+    point_metrics: &mut [PointMetrics],
     executor: CandidateExecutor<'_>,
 ) -> Option<PointSums> {
     #[cfg(feature = "parallel")]
@@ -438,7 +501,7 @@ fn evaluate_cached_steps<R: PointCrossRows>(
                             *candidate = position;
                             *metrics = evaluated;
                         }
-                        None => *metrics = [f64::NAN; 3],
+                        None => *metrics = [f64::NAN; 2],
                     }
                 });
         });

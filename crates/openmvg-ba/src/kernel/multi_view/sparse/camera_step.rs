@@ -16,7 +16,7 @@
 use super::api::{SparseBundleAdjustmentError, SparseCameraSolveQuality, SparseCameraSolver};
 use super::assembly::assemble_sparse;
 use super::direct::{factor_camera_system, solve_factored_camera_system};
-use super::quirks::{PredictionArm, RetainedDirect};
+use super::quirks::RetainedDirect;
 use super::retained::{RecomputedSchurContext, RejectedSchurSolve, SchurAttempt, SchurSolve};
 use super::workspace::{SparseBackend, SparseWorkspace, SparseWorkspaceCore};
 use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks};
@@ -213,26 +213,4 @@ pub(super) fn materialize_retained_schur(
         return Ok(false);
     };
     Ok(retained.materialize_schur(context, core, true))
-}
-
-/// The retained backend's damped model reduction of an iterative camera step, in the form
-/// `prediction` gives: the operator applied to the step again, or the product PCG leaves.
-pub(super) fn retained_damped_reduction(
-    prediction: PredictionArm,
-    context: RecomputedSchurContext<'_>,
-    point_model_reduction: f64,
-    core: &SparseWorkspaceCore,
-    backend: &mut SparseBackend,
-) -> Option<f64> {
-    let SparseBackend::Retained(retained) = backend else {
-        return None;
-    };
-    match prediction {
-        PredictionArm::QuadraticForm => {
-            retained.reapplied_reduction(context, core, &core.step, point_model_reduction)
-        }
-        PredictionArm::HalfGradient => {
-            retained.solve_product_reduction(&core.gradient, point_model_reduction, &core.step)
-        }
-    }
 }

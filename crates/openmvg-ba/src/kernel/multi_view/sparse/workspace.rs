@@ -21,6 +21,7 @@ use super::api::{
     SparseExecutionDecision, SparsePointBackSubstitution, SparseWorkspaceMemoryBudget,
     SparseWorkspaceOptions,
 };
+use super::candidate::PointMetrics;
 use super::direct_assembly::DirectSchurAssemblyWorkspace;
 use super::execution_policy::{AutomaticExecutionPlan, direct_fits_budget};
 use super::quirks::DriverQuirks;
@@ -418,8 +419,12 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) layout: ReducedLayout,
     pub(super) anchored_six_camera_layout: bool,
     pub(super) candidate_poses: Vec<RelativePose>,
+    /// Each camera's depth at the start of a solve, which bounds its translation steps, and the
+    /// observation counts that average it.
+    pub(super) camera_depths: Vec<f64>,
+    pub(super) camera_depth_counts: Vec<usize>,
     pub(super) candidate_points: Vec<[f64; 3]>,
-    pub(super) candidate_point_metrics: Vec<[f64; 3]>,
+    pub(super) candidate_point_metrics: Vec<PointMetrics>,
     /// The reduced camera pattern and its symbolic Cholesky analysis, present once the direct
     /// pattern is built; `values` follows its entries.
     pub(super) cholesky: Option<SparseCholesky>,
@@ -467,9 +472,53 @@ impl SparseWorkspaceCore {
         block_runs(&self.signature, &self.layout, &self.group_runs)
     }
 
+    /// The Euclidean norm of a gradient-like camera vector, such as a residual of the camera
+    /// system, with each camera's translation entries multiplied by its depth: the norm over
+    /// coordinates in which every camera motion is an angle (a rotation, an angle on the baseline
+    /// sphere, or a translation over the depth), so it does not depend on world units. A camera
+    /// without depth keeps its translation entries as they are.
+    pub(super) fn camera_angle_norm(&self, vector: &[f64]) -> f64 {
+        let layout = self.layout.variable_layout(&self.signature);
+        let squared = |values: &[f64]| values.iter().map(|value| value * value).sum::<f64>();
+        let mut sum = 0.0;
+        let mut covered = 0;
+        for (camera, (&offset, &dimension)) in layout
+            .offsets
+            .iter()
+            .zip(layout.pose_dimensions)
+            .enumerate()
+        {
+            let rotation = if layout.pose_mask(camera).rotation() {
+                dimension.min(3)
+            } else {
+                0
+            };
+            let (rotation, translation) = vector[offset..offset + dimension].split_at(rotation);
+            let depth = self.camera_depths[camera];
+            // Two translation coordinates are a baseline camera's angles on its sphere.
+            let weight = if translation.len() == 3 && depth > 0.0 {
+                depth
+            } else {
+                1.0
+            };
+            sum += squared(rotation) + weight * weight * squared(translation);
+            covered += dimension;
+        }
+        for (&offset, &dimension) in layout
+            .intrinsic_offsets
+            .iter()
+            .zip(layout.intrinsic_dimensions)
+        {
+            sum += squared(&vector[offset..offset + dimension]);
+            covered += dimension;
+        }
+        debug_assert_eq!(covered, vector.len(), "the layout covers the camera vector");
+        sum.sqrt()
+    }
+
     /// Bytes of the per-point candidate metrics a parallel executor sums in point order.
     pub(super) fn candidate_point_metric_bytes(&self) -> usize {
-        self.candidate_point_metrics.capacity() * std::mem::size_of::<[f64; 3]>()
+        self.candidate_point_metrics.capacity() * std::mem::size_of::<PointMetrics>()
     }
 
     pub(super) fn direct_numeric_bytes(&self) -> usize {
@@ -723,7 +772,7 @@ impl SparseWorkspace {
 
     /// Set the initial dimensionless LM damping; a solve rejects a value that is not finite and
     /// positive.
-    #[cfg(feature = "unstable-internals")]
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn with_initial_damping(mut self, initial_damping: f64) -> Self {
         self.core.initial_damping = initial_damping;
         self
@@ -964,7 +1013,7 @@ impl SparseWorkspace {
         }
     }
 
-    /// Accepted true relative PCG residual, or `None` for a non-iterative
+    /// Accepted relative PCG residual, or `None` for a non-iterative
     /// camera solver.
     pub fn iterative_schur_relative_tolerance(&self) -> Option<f64> {
         match &self.backend {
