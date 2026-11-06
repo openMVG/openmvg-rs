@@ -12,7 +12,7 @@ use crate::ba::backend::{
 use crate::model::PoseRecord;
 use crate::two_view::ResidualUnit;
 use openmvg_ba::{
-    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, Gauge,
+    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, BundleView, Gauge,
     IntrinsicCertification, IntrinsicVariables, PoseVariables, ResidualScale, ResidualSpace,
     RobustLoss, Solution,
 };
@@ -836,6 +836,33 @@ fn prepare_bundle_adjustment_problem(
                 .map_err(|error| SfmError::InvalidInput(error.to_string()))
         })
         .collect::<Result<Vec<_>>>()?;
+    // One bundle view per registered view, in `camera_ids` order: the pose it is taken from and
+    // the intrinsic group it is seen through.
+    let mut views = Vec::with_capacity(camera_ids.len());
+    let mut view_index = BTreeMap::new();
+    for &view_id in &camera_ids {
+        let view = workspace.view(view_id).ok_or(SfmError::InvalidId {
+            kind: ViewId::kind(),
+            index: view_id.index(),
+        })?;
+        let pose = pose_index
+            .get(&view.pose_id)
+            .copied()
+            .ok_or(SfmError::InvalidId {
+                kind: crate::PoseId::kind(),
+                index: view.pose_id.index(),
+            })?;
+        let intrinsic =
+            intrinsic_index
+                .get(&view.intrinsic_id)
+                .copied()
+                .ok_or(SfmError::InvalidId {
+                    kind: IntrinsicId::kind(),
+                    index: view.intrinsic_id.index(),
+                })?;
+        view_index.insert(view_id, views.len());
+        views.push(BundleView::new(pose, intrinsic));
+    }
     let point_records = workspace
         .landmarks()
         .as_slice()
@@ -882,25 +909,14 @@ fn prepare_bundle_adjustment_problem(
             })?;
         for (_, observation) in landmark.supporting_observations(track) {
             if workspace.has_pose(observation.view) {
-                let view = workspace
-                    .view(observation.view)
-                    .ok_or(SfmError::InvalidId {
-                        kind: ViewId::kind(),
-                        index: observation.view.index(),
-                    })?;
-                let pose = pose_index
-                    .get(&view.pose_id)
-                    .copied()
-                    .ok_or(SfmError::InvalidId {
-                        kind: crate::PoseId::kind(),
-                        index: view.pose_id.index(),
-                    })?;
-                let intrinsic = intrinsic_index.get(&view.intrinsic_id).copied().ok_or(
-                    SfmError::InvalidId {
-                        kind: IntrinsicId::kind(),
-                        index: view.intrinsic_id.index(),
-                    },
-                )?;
+                let view =
+                    view_index
+                        .get(&observation.view)
+                        .copied()
+                        .ok_or(SfmError::InvalidId {
+                            kind: ViewId::kind(),
+                            index: observation.view.index(),
+                        })?;
                 let point = point_index
                     .get(&landmark.id)
                     .copied()
@@ -910,8 +926,7 @@ fn prepare_bundle_adjustment_problem(
                     })?;
                 observations.push(
                     BundleObservation::try_new(
-                        pose,
-                        intrinsic,
+                        view,
                         point,
                         workspace.track_observation_pixel(observation)?,
                     )
@@ -989,7 +1004,7 @@ fn prepare_bundle_adjustment_problem(
     };
     let radians_per_pixel = mean_radians_per_pixel(&intrinsics);
     let robust_loss = canonical_robust_loss(cfg.robust_loss(), residual_space, radians_per_pixel)?;
-    let problem = BundleProblem::builder(cameras, intrinsics, points, observations)
+    let problem = BundleProblem::builder(cameras, intrinsics, views, points, observations)
         .with_residual_space(residual_space)
         .with_robust_loss(robust_loss)
         .with_gauge(gauge)

@@ -11,3 +11,4 @@ pub(super) mod fixture;
 mod retained;
 mod scene_length;
 mod stop;
+mod views;

@@ -9,6 +9,7 @@ mod pattern;
 mod tests;
 mod topology;
 
+pub(super) use topology::RowGroups;
 use topology::{ReducedLayout, SelfCalibrationSignature, SparseProblemSignature};
 
 use super::super::super::RelativePose;
@@ -1067,7 +1068,8 @@ impl SparseWorkspace {
     }
 
     /// Whether this workspace was built for these calibrated cameras, measurements, gauge and
-    /// fixed blocks.
+    /// fixed blocks: the camera of each observation, its view's when observations name views,
+    /// decides the topology, not the lens a view sees through.
     pub(in crate::kernel::multi_view::sparse) fn matches_calibrated(
         &self,
         camera_count: usize,
@@ -1075,24 +1077,17 @@ impl SparseWorkspace {
         gauge: ScaleGauge,
         fixed: FixedVariableBlocks<'_>,
     ) -> bool {
+        let model = ObservationModel::from(measurements);
         self.lenses.is_none()
             && self.core.signature.matches(
                 camera_count,
                 measurements.point_offsets(),
-                (0..measurements.observation_count())
-                    .map(|observation| measurements.observation_camera(observation)),
+                (0..measurements.observation_count()).map(|observation| model.camera(observation)),
                 gauge,
                 self.core.signature.pose_variables(),
                 fixed,
             )
-            && self
-                .core
-                .signature
-                .model_identity_matches(ObservationModel::from(measurements).identity())
-            && self
-                .core
-                .signature
-                .observation_intrinsics_match(measurements.observation_intrinsics())
+            && self.core.signature.model_identity_matches(model.identity())
             && fixed.intrinsics.is_empty()
     }
 
@@ -1110,21 +1105,35 @@ impl SparseWorkspace {
         let Some(lenses) = &self.lenses else {
             return false;
         };
+        let view_poses = measurements.view_poses();
+        // A row that names a view sits on its view's camera; a view outside the table matches
+        // no camera.
+        let camera = |view: usize| {
+            if view_poses.is_empty() {
+                view
+            } else {
+                view_poses.get(view).copied().unwrap_or(usize::MAX)
+            }
+        };
         self.core.signature.matches(
             camera_count,
             measurements.point_offsets(),
             measurements
                 .observations()
                 .iter()
-                .map(|observation| observation.camera),
+                .map(|observation| camera(observation.camera)),
             gauge,
             // The self-calibrating entry points take no pose masks: a solve uses the masks this
             // workspace was built with, so only the rest of the topology is checked here.
             self.core.signature.pose_variables(),
             fixed,
-        ) && lenses
-            .signature
-            .matches(intrinsic_group_count, camera_to_group, fixed)
+        ) && lenses.signature.matches(
+            intrinsic_group_count,
+            camera_to_group,
+            measurements.observations(),
+            !view_poses.is_empty(),
+            fixed,
+        )
     }
 
     /// Exact camera count accepted by this topology-specific workspace.
@@ -1388,10 +1397,8 @@ impl SparseWorkspace {
         if self.core.cholesky.is_none() {
             self.core.check_lazy_direct_storage()?;
             let Self { core, lenses, .. } = self;
-            let camera_to_group = lenses
-                .as_ref()
-                .map_or(&[][..], |lenses| lenses.signature.camera_to_group());
-            pattern::analyze_direct_pattern(core, camera_to_group)?;
+            let grouping = lenses.as_ref().map(|lenses| &lenses.signature);
+            pattern::analyze_direct_pattern(core, grouping)?;
         }
         self.core.ensure_numeric_storage()
     }

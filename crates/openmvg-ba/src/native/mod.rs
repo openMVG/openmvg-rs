@@ -130,15 +130,12 @@ use self_calibration::solve_self_calibrating;
 /// | Problem | Native support |
 /// |---|---|
 /// | Bundle adjustment in pixels with fixed intrinsics | Pinhole and complete Brown-Conrady calibration, including unequal focal lengths, `k3` and tangential distortion; fisheye cameras beyond 90 degrees, to the end of their polynomial's increasing branch; spherical cameras in every direction but the poles, with the horizontal pixel offset taken the shorter way around the image |
-/// | Shared physical poses with fixed intrinsics | Observations that share one pose may select different supported lens groups |
+/// | Shared physical poses | Views that share one pose may see through different supported lenses, fixed or refined |
 /// | Intrinsic refinement | Pixel residuals; any pose masks; refined blocks of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
-/// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical blocks next to refined radial blocks; one group per observed pose |
+/// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical blocks next to refined radial blocks |
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
 /// | Pose masks | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture, with fixed or refined intrinsics; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
-///
-/// Self-calibration needs each observed pose to use one intrinsic group; several variable lens
-/// groups on one pose are unsupported.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeBundleAdjuster;
 
@@ -240,7 +237,7 @@ const _: () =
 fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, SolveError> {
     let lowered = Lowered::try_calibrated(problem)?;
     if matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
-        || !lowered.observation_intrinsics.is_empty()
+        || !lowered.view_frames.is_empty()
         || has_wide_angle_camera(&lowered.cameras)
         || !can_probe_scale_representative(problem)
     {
@@ -593,18 +590,18 @@ fn solve_calibrated(
     config: &SolveConfig,
 ) -> Result<(Solution, Option<Deactivated>, bool), SolveError> {
     let mut lowered = Lowered::try_calibrated(problem)?;
-    let measurements = if lowered.observation_intrinsics.is_empty() {
+    let measurements = if lowered.view_frames.is_empty() {
         MultiViewMeasurements::FixedPerspective {
             observations: &lowered.observations,
             point_offsets: &lowered.point_offsets,
             cameras: &lowered.cameras,
         }
     } else {
-        MultiViewMeasurements::FixedPerspectiveIndexed {
+        MultiViewMeasurements::FixedPerspectiveViews {
             observations: &lowered.observations,
             point_offsets: &lowered.point_offsets,
             cameras: &lowered.cameras,
-            observation_intrinsics: &lowered.observation_intrinsics,
+            view_poses: &lowered.view_frames,
         }
     };
     let fixed = FixedVariableBlocks {
@@ -626,13 +623,11 @@ fn solve_calibrated(
     .map_err(map_native_error)?
     .single_use()
     .resuming(config.resumes());
-    // A translation-only solve's observability probe reads every track of `lowered`, so it keeps
-    // every point in its objective, as does a solve that changes the physical scale. The probe
-    // runs only when each pose sees through one camera and no camera is distorted, fisheye or
-    // spherical.
+    // The observability probe of a translation-only solve reads every track of `lowered`, so such
+    // a solve keeps every point in its objective, as does a solve that changes the physical scale.
     let probes_observability = lowered.pose_variables() == CameraPoseVariables::TranslationOnly
         && !lowered.fixed_points.iter().any(|fixed| *fixed)
-        && lowered.observation_intrinsics.is_empty()
+        && lowered.view_frames.is_empty()
         && !lowered.cameras.iter().any(
             |camera| matches!(camera, Camera::BrownConrady(camera) if camera.has_distortion()),
         )
@@ -706,8 +701,8 @@ fn has_wide_angle_camera(cameras: &[Camera]) -> bool {
 }
 
 pub(super) fn has_free_intrinsics(problem: &BundleProblem) -> bool {
-    problem.observations().iter().any(|observation| {
-        !problem.intrinsics()[observation.intrinsic()]
+    problem.observed_views().any(|view| {
+        !problem.intrinsics()[view.intrinsic()]
             .variables()
             .is_fixed()
     })
@@ -716,10 +711,7 @@ pub(super) fn has_free_intrinsics(problem: &BundleProblem) -> bool {
 /// The free intrinsic blocks no observation uses, which keep their input values and are reported
 /// as unconstrained.
 pub(super) fn unobserved_free_intrinsics(problem: &BundleProblem) -> Vec<usize> {
-    let mut observed = vec![false; problem.intrinsics().len()];
-    for observation in problem.observations() {
-        observed[observation.intrinsic()] = true;
-    }
+    let observed = problem.observed_intrinsics();
     problem
         .intrinsics()
         .iter()
@@ -728,25 +720,6 @@ pub(super) fn unobserved_free_intrinsics(problem: &BundleProblem) -> Vec<usize> 
             (!observed[intrinsic] && !block.variables().is_fixed()).then_some(intrinsic)
         })
         .collect()
-}
-
-/// Per-pose calibration indices for solvers that require one model per pose.
-/// Unobserved poses use a placeholder that is never projected.
-pub(super) fn single_pose_intrinsics(problem: &BundleProblem) -> Option<Vec<usize>> {
-    let mut indices = vec![usize::MAX; problem.poses().len()];
-    for observation in problem.observations() {
-        let slot = &mut indices[observation.pose()];
-        if *slot != usize::MAX && *slot != observation.intrinsic() {
-            return None;
-        }
-        *slot = observation.intrinsic();
-    }
-    for index in &mut indices {
-        if *index == usize::MAX {
-            *index = 0;
-        }
-    }
-    Some(indices)
 }
 
 /// Whether the fixed-rotation probe can represent the solve's scale gauge. The probe holds the

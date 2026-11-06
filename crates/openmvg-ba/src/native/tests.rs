@@ -9,8 +9,8 @@ use crate::kernel::multi_view::ScaleGauge;
 use crate::kernel::multi_view::sparse::SparseCameraRankAssessment;
 use crate::{
     AuditError, BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose,
-    BundleProblem, Gauge, IntrinsicVariables, Observability, PoseVariables, Solution, SolveConfig,
-    SolveError,
+    BundleProblem, BundleView, Gauge, IntrinsicVariables, Observability, PoseVariables, Solution,
+    SolveConfig, SolveError,
 };
 use nalgebra::{Point2, Point3, Rotation3, Vector2, Vector3};
 use openmvg_core::{
@@ -20,6 +20,25 @@ use openmvg_core::{
 
 mod invariance;
 mod rank_certificate;
+
+/// One view per pose: view `pose` is taken from pose `pose` through intrinsic `intrinsic_of(pose)`.
+fn views(count: usize, intrinsic_of: impl Fn(usize) -> usize) -> Vec<BundleView> {
+    (0..count)
+        .map(|pose| BundleView::new(pose, intrinsic_of(pose)))
+        .collect()
+}
+
+/// The index in `views` of the view taken from `pose` through `intrinsic`, appended when missing.
+fn view_index(views: &mut Vec<BundleView>, pose: usize, intrinsic: usize) -> usize {
+    let view = BundleView::new(pose, intrinsic);
+    views
+        .iter()
+        .position(|candidate| *candidate == view)
+        .unwrap_or_else(|| {
+            views.push(view);
+            views.len() - 1
+        })
+}
 
 fn certified_post_solve_probe(dense_observability_escalation: bool) -> NativePreflight {
     NativePreflight {
@@ -102,7 +121,6 @@ fn fixture(observation_order: [usize; 6]) -> BundleProblem {
                     let projected = pose.project_to_camera(&point);
                     BundleObservation::try_new(
                         camera_index,
-                        0,
                         point_index,
                         openmvg_core::camera::CameraModel::project(&camera, &projected.coords)
                             .unwrap(),
@@ -135,6 +153,7 @@ fn fixture(observation_order: [usize; 6]) -> BundleProblem {
             )
             .unwrap(),
         ],
+        views(2, |_| 0),
         points
             .into_iter()
             .map(|point| BundlePoint::try_new(point).unwrap())
@@ -195,7 +214,6 @@ fn translated_non_identity_fixture(
                     let camera_point = pose.project_to_camera(point);
                     BundleObservation::try_new(
                         camera_index,
-                        0,
                         point_index,
                         openmvg_core::camera::CameraModel::project(&camera, &camera_point.coords)
                             .unwrap(),
@@ -247,6 +265,7 @@ fn translated_non_identity_fixture(
             )
             .unwrap(),
         ],
+        views(3, |_| 0),
         initial_points
             .into_iter()
             .map(|point| BundlePoint::try_new(point).unwrap())
@@ -277,22 +296,14 @@ fn solve_once(problem: &BundleProblem, config: SolveConfig) -> Result<Solution, 
     match solve_round(problem, config, &[], None)? {
         Round::Certified(solution, None, _) => Ok(solution),
         Round::Certified(solution, Some(deactivated), _) => {
-            let mut points: Vec<_> = problem
-                .points()
-                .iter()
-                .map(|point| *point.position())
-                .collect();
+            let mut state = problem.initial_state();
+            state.poses = solution.poses().to_vec();
+            state.intrinsics = solution.intrinsics().to_vec();
             for (restricted, &point) in deactivated.kept.iter().enumerate() {
-                points[point] = solution.points()[restricted];
+                state.points[point] = solution.points()[restricted];
             }
-            Solution::try_new(
-                problem,
-                solution.poses().to_vec(),
-                solution.intrinsics().to_vec(),
-                points,
-                solution.report().clone(),
-            )
-            .map_err(|error| SolveError::Internal(error.to_string()))
+            Solution::try_new(problem, state, solution.report().clone())
+                .map_err(|error| SolveError::Internal(error.to_string()))
         }
         Round::HoldGroups(groups, _) => {
             Err(SolveError::Internal(format!("holds groups {groups:?}")))
@@ -331,6 +342,7 @@ fn unobserved_camera_never_sets_the_scale_gauge_and_does_not_move() {
     let problem = BundleProblem::builder(
         cameras,
         base.intrinsics().to_vec(),
+        base.views().to_vec(),
         base.points().to_vec(),
         base.observations().to_vec(),
     )
@@ -380,6 +392,7 @@ fn a_point_without_depth_information_is_quarantined_instead_of_vetoing_the_camer
     cameras.push(BundlePose::new(behind, PoseVariables::FIXED));
     let mut points = base.points().to_vec();
     points.push(BundlePoint::try_new(lone).unwrap());
+    let mut views = base.views().to_vec();
     let mut observations = base.observations().to_vec();
     for camera_index in [0, 3] {
         let pixel = openmvg_core::camera::CameraModel::project(
@@ -387,12 +400,18 @@ fn a_point_without_depth_information_is_quarantined_instead_of_vetoing_the_camer
             &cameras[camera_index].pose().project_to_camera(&lone).coords,
         )
         .unwrap();
-        observations
-            .push(BundleObservation::try_new(camera_index, 0, points.len() - 1, pixel).unwrap());
+        let view = view_index(&mut views, camera_index, 0);
+        observations.push(BundleObservation::try_new(view, points.len() - 1, pixel).unwrap());
     }
-    let problem = BundleProblem::builder(cameras, base.intrinsics().to_vec(), points, observations)
-        .build()
-        .unwrap();
+    let problem = BundleProblem::builder(
+        cameras,
+        base.intrinsics().to_vec(),
+        views,
+        points,
+        observations,
+    )
+    .build()
+    .unwrap();
 
     let config = SolveConfig::default();
     let solution = NativeBundleAdjuster::new()
@@ -437,10 +456,11 @@ fn points_seen_once_or_never_are_quarantined_instead_of_failing_the_solve() {
         &base.poses()[1].pose().project_to_camera(&once).coords,
     )
     .unwrap();
-    observations.push(BundleObservation::try_new(1, 0, points.len() - 2, pixel).unwrap());
+    observations.push(BundleObservation::try_new(1, points.len() - 2, pixel).unwrap());
     let problem = BundleProblem::builder(
         base.poses().to_vec(),
         base.intrinsics().to_vec(),
+        base.views().to_vec(),
         points,
         observations,
     )
@@ -461,8 +481,9 @@ fn points_seen_once_or_never_are_quarantined_instead_of_failing_the_solve() {
     let lone = BundleProblem::builder(
         problem.poses().to_vec(),
         problem.intrinsics().to_vec(),
+        problem.views().to_vec(),
         vec![BundlePoint::try_new(once).unwrap()],
-        vec![BundleObservation::try_new(1, 0, 0, pixel).unwrap()],
+        vec![BundleObservation::try_new(1, 0, pixel).unwrap()],
     )
     .build()
     .unwrap();
@@ -476,18 +497,26 @@ fn points_seen_once_or_never_are_quarantined_instead_of_failing_the_solve() {
 fn with_a_far_point(base: &BundleProblem, far: Point3<f64>, gauge: Gauge) -> BundleProblem {
     let mut points = base.points().to_vec();
     points.push(BundlePoint::try_new(far).unwrap());
+    let mut views = base.views().to_vec();
     let mut observations = base.observations().to_vec();
     for pose in [0, 1] {
         let seen = base.poses()[pose].pose().project_to_camera(&far);
         let camera = base.intrinsics()[0].intrinsics().camera();
         let pixel = CameraModel::project(camera, &seen.coords).unwrap();
-        observations.push(BundleObservation::try_new(pose, 0, points.len() - 1, pixel).unwrap());
+        let view = view_index(&mut views, pose, 0);
+        observations.push(BundleObservation::try_new(view, points.len() - 1, pixel).unwrap());
     }
     let poses = base.poses().to_vec();
-    BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
-        .with_gauge(gauge)
-        .build()
-        .unwrap()
+    BundleProblem::builder(
+        poses,
+        base.intrinsics().to_vec(),
+        views,
+        points,
+        observations,
+    )
+    .with_gauge(gauge)
+    .build()
+    .unwrap()
 }
 
 /// The translated fixture plus a point 16 000 baselines away, weak at the end of any solve, with
@@ -546,27 +575,9 @@ fn a_failed_certificate_is_repaired_by_resolving_without_the_weak_points() {
             diagnostics,
         )
         .unwrap();
-        Solution::try_new(
-            candidate,
-            candidate
-                .poses()
-                .iter()
-                .map(|pose| pose.pose().clone())
-                .collect(),
-            candidate
-                .intrinsics()
-                .iter()
-                .map(|intrinsic| intrinsic.intrinsics().clone())
-                .collect(),
-            candidate
-                .points()
-                .iter()
-                .map(|point| *point.position())
-                .collect(),
-            report,
-        )
-        .map(|solution| Round::Certified(solution, None, false))
-        .map_err(|error| SolveError::Internal(error.to_string()))
+        Solution::try_new(candidate, candidate.initial_state(), report)
+            .map(|solution| Round::Certified(solution, None, false))
+            .map_err(|error| SolveError::Internal(error.to_string()))
     };
     let solution = solve_with_quarantine(&problem, config, &solve_stub)
         .expect("the resolve repairs the failed certificate");
@@ -593,10 +604,9 @@ fn a_failed_certificate_is_repaired_by_resolving_without_the_weak_points() {
         .iter()
         .filter(|observation| observation.point() != far_index)
         .map(|observation| {
-            let camera = problem.intrinsics()[observation.intrinsic()]
-                .intrinsics()
-                .camera();
-            let camera_point = problem.poses()[observation.pose()]
+            let view = problem.view_of(observation);
+            let camera = problem.intrinsics()[view.intrinsic()].intrinsics().camera();
+            let camera_point = problem.poses()[view.pose()]
                 .pose()
                 .project_to_camera(problem.points()[observation.point()].position());
             let residual = camera.project(&camera_point.coords).unwrap() - observation.pixel();
@@ -639,14 +649,12 @@ fn solution_reported_with(
         diagnostics,
     )
     .unwrap();
-    Solution::try_new(
-        problem,
-        solved.poses().to_vec(),
-        solved.intrinsics().to_vec(),
-        solved.points().to_vec(),
-        report,
-    )
-    .map_err(|error| SolveError::Internal(error.to_string()))
+    let mut state = problem.initial_state();
+    state.poses = solved.poses().to_vec();
+    state.intrinsics = solved.intrinsics().to_vec();
+    state.points = solved.points().to_vec();
+    Solution::try_new(problem, state, report)
+        .map_err(|error| SolveError::Internal(error.to_string()))
 }
 
 /// The native solution of `problem`, reported as converged and full rank but held back by one
@@ -788,17 +796,16 @@ fn cost_without(problem: &BundleProblem, skipped: usize, solution: Option<&Solut
         .iter()
         .filter(|observation| observation.point() != skipped)
         .map(|observation| {
+            let view = problem.view_of(observation);
             let (pose, intrinsics, point) = match solution {
                 Some(solution) => (
-                    solution.poses()[observation.pose()].clone(),
-                    solution.intrinsics()[observation.intrinsic()].clone(),
+                    solution.poses()[view.pose()].clone(),
+                    solution.intrinsics()[view.intrinsic()].clone(),
                     solution.points()[observation.point()],
                 ),
                 None => (
-                    problem.poses()[observation.pose()].pose().clone(),
-                    problem.intrinsics()[observation.intrinsic()]
-                        .intrinsics()
-                        .clone(),
+                    problem.poses()[view.pose()].pose().clone(),
+                    problem.intrinsics()[view.intrinsic()].intrinsics().clone(),
                     *problem.points()[observation.point()].position(),
                 ),
             };
@@ -821,14 +828,11 @@ fn a_point_the_solve_took_out_of_its_objective_is_quarantined_at_its_input() {
     let solved = solve_once(&problem, config).unwrap();
     let mut points = solved.points().to_vec();
     points[far] += Vector3::new(0.5, -0.25, 3.0);
-    let stale = Solution::try_new(
-        &problem,
-        solved.poses().to_vec(),
-        solved.intrinsics().to_vec(),
-        points,
-        solved.report().clone(),
-    )
-    .unwrap();
+    let mut state = problem.initial_state();
+    state.poses = solved.poses().to_vec();
+    state.intrinsics = solved.intrinsics().to_vec();
+    state.points = points;
+    let stale = Solution::try_new(&problem, state, solved.report().clone()).unwrap();
 
     let (restricted, deactivated) = without_deactivated(&problem, stale, &[far]).unwrap();
     let deactivated = deactivated.unwrap();
@@ -972,6 +976,7 @@ fn world_origin_shift_preserves_non_identity_solution() {
         BundleProblem::builder(
             problem.poses().to_vec(),
             problem.intrinsics().to_vec(),
+            problem.views().to_vec(),
             problem.points().to_vec(),
             problem.observations().to_vec(),
         )
@@ -1179,9 +1184,8 @@ fn mixed_model_fixture_observing(
                     let pixel =
                         openmvg_core::camera::CameraModel::project(&model, &projected.coords)
                             .unwrap();
-                    observes(camera, &pixel).then(|| {
-                        BundleObservation::try_new(camera, camera / 3, point, pixel).unwrap()
-                    })
+                    observes(camera, &pixel)
+                        .then(|| BundleObservation::try_new(camera, point, pixel).unwrap())
                 })
         })
         .collect();
@@ -1207,6 +1211,8 @@ fn mixed_model_fixture_observing(
                 .unwrap()
             })
             .collect(),
+        // Camera `c` is seen through group `c / 3`.
+        views(9, |camera| camera / 3),
         points
             .iter()
             .map(|point| BundlePoint::try_new(point + Vector3::new(0.02, -0.015, 0.03)).unwrap())
@@ -1503,7 +1509,7 @@ fn only_a_fixed_group_the_radial_model_cannot_represent_keeps_its_camera() {
         .zip(&lowered.observation_source_order)
     {
         let row = &problem.observations()[source];
-        let principal = match row.intrinsic() {
+        let principal = match problem.view_of(row).intrinsic() {
             1 => Point2::origin(),
             group => problem.intrinsics()[group]
                 .intrinsics()
@@ -1549,29 +1555,134 @@ fn mixed_lenses_keep_the_refusals_of_self_calibration() {
         [SELF_CALIBRATE, SELF_CALIBRATE, SELF_CALIBRATE],
     );
     assert!(refusal(&free_fisheye).contains("refines perspective cameras only"));
-    // Each observed pose sees through one group: here pose 4 sees through the fixed complete
-    // calibration and through a refined group.
-    let mixed = mixed_lens_fixture();
-    let observations = (mixed.observations().iter().enumerate())
-        .map(|(index, row)| {
-            let intrinsic = if row.pose() == 4 && index % 2 == 0 {
-                2
-            } else {
-                row.intrinsic()
-            };
-            BundleObservation::try_new(row.pose(), intrinsic, row.point(), *row.pixel()).unwrap()
+}
+
+/// Views that share a pose see through their own groups: each of the nine poses of
+/// [`mixed_model_fixture`]'s arc is seen through a refined pinhole group, a refined `k1` group
+/// and, on every third pose, the fixed complete calibration as well. The solve refines both
+/// groups on the shared poses to the truth, with the exact and the iterative camera solvers.
+#[test]
+fn self_calibration_refines_the_groups_of_views_that_share_a_pose() {
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(760.0, RadialDistortion::K1(-0.08)),
+        complete_brown_conrady(),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(790.0, RadialDistortion::K1(0.0)),
+        complete_brown_conrady(),
+    ];
+    let points = (0..120)
+        .map(|index| {
+            let jitter = index as f64;
+            Point3::new(
+                -2.4 + 0.6 * (index % 9) as f64 + 0.07 * jitter.sin(),
+                -1.5 + 0.75 * ((index / 9) % 5) as f64 + 0.05 * jitter.cos(),
+                4.5 + 0.5 * (index / 45) as f64 + 0.1 * (0.7 * jitter).sin(),
+            )
         })
-        .collect();
-    let shared_pose = BundleProblem::builder(
-        mixed.poses().to_vec(),
-        mixed.intrinsics().to_vec(),
-        mixed.points().to_vec(),
+        .collect::<Vec<_>>();
+    // Pose `p` has view `2p` through group 0 and view `2p + 1` through group 1; poses 0, 3 and 6
+    // also have a view through the fixed group 2.
+    let mut views = (0..9)
+        .flat_map(|pose| [BundleView::new(pose, 0), BundleView::new(pose, 1)])
+        .collect::<Vec<_>>();
+    views.extend((0..9).step_by(3).map(|pose| BundleView::new(pose, 2)));
+    let observations = views
+        .iter()
+        .enumerate()
+        .flat_map(|(view_index, view)| {
+            let truth_pose = mixed_fixture_pose(view.pose(), 0.0);
+            let lens = &truth[view.intrinsic()];
+            points.iter().enumerate().map(move |(point, position)| {
+                let projected = truth_pose.project_to_camera(position);
+                let pixel =
+                    openmvg_core::camera::CameraModel::project(lens, &projected.coords).unwrap();
+                BundleObservation::try_new(view_index, point, pixel).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    let distance =
+        (mixed_fixture_pose(1, 0.0).center() - mixed_fixture_pose(0, 0.0).center()).norm();
+    let problem = BundleProblem::builder(
+        (0..9)
+            .map(|pose| {
+                if pose == 0 {
+                    BundlePose::new(mixed_fixture_pose(0, 0.0), PoseVariables::FIXED)
+                } else {
+                    BundlePose::new(mixed_fixture_pose(pose, 0.004), PoseVariables::FREE)
+                }
+            })
+            .collect(),
+        initial
+            .iter()
+            .zip([SELF_CALIBRATE, SELF_CALIBRATE, IntrinsicVariables::FIXED])
+            .map(|(camera, variables)| {
+                BundleIntrinsic::try_new(
+                    CameraIntrinsics::try_new(camera.clone(), 640, 480).unwrap(),
+                    variables,
+                )
+                .unwrap()
+            })
+            .collect(),
+        views,
+        points
+            .iter()
+            .map(|point| BundlePoint::try_new(point + Vector3::new(0.02, -0.015, 0.03)).unwrap())
+            .collect(),
         observations,
     )
-    .with_gauge(mixed.gauge())
+    .with_gauge(Gauge::FixedBaseline {
+        first: 0,
+        second: 1,
+        distance,
+    })
     .build()
     .unwrap();
-    assert!(refusal(&shared_pose).contains("one intrinsic group per observed pose"));
+    // The views of a pose see through different groups, so the kernel cameras are the views.
+    let lowered = Lowered::try_self_calibrating(&problem).unwrap();
+    assert_eq!(lowered.view_frames.len(), problem.views().len());
+    let solve = |linear_solver| {
+        let config = SolveConfig::default()
+            .with_function_tolerance(1e-14)
+            .with_gradient_tolerance(1e-14)
+            .with_parameter_tolerance(1e-14)
+            .with_linear_solver(linear_solver);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        solution.audit_for_commit(&problem, &config).unwrap();
+        assert_eq!(
+            solution.report().diagnostics().observability(),
+            Observability::FullRank
+        );
+        assert!(solution.report().unconstrained_intrinsics().is_empty());
+        assert!(solution.report().final_rmse() < 1e-6);
+        solution
+    };
+    let direct = solve(LinearSolver::Direct);
+    let iterative = solve(LinearSolver::Iterative);
+    for solution in [&direct, &iterative] {
+        assert_relative(
+            solution.intrinsics()[0].camera().focal_lengths().unwrap().0,
+            600.0,
+            1e-7,
+        );
+        assert_relative(
+            solution.intrinsics()[1].camera().focal_lengths().unwrap().0,
+            760.0,
+            1e-7,
+        );
+        assert_eq!(
+            solution.intrinsics()[2],
+            *problem.intrinsics()[2].intrinsics()
+        );
+    }
+    let k1 = |solution: &Solution| match solution.intrinsics()[1].camera() {
+        Camera::BrownConrady(camera) => camera.radial_distortion().k1(),
+        other => panic!("unexpected camera {other:?}"),
+    };
+    assert_relative(k1(&direct), -0.08, 1e-6);
+    assert_relative(k1(&iterative), k1(&direct), 1e-8);
 }
 
 /// A fixed fisheye lens with unequal focal lengths and four distortion coefficients, whose
@@ -1612,7 +1723,7 @@ fn a_fixed_fisheye_group_is_honored_while_others_self_calibrate() {
         .zip(&lowered.observation_source_order)
     {
         let row = &problem.observations()[source];
-        if row.intrinsic() == 1 {
+        if problem.view_of(row).intrinsic() == 1 {
             assert_eq!(observation.point, [row.pixel().x, row.pixel().y]);
         }
     }
@@ -1709,7 +1820,7 @@ fn wide_angle_fixture(
             if visible(&seen) {
                 let pixel = CameraModel::project(camera, &seen).unwrap();
                 let pixel = alias(observations.len(), pixel);
-                observations.push(BundleObservation::try_new(view, 0, point, pixel).unwrap());
+                observations.push(BundleObservation::try_new(view, point, pixel).unwrap());
             }
         }
     }
@@ -1730,6 +1841,7 @@ fn wide_angle_fixture(
             )
             .unwrap(),
         ],
+        views(centers.len(), |_| 0),
         points
             .iter()
             .map(|point| BundlePoint::try_new(point + Vector3::new(0.02, -0.015, 0.03)).unwrap())
@@ -1751,7 +1863,7 @@ fn camera_frame_observations(problem: &BundleProblem) -> Vec<Vector3<f64>> {
         .observations()
         .iter()
         .map(|row| {
-            problem.poses()[row.pose()]
+            problem.poses()[problem.view_of(row).pose()]
                 .pose()
                 .project_to_camera(problem.points()[row.point()].position())
                 .coords
@@ -1827,6 +1939,7 @@ fn a_fixed_fisheye_camera_adjusts_points_beyond_ninety_degrees_in_pixels() {
             })
             .collect(),
         problem.intrinsics().to_vec(),
+        problem.views().to_vec(),
         problem.points().to_vec(),
         problem.observations().to_vec(),
     )
@@ -1890,11 +2003,13 @@ fn distorted_seed_pair(initial: Camera, variables: IntrinsicVariables) -> Bundle
     BundleProblem::builder(
         nine_views.poses()[..2].to_vec(),
         nine_views.intrinsics()[..1].to_vec(),
+        // Views 0 and 1 are taken from poses 0 and 1 through intrinsic 0.
+        nine_views.views()[..2].to_vec(),
         nine_views.points().to_vec(),
         nine_views
             .observations()
             .iter()
-            .filter(|observation| observation.pose() < 2)
+            .filter(|observation| nine_views.view_of(observation).pose() < 2)
             .cloned()
             .collect(),
     )
@@ -1948,6 +2063,7 @@ fn with_certifications(
             .zip(certifications)
             .map(|(block, &certification)| block.clone().with_certification(certification))
             .collect(),
+        problem.views().to_vec(),
         problem.points().to_vec(),
         problem.observations().to_vec(),
     )
@@ -2002,12 +2118,12 @@ fn a_waived_group_stays_waived_when_degenerate_points_are_set_aside() {
     let mut points = seed.points().to_vec();
     points.push(BundlePoint::try_new(Point3::new(0.1, 0.2, 5.0)).unwrap());
     let mut observations = seed.observations().to_vec();
-    observations.push(
-        BundleObservation::try_new(0, 0, points.len() - 1, Point2::new(330.0, 250.0)).unwrap(),
-    );
+    observations
+        .push(BundleObservation::try_new(0, points.len() - 1, Point2::new(330.0, 250.0)).unwrap());
     let problem = BundleProblem::builder(
         seed.poses().to_vec(),
         seed.intrinsics().to_vec(),
+        seed.views().to_vec(),
         points,
         observations,
     )
@@ -2037,6 +2153,7 @@ fn removing_points_keeps_every_other_setting_of_the_problem() {
     let problem = BundleProblem::builder(
         seed.poses().to_vec(),
         seed.intrinsics().to_vec(),
+        seed.views().to_vec(),
         points,
         seed.observations().to_vec(),
     )
@@ -2092,6 +2209,7 @@ fn with_an_unobserved_pose(
     BundleProblem::builder(
         poses,
         problem.intrinsics().to_vec(),
+        problem.views().to_vec(),
         problem.points().to_vec(),
         problem.observations().to_vec(),
     )
@@ -2187,8 +2305,7 @@ fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
                 Vector2::zeros()
             };
             BundleObservation::try_new(
-                observation.pose(),
-                observation.intrinsic(),
+                observation.view(),
                 observation.point(),
                 observation.pixel() + outlier,
             )
@@ -2198,6 +2315,7 @@ fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
     let problem = BundleProblem::builder(
         smooth.poses().to_vec(),
         smooth.intrinsics().to_vec(),
+        smooth.views().to_vec(),
         smooth.points().to_vec(),
         observations,
     )
@@ -2494,13 +2612,21 @@ fn a_group_without_information_is_held_alone() {
         )
         .unwrap(),
     );
+    let mut views = base.views().to_vec();
+    let view = view_index(&mut views, 9, 3);
     let mut observations = base.observations().to_vec();
     observations
-        .push(BundleObservation::try_new(9, 3, shared_point, Point2::new(320.0, 240.0)).unwrap());
-    let problem = BundleProblem::builder(poses, intrinsics, base.points().to_vec(), observations)
-        .with_gauge(Gauge::Free)
-        .build()
-        .unwrap();
+        .push(BundleObservation::try_new(view, shared_point, Point2::new(320.0, 240.0)).unwrap());
+    let problem = BundleProblem::builder(
+        poses,
+        intrinsics,
+        views,
+        base.points().to_vec(),
+        observations,
+    )
+    .with_gauge(Gauge::Free)
+    .build()
+    .unwrap();
 
     let solution = solve_stress_fixture(&problem);
 
@@ -2541,10 +2667,11 @@ fn a_shared_focal_with_an_altitude_ambiguity_is_held_however_much_data_it_has() 
             points.iter().enumerate().map(move |(point_index, point)| {
                 let pixel =
                     CameraModel::project(camera, &pose.project_to_camera(point).coords).unwrap();
-                BundleObservation::try_new(pose_index, 0, point_index, pixel).unwrap()
+                BundleObservation::try_new(pose_index, point_index, pixel).unwrap()
             })
         })
         .collect();
+    let views = views(poses.len(), |_| 0);
     let problem = BundleProblem::builder(
         poses
             .into_iter()
@@ -2565,6 +2692,7 @@ fn a_shared_focal_with_an_altitude_ambiguity_is_held_however_much_data_it_has() 
             )
             .unwrap(),
         ],
+        views,
         points
             .iter()
             .map(|point| BundlePoint::try_new(point + Vector3::new(0.5, -0.3, 2.0)).unwrap())
@@ -2649,19 +2777,20 @@ fn with_an_unused_group(
     .unwrap()
     .with_certification(certification);
     intrinsics.insert(at, unused);
-    let observations = problem
-        .observations()
+    let views = problem
+        .views()
         .iter()
-        .map(|row| {
-            let intrinsic = row.intrinsic() + usize::from(row.intrinsic() >= at);
-            BundleObservation::try_new(row.pose(), intrinsic, row.point(), *row.pixel()).unwrap()
+        .map(|view| {
+            let intrinsic = view.intrinsic() + usize::from(view.intrinsic() >= at);
+            BundleView::new(view.pose(), intrinsic)
         })
         .collect();
     BundleProblem::builder(
         problem.poses().to_vec(),
         intrinsics,
+        views,
         problem.points().to_vec(),
-        observations,
+        problem.observations().to_vec(),
     )
     .with_residual_space(problem.residual_space())
     .with_robust_loss(problem.robust_loss())
@@ -2731,7 +2860,7 @@ fn a_required_group_whose_observations_all_leave_the_certificate_is_held() {
         let seen_by_group_2: std::collections::BTreeSet<usize> = problem
             .observations()
             .iter()
-            .filter(|row| row.intrinsic() == 2)
+            .filter(|row| problem.view_of(row).intrinsic() == 2)
             .map(BundleObservation::point)
             .collect();
         let kept = problem.without_points(None, &seen_by_group_2).unwrap().0;
@@ -2821,11 +2950,16 @@ fn mixed_fixture_with_group_2_seeing_far_points(
                 )
                 .ok()?;
                 (pixel.x > 10.0 && pixel.x < 630.0 && pixel.y > 10.0 && pixel.y < 470.0)
-                    .then(|| BundleObservation::try_new(camera, camera / 3, point, pixel).unwrap())
+                    .then(|| BundleObservation::try_new(camera, point, pixel).unwrap())
             })
             .collect();
         // Group 1 places each point; group 2 then sees nothing else.
-        if seen.iter().filter(|row| row.intrinsic() == 1).count() >= 2 {
+        if seen
+            .iter()
+            .filter(|row| near.view_of(row).intrinsic() == 1)
+            .count()
+            >= 2
+        {
             points.push(BundlePoint::try_new(far + Vector3::new(0.3, -0.2, 0.5)).unwrap());
             observations.extend(seen);
         }
@@ -2833,6 +2967,7 @@ fn mixed_fixture_with_group_2_seeing_far_points(
     BundleProblem::builder(
         near.poses().to_vec(),
         near.intrinsics().to_vec(),
+        near.views().to_vec(),
         points,
         observations,
     )
@@ -2851,7 +2986,7 @@ fn a_required_group_whose_observations_all_sit_on_weak_points_is_held_with_every
     let far_points: std::collections::BTreeSet<usize> = problem
         .observations()
         .iter()
-        .filter(|row| row.intrinsic() == 2)
+        .filter(|row| problem.view_of(row).intrinsic() == 2)
         .map(BundleObservation::point)
         .collect();
     assert_eq!(far_points.len(), 15);
@@ -2952,10 +3087,11 @@ fn an_angular_solve_reports_observability_details_from_its_own_rank_assessment()
             truth_points.iter().enumerate().map(move |(point, world)| {
                 let xy =
                     CameraModel::project(&camera, &pose.project_to_camera(world).coords).unwrap();
-                BundleObservation::try_new(view, 0, point, xy).unwrap()
+                BundleObservation::try_new(view, point, xy).unwrap()
             })
         })
         .collect();
+    let views = views(poses.len(), |_| 0);
     let problem = BundleProblem::builder(
         poses
             .iter()
@@ -2980,6 +3116,7 @@ fn an_angular_solve_reports_observability_details_from_its_own_rank_assessment()
             )
             .unwrap(),
         ],
+        views,
         truth_points
             .iter()
             .map(|point| BundlePoint::try_new(*point + Vector3::new(0.02, -0.01, 0.015)).unwrap())
@@ -3083,7 +3220,7 @@ fn fixed_rotation_fixture_observing(
             if outliers && key % 23 == 0 {
                 pixel += Vector2::new(30.0, -25.0);
             }
-            observations.push(BundleObservation::try_new(pose, 0, point, pixel).unwrap());
+            observations.push(BundleObservation::try_new(pose, point, pixel).unwrap());
         }
     }
     let initial = truth
@@ -3116,6 +3253,7 @@ fn fixed_rotation_fixture_observing(
             )
             .unwrap(),
         ],
+        views(initial.len(), |_| 0),
         points
             .iter()
             .map(|point| BundlePoint::try_new(point + Vector3::new(0.02, -0.015, 0.03)).unwrap())
@@ -3244,6 +3382,7 @@ fn the_camera_step_bound_brings_a_far_translation_only_start_to_its_minimum() {
         BundleProblem::builder(
             poses,
             problem.intrinsics().to_vec(),
+            problem.views().to_vec(),
             problem.points().to_vec(),
             problem.observations().to_vec(),
         )
@@ -3340,13 +3479,14 @@ fn a_round_off_baseline_change_does_not_refuse_a_solve_that_holds_out_points() {
         )
         .unwrap();
         observations
-            .push(BundleObservation::try_new(camera_index, 0, points.len() - 1, pixel).unwrap());
+            .push(BundleObservation::try_new(camera_index, points.len() - 1, pixel).unwrap());
     }
     let current = (base.poses()[1].pose().center() - base.poses()[0].pose().center()).norm();
     let with_baseline = |distance: f64| {
         BundleProblem::builder(
             base.poses().to_vec(),
             base.intrinsics().to_vec(),
+            base.views().to_vec(),
             points.clone(),
             observations.clone(),
         )
@@ -3395,7 +3535,7 @@ fn gauge_fixture(
             (0..points.len())
                 .filter(move |&point| point < 4 || pose > 0)
                 .map(move |point| {
-                    BundleObservation::try_new(pose, 0, point, Point2::new(320.0, 240.0)).unwrap()
+                    BundleObservation::try_new(pose, point, Point2::new(320.0, 240.0)).unwrap()
                 })
         })
         .collect();
@@ -3416,6 +3556,7 @@ fn gauge_fixture(
             )
             .unwrap(),
         ],
+        views(poses.len(), |_| 0),
         points,
         observations,
     )

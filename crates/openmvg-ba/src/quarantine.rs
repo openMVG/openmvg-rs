@@ -65,7 +65,9 @@ pub(crate) fn degenerate_input_points(problem: &BundleProblem) -> Vec<usize> {
     let degenerate_points = degenerate(
         problem.points().len(),
         problem.observations().iter().map(|observation| {
-            let center = problem.poses()[observation.pose()].pose().center();
+            let center = problem.poses()[problem.view_of(observation).pose()]
+                .pose()
+                .center();
             let point = problem.points()[observation.point()].position();
             (observation.point(), (point - center).into())
         }),
@@ -95,7 +97,8 @@ pub(crate) fn degenerate_points(
             .iter()
             .filter(|observation| quarantined.binary_search(&observation.point()).is_err())
             .map(|observation| {
-                let offset = points[observation.point()] - poses[observation.pose()].center();
+                let pose = &poses[problem.view_of(observation).pose()];
+                let offset = points[observation.point()] - pose.center();
                 (observation.point(), offset.into())
             }),
     )

@@ -12,64 +12,105 @@
 //!                     first sight             g(c1) = g(c0): no run
 //! ```
 //!
-//! Each camera's pose block comes in the order the point first sees the camera, followed by its
-//! intrinsic group's block the first time the point sees that group; fixed blocks have no run.
-//! The camera runs follow from the point's unique cameras, so a calibrated index stores nothing.
-//! A self-calibrating one stores each point's free groups in first-sighting order, one `u32`
-//! per group: a group run follows the first camera whose group is the next one stored.
+//! Each camera's pose block comes in the order the point first sees the camera, followed by the
+//! blocks of the intrinsic groups the point first sees through that camera's rows before it first
+//! sees another camera; fixed blocks have no run. The camera runs follow from the point's unique
+//! cameras, so a calibrated index stores nothing. A self-calibrating one stores each point's free
+//! groups in first-sighting order, one `u32` per group. When rows name cameras, a group run
+//! follows the first camera whose group is the next one stored. When rows name views, a camera
+//! can be seen through several groups, so each stored group also stores the incidence slot of
+//! the camera it follows.
 
 use crate::kernel::multi_view::MultiViewBundleAdjustmentError;
 use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::sparse::workspace::RowGroups;
 
 /// The free intrinsic groups each point's cross rows run over; empty for calibrated cameras.
 #[derive(Default)]
 pub(in crate::kernel::multi_view::sparse) struct GroupRuns {
-    /// The intrinsic group of each camera.
+    /// The intrinsic group of each camera; empty when rows name views.
     camera_groups: Vec<usize>,
     /// Where each point's groups start in `groups`.
     offsets: Vec<usize>,
     /// Each point's free groups, in the order it first sees them.
     groups: Vec<u32>,
+    /// When rows name views, the incidence slot of `point_pose_offsets` of the camera each stored
+    /// group follows; empty when rows name cameras.
+    attachments: Vec<u32>,
 }
 
 impl GroupRuns {
-    /// The group runs of `model`'s free points, whose cameras belong to `camera_to_group`;
+    /// The group runs of `model`'s free points, whose rows see through the groups of `row_groups`
+    /// and whose unique cameras `point_pose_offsets` counts per point in first-sighting order;
     /// groups without free coordinates in `intrinsic_dimensions` have no run.
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         model: ObservationModel<'_>,
-        camera_to_group: &[usize],
+        row_groups: RowGroups<'_>,
+        point_pose_offsets: &[usize],
         intrinsic_dimensions: &[usize],
         fixed_points: &[bool],
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
+        let views = matches!(row_groups, RowGroups::PerView { .. });
         let point_count = model.offsets().len().saturating_sub(1);
         let mut offsets = Vec::with_capacity(point_count + 1);
         let mut groups = Vec::new();
+        let mut attachments = Vec::new();
         let mut marks = vec![false; intrinsic_dimensions.len()];
+        // The cameras the current point has seen, when rows name views.
+        let mut seen_cameras = Vec::new();
+        let mut camera_marks = Vec::new();
         offsets.push(0);
+        let overflow = |_| MultiViewBundleAdjustmentError::CameraCapacityOverflow;
         for point in 0..point_count {
             let start = groups.len();
             if fixed_points.is_empty() || !fixed_points[point] {
                 for observation in model.offsets()[point]..model.offsets()[point + 1] {
-                    let group = camera_to_group[model.camera(observation)];
+                    if views {
+                        let camera = model.camera(observation);
+                        if camera >= camera_marks.len() {
+                            camera_marks.resize(camera + 1, false);
+                        }
+                        if !camera_marks[camera] {
+                            camera_marks[camera] = true;
+                            seen_cameras.push(camera);
+                        }
+                    }
+                    let group = model
+                        .observation_group(observation)
+                        .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
                     if intrinsic_dimensions[group] > 0 && !marks[group] {
                         marks[group] = true;
-                        groups.push(
-                            u32::try_from(group).map_err(|_| {
-                                MultiViewBundleAdjustmentError::CameraCapacityOverflow
-                            })?,
-                        );
+                        groups.push(u32::try_from(group).map_err(overflow)?);
+                        if views {
+                            let slot = point_pose_offsets[point] + seen_cameras.len() - 1;
+                            attachments.push(u32::try_from(slot).map_err(overflow)?);
+                        }
                     }
+                }
+                if views
+                    && seen_cameras.len()
+                        != point_pose_offsets[point + 1] - point_pose_offsets[point]
+                {
+                    return Err(MultiViewBundleAdjustmentError::InvalidTrackOffsets);
                 }
             }
             for &group in &groups[start..] {
                 marks[group as usize] = false;
             }
+            for &camera in &seen_cameras {
+                camera_marks[camera] = false;
+            }
+            seen_cameras.clear();
             offsets.push(groups.len());
         }
         Ok(Self {
-            camera_groups: camera_to_group.to_vec(),
+            camera_groups: match row_groups {
+                RowGroups::PerCamera(camera_to_group) => camera_to_group.to_vec(),
+                RowGroups::PerView { .. } => Vec::new(),
+            },
             offsets,
             groups,
+            attachments,
         })
     }
 
@@ -84,13 +125,14 @@ impl GroupRuns {
             camera_groups,
             offsets,
             groups,
+            attachments: Vec::new(),
         }
     }
 
     pub(in crate::kernel::multi_view::sparse) fn capacity_bytes(&self) -> usize {
         self.camera_groups.capacity() * std::mem::size_of::<usize>()
             + self.offsets.capacity() * std::mem::size_of::<usize>()
-            + self.groups.capacity() * std::mem::size_of::<u32>()
+            + (self.groups.capacity() + self.attachments.capacity()) * std::mem::size_of::<u32>()
     }
 
     /// The runs of every point, over the pose blocks in `camera_offsets` and
@@ -114,6 +156,7 @@ impl GroupRuns {
             intrinsic_dimensions,
             group_offsets: &self.offsets,
             groups: &self.groups,
+            attachments: &self.attachments,
         }
     }
 }
@@ -139,13 +182,35 @@ pub(in crate::kernel::multi_view::sparse) struct BlockRuns<'a> {
     intrinsic_dimensions: &'a [usize],
     group_offsets: &'a [usize],
     groups: &'a [u32],
+    attachments: &'a [u32],
 }
 
 impl BlockRuns<'_> {
+    /// Return whether rows name views, whose groups [`Self::for_each_with`] visits with `VIEWS`.
+    #[inline(always)]
+    pub(in crate::kernel::multi_view::sparse) fn names_views(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+
     /// Call `visit` with each run of `point`'s cross rows, in row order. A fixed point caches
     /// no row, so callers skip points whose cross-row range is empty.
     #[inline(always)]
     pub(in crate::kernel::multi_view::sparse) fn for_each(
+        &self,
+        point: usize,
+        visit: impl FnMut(BlockRun),
+    ) {
+        if self.names_views() {
+            self.for_each_with::<true>(point, visit);
+        } else {
+            self.for_each_with::<false>(point, visit);
+        }
+    }
+
+    /// [`Self::for_each`] where rows name views (`VIEWS`, [`Self::names_views`]) or cameras: a
+    /// caller that picks `VIEWS` once keeps the camera loop free of view work.
+    #[inline(always)]
+    pub(in crate::kernel::multi_view::sparse) fn for_each_with<const VIEWS: bool>(
         &self,
         point: usize,
         mut visit: impl FnMut(BlockRun),
@@ -155,10 +220,37 @@ impl BlockRuns<'_> {
             _ => (0, 0),
         };
         let camera_count = self.camera_offsets.len();
-        for &camera in
-            &self.point_poses[self.point_pose_offsets[point]..self.point_pose_offsets[point + 1]]
-        {
-            let camera = camera as usize;
+        let slots = self.point_pose_offsets[point]..self.point_pose_offsets[point + 1];
+        if !VIEWS {
+            // Rows name cameras: a stored group follows the first camera whose group it is.
+            for &camera in &self.point_poses[slots] {
+                let camera = camera as usize;
+                let dimension = self.camera_dimensions[camera];
+                if dimension > 0 {
+                    visit(BlockRun {
+                        block: camera,
+                        offset: self.camera_offsets[camera],
+                        dimension,
+                    });
+                }
+                if next_group < groups_end
+                    && self.groups[next_group] as usize == self.camera_groups[camera]
+                {
+                    let group = self.camera_groups[camera];
+                    visit(BlockRun {
+                        block: camera_count + group,
+                        offset: self.intrinsic_offsets[group],
+                        dimension: self.intrinsic_dimensions[group],
+                    });
+                    next_group += 1;
+                }
+            }
+            return;
+        }
+        // Rows name views: a camera can be seen through several groups, each following the
+        // incidence slot its attachment names.
+        for slot in slots {
+            let camera = self.point_poses[slot] as usize;
             let dimension = self.camera_dimensions[camera];
             if dimension > 0 {
                 visit(BlockRun {
@@ -167,10 +259,8 @@ impl BlockRuns<'_> {
                     dimension,
                 });
             }
-            if next_group < groups_end
-                && self.groups[next_group] as usize == self.camera_groups[camera]
-            {
-                let group = self.camera_groups[camera];
+            while next_group < groups_end && self.attachments[next_group] as usize == slot {
+                let group = self.groups[next_group] as usize;
                 visit(BlockRun {
                     block: camera_count + group,
                     offset: self.intrinsic_offsets[group],

@@ -277,7 +277,7 @@ fn accumulate_observation<
 
     let pose_dimension = layout.pose_dimensions[camera];
     let intrinsic = model
-        .intrinsic_group(camera)
+        .observation_group(observation)
         .and_then(|group| layout.intrinsic(group));
     if pose_dimension == 0 && intrinsic.is_none() {
         return Some(());

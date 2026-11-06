@@ -38,7 +38,6 @@ use rayon::prelude::*;
 pub(super) enum ObservationModelIdentity {
     Angular,
     FixedPerspective,
-    FixedPerspectiveIndexed,
     Radial,
 }
 
@@ -221,12 +220,20 @@ fn wide_angle_projection(
         })
 }
 
+/// The view table of a model whose observations name cameras.
+const NO_VIEWS: &[usize] = &[];
+
 /// What every observation of a solve measures, grouped by point, and through which lens.
+///
+/// An observation names its camera, or, when `view_frames` is not empty, its view: the view
+/// selects the lens, and `view_frames` the camera whose pose it is taken from.
 #[derive(Clone, Copy)]
 pub(super) struct ObservationModel<'a> {
     /// Point `j`'s observations are `point_offsets[j]..point_offsets[j + 1]`.
     point_offsets: &'a [usize],
     space: Space<'a>,
+    /// The camera of each view; empty when observations name cameras.
+    view_frames: &'a [usize],
 }
 
 /// The residual space of a model: angles between bearings, or pixels through a lens table.
@@ -239,15 +246,11 @@ enum Space<'a> {
     },
 }
 
-/// The lens table of a pixel space.
+/// The lens table of a pixel space, indexed by the camera or view an observation names.
 #[derive(Clone, Copy)]
 enum Lenses<'a> {
-    /// One fixed camera per pose, or, when `observation_intrinsics` selects one for every
-    /// observation, per entry of that selection.
-    Fixed {
-        cameras: &'a [Camera],
-        observation_intrinsics: Option<&'a [usize]>,
-    },
+    /// One fixed camera per camera, or per view.
+    Fixed { cameras: &'a [Camera] },
     /// One radial lens per pose, or one per group when `camera_to_group` maps every pose to one.
     /// `fixed` is empty, or holds one entry per lens: a `Some` lens is that fixed camera instead,
     /// and its radial value is ignored.
@@ -266,11 +269,11 @@ impl<'a> From<MultiViewMeasurements<'a>> for ObservationModel<'a> {
 
 impl<'a> ObservationModel<'a> {
     pub const fn calibrated(measurements: MultiViewMeasurements<'a>) -> Self {
-        let (point_offsets, space) = match measurements {
+        let (point_offsets, space, view_frames) = match measurements {
             MultiViewMeasurements::Angular {
                 observations,
                 point_offsets,
-            } => (point_offsets, Space::Angular(observations)),
+            } => (point_offsets, Space::Angular(observations), NO_VIEWS),
             MultiViewMeasurements::FixedPerspective {
                 observations,
                 point_offsets,
@@ -279,31 +282,28 @@ impl<'a> ObservationModel<'a> {
                 point_offsets,
                 Space::Pixel {
                     observations,
-                    lenses: Lenses::Fixed {
-                        cameras,
-                        observation_intrinsics: None,
-                    },
+                    lenses: Lenses::Fixed { cameras },
                 },
+                NO_VIEWS,
             ),
-            MultiViewMeasurements::FixedPerspectiveIndexed {
+            MultiViewMeasurements::FixedPerspectiveViews {
                 observations,
                 point_offsets,
                 cameras,
-                observation_intrinsics,
+                view_poses,
             } => (
                 point_offsets,
                 Space::Pixel {
                     observations,
-                    lenses: Lenses::Fixed {
-                        cameras,
-                        observation_intrinsics: Some(observation_intrinsics),
-                    },
+                    lenses: Lenses::Fixed { cameras },
                 },
+                view_poses,
             ),
         };
         Self {
             point_offsets,
             space,
+            view_frames,
         }
     }
 
@@ -322,6 +322,7 @@ impl<'a> ObservationModel<'a> {
                     fixed: &[],
                 },
             },
+            view_frames: &[],
         }
     }
 
@@ -341,7 +342,15 @@ impl<'a> ObservationModel<'a> {
                     fixed: &[],
                 },
             },
+            view_frames: &[],
         }
+    }
+
+    /// This model with observations that name views, each taken from camera `view_frames[view]`
+    /// and seen through the lens or group of its view; empty when they name cameras.
+    pub const fn with_view_frames(mut self, view_frames: &'a [usize]) -> Self {
+        self.view_frames = view_frames;
+        self
     }
 
     /// The radial model with the lenses that `fixed` names seen through their fixed camera:
@@ -362,28 +371,9 @@ impl<'a> ObservationModel<'a> {
         match self.space {
             Space::Angular(_) => ObservationModelIdentity::Angular,
             Space::Pixel { lenses, .. } => match lenses {
-                Lenses::Fixed {
-                    observation_intrinsics: Some(_),
-                    ..
-                } => ObservationModelIdentity::FixedPerspectiveIndexed,
                 Lenses::Fixed { .. } => ObservationModelIdentity::FixedPerspective,
                 Lenses::Radial { .. } => ObservationModelIdentity::Radial,
             },
-        }
-    }
-
-    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
-    pub const fn observation_intrinsics(self) -> Option<&'a [usize]> {
-        match self.space {
-            Space::Pixel {
-                lenses:
-                    Lenses::Fixed {
-                        observation_intrinsics,
-                        ..
-                    },
-                ..
-            } => observation_intrinsics,
-            _ => None,
         }
     }
 
@@ -400,16 +390,7 @@ impl<'a> ObservationModel<'a> {
         };
         let camera = observations[observation].camera;
         match lenses {
-            Lenses::Fixed {
-                cameras,
-                observation_intrinsics,
-            } => {
-                let index = match observation_intrinsics {
-                    Some(selectors) => *selectors.get(observation)?,
-                    None => camera,
-                };
-                cameras.get(index).map(Lens::Fixed)
-            }
+            Lenses::Fixed { cameras } => cameras.get(camera).map(Lens::Fixed),
             Lenses::Radial {
                 groups,
                 camera_to_group,
@@ -512,8 +493,21 @@ impl<'a> ObservationModel<'a> {
         }
     }
 
+    /// The camera whose pose `observation` is taken from: the camera it names, or its view's.
+    /// A view outside the table gives `usize::MAX`, which validation rejects.
     #[inline(always)]
     pub fn camera(self, observation: usize) -> usize {
+        let named = self.named(observation);
+        if self.view_frames.is_empty() {
+            named
+        } else {
+            self.view_frames.get(named).copied().unwrap_or(usize::MAX)
+        }
+    }
+
+    /// The camera or view `observation` names.
+    #[inline(always)]
+    fn named(self, observation: usize) -> usize {
         match self.space {
             Space::Angular(observations) => observations[observation].camera,
             Space::Pixel { observations, .. } => observations[observation].camera,
@@ -602,18 +596,20 @@ impl<'a> ObservationModel<'a> {
         }
     }
 
-    /// Index of the intrinsic block used by `camera`.
-    pub const fn intrinsic_group(self, camera: usize) -> Option<usize> {
+    /// Index of the intrinsic block `observation` is seen through: the group of the camera or
+    /// view it names; `None` without radial lenses.
+    #[inline(always)]
+    pub fn observation_group(self, observation: usize) -> Option<usize> {
         match self.space {
             Space::Pixel {
+                observations,
                 lenses: Lenses::Radial {
                     camera_to_group, ..
                 },
-                ..
-            } => Some(match camera_to_group {
-                Some(camera_to_group) => camera_to_group[camera],
-                None => camera,
-            }),
+            } => {
+                let named = observations[observation].camera;
+                Some(camera_to_group.map_or(named, |camera_to_group| camera_to_group[named]))
+            }
             _ => None,
         }
     }
@@ -681,25 +677,19 @@ impl<'a> ObservationModel<'a> {
         {
             return Err(MultiViewBundleAdjustmentError::InvalidTrackOffsets);
         }
+        // Lenses and groups belong to the cameras observations name, or to their views.
+        let named_count = if self.view_frames.is_empty() {
+            camera_count
+        } else {
+            self.view_frames.len()
+        };
         if let Space::Pixel { lenses, .. } = self.space {
             match lenses {
-                Lenses::Fixed {
-                    observation_intrinsics: Some(selectors),
-                    ..
-                } => {
-                    if selectors.len() != self.observation_count() {
-                        return Err(
-                            MultiViewBundleAdjustmentError::ObservationIntrinsicCountMismatch {
-                                expected: self.observation_count(),
-                                actual: selectors.len(),
-                            },
-                        );
-                    }
-                }
-                Lenses::Fixed { cameras, .. } => {
-                    if cameras.len() != camera_count {
+                Lenses::Fixed { cameras } => {
+                    let expected = named_count;
+                    if cameras.len() != expected {
                         return Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
-                            expected: camera_count,
+                            expected,
                             actual: cameras.len(),
                         });
                     }
@@ -722,17 +712,24 @@ impl<'a> ObservationModel<'a> {
                     };
                     match camera_to_group {
                         Some(camera_to_group) => validate_intrinsic_groups(
-                            camera_count,
+                            named_count,
                             groups.len(),
                             camera_to_group,
                             is_valid,
                         )?,
-                        None => validate_cameras(camera_count, groups.len(), is_valid)?,
+                        None => validate_cameras(named_count, groups.len(), is_valid)?,
                     }
                 }
             }
         }
         for observation in 0..self.observation_count() {
+            let named = self.named(observation);
+            if !self.view_frames.is_empty() && named >= self.view_frames.len() {
+                return Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                    observation,
+                    camera: named,
+                });
+            }
             let camera = self.camera(observation);
             if camera >= camera_count {
                 return Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
@@ -763,27 +760,18 @@ impl<'a> ObservationModel<'a> {
                             observation,
                         });
                     }
-                    // A per-pose table was checked whole above; a fixed table checks the lens
-                    // each observation selects.
-                    if let Lenses::Fixed {
-                        cameras,
-                        observation_intrinsics,
-                    } = lenses
-                    {
-                        let intrinsic = observation_intrinsics
-                            .map_or(camera, |selectors| selectors[observation]);
+                    // A radial table was checked whole above; a fixed table checks the lens
+                    // each observation sees through, which its size check above keeps in range.
+                    if let Lenses::Fixed { .. } = lenses {
                         let Some(lens) = self.lens(observation) else {
-                            return Err(
-                                MultiViewBundleAdjustmentError::InvalidObservationIntrinsic {
-                                    observation,
-                                    intrinsic,
-                                    intrinsic_count: cameras.len(),
-                                },
-                            );
+                            return Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                                observation,
+                                camera: named,
+                            });
                         };
                         if !lens.is_valid() {
                             return Err(MultiViewBundleAdjustmentError::InvalidIntrinsics {
-                                camera: intrinsic,
+                                camera: named,
                             });
                         }
                     }
@@ -800,8 +788,8 @@ impl<'a> ObservationModel<'a> {
                     },
                 );
             }
-            // Rows are independent measurements. Repeated physical poses are
-            // retained; free-point depth is assessed from the summed information.
+            // Rows are independent measurements: repeated poses are kept, and the summed
+            // information decides a free point's depth.
         }
         Ok(())
     }
@@ -1282,10 +1270,6 @@ mod tests {
             assert_eq!(measurements.point_offsets(), point_offsets);
             for (observation, expected_camera) in expected_cameras.into_iter().enumerate() {
                 assert_eq!(model.camera(observation), expected_camera);
-                assert_eq!(
-                    measurements.observation_camera(observation),
-                    expected_camera
-                );
             }
         }
     }
@@ -1336,8 +1320,8 @@ mod tests {
             &camera_to_group,
         );
 
-        assert_eq!(radial.intrinsic_group(1), Some(1));
-        assert_eq!(grouped.intrinsic_group(1), Some(0));
+        assert_eq!(radial.observation_group(0), Some(1));
+        assert_eq!(grouped.observation_group(0), Some(0));
         assert_eq!(grouped.intrinsic_value(0), Some(cameras[0]));
         assert_eq!(grouped.intrinsic_group_count(), 2);
         assert_eq!(grouped.observation_bearing(0), Some([0.0, 0.0, 1.0]));
@@ -1400,54 +1384,69 @@ mod tests {
     }
 
     #[test]
-    fn indexed_fixed_models_select_calibration_without_duplicating_pose() {
+    fn views_select_their_lens_and_ride_on_their_pose() {
         let cameras = [
             Camera::try_pinhole(500.0, 510.0, 10.0, 20.0).unwrap(),
             Camera::try_pinhole(730.0, 680.0, 30.0, 40.0).unwrap(),
         ];
-        let observations = [PixelObservation::new(0, [0.0; 2]); 2];
-        let selectors = [0, 1];
-        let model = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveIndexed {
+        // Two views of pose 0, one observation each.
+        let observations = [
+            PixelObservation::new(0, [0.0; 2]),
+            PixelObservation::new(1, [0.0; 2]),
+        ];
+        let model = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveViews {
             observations: &observations,
             point_offsets: &[0, 2],
             cameras: &cameras,
-            observation_intrinsics: &selectors,
+            view_poses: &[0, 0],
         });
-        assert_eq!(
-            model.identity(),
-            ObservationModelIdentity::FixedPerspectiveIndexed
-        );
+        assert_eq!(model.identity(), ObservationModelIdentity::FixedPerspective);
         assert!(model.validate_with_fixed_points(1, 1, &[true]).is_ok());
+        assert_eq!((model.camera(0), model.camera(1)), (0, 0));
         let point = [0.2, 0.1, 1.0];
         let first = model.project(0, &point).unwrap().residual;
         let second = model.project(1, &point).unwrap().residual;
         assert!((first[0] - 110.0).abs() < 1.0e-12 && (first[1] - 71.0).abs() < 1.0e-12);
         assert!((second[0] - 176.0).abs() < 1.0e-12 && (second[1] - 108.0).abs() < 1.0e-12);
-        let missing = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveIndexed {
+        let missing_lens = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveViews {
             observations: &observations,
             point_offsets: &[0, 2],
-            cameras: &cameras,
-            observation_intrinsics: &[0],
+            cameras: &cameras[..1],
+            view_poses: &[0, 0],
         });
         assert!(matches!(
-            missing.validate_with_fixed_points(1, 1, &[true]),
-            Err(MultiViewBundleAdjustmentError::ObservationIntrinsicCountMismatch { .. })
+            missing_lens.validate_with_fixed_points(1, 1, &[true]),
+            Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
+                expected: 2,
+                actual: 1
+            })
         ));
-        let invalid = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveIndexed {
+        let outside = [observations[0], PixelObservation::new(2, [0.0; 2])];
+        let missing_view = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveViews {
+            observations: &outside,
+            point_offsets: &[0, 2],
+            cameras: &cameras,
+            view_poses: &[0, 0],
+        });
+        assert!(matches!(
+            missing_view.validate_with_fixed_points(1, 1, &[true]),
+            Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                observation: 1,
+                camera: 2
+            })
+        ));
+        let missing_pose = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveViews {
             observations: &observations,
             point_offsets: &[0, 2],
             cameras: &cameras,
-            observation_intrinsics: &[0, 2],
+            view_poses: &[0, 1],
         });
         assert!(matches!(
-            invalid.validate_with_fixed_points(1, 1, &[true]),
-            Err(
-                MultiViewBundleAdjustmentError::InvalidObservationIntrinsic {
-                    observation: 1,
-                    intrinsic: 2,
-                    ..
-                }
-            )
+            missing_pose.validate_with_fixed_points(1, 1, &[true]),
+            Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                observation: 1,
+                camera: 1
+            })
         ));
     }
 
@@ -2028,7 +2027,7 @@ mod tests {
             &groups,
             &camera_to_group,
         );
-        assert_eq!(grouped.intrinsic_group(2), Some(1));
+        assert_eq!(grouped.observation_group(0), Some(1));
         for model in [per_camera, grouped] {
             assert_projection_bits_equal(model.project(0, &point).unwrap(), expected_projection);
             let (projection, intrinsics) = model.linearize(0, &point).unwrap();

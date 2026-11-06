@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Gauge, fixed-block, and intrinsic-group layout policy.
+//! The signature a sparse workspace checks each solve against, and the coordinate layout of its
+//! reduced system.
 
 use super::super::super::BundleAdjustmentBlock;
 use crate::kernel::multi_view::schur::VariableLayout;
@@ -9,8 +10,9 @@ use crate::kernel::multi_view::{
     CameraPoseVariables, FixedVariableBlocks, MultiViewBundleAdjustmentError, ScaleGauge,
 };
 
-/// Physical-pose incidence for elimination caches, independent of the
-/// exposure CSR used for residual values. Stored only when rows repeat poses.
+/// The distinct poses each point's track observes, in first-observation order, which the
+/// elimination caches index; the observation rows keep one row per observation. Stored only when
+/// a track observes a pose more than once, as rows that name views of one pose do.
 struct PointPoseIncidence {
     offsets: Vec<usize>,
     poses: Vec<u32>,
@@ -22,7 +24,6 @@ pub(in crate::kernel::multi_view::sparse) struct SparseProblemSignature {
     observation_cameras: Vec<u32>,
     point_offsets: Vec<usize>,
     point_pose_incidence: Option<PointPoseIncidence>,
-    observation_intrinsics: Option<Vec<usize>>,
     gauge: ScaleGauge,
     pose_variables: CameraPoseVariables,
     fixed_camera_poses: Vec<bool>,
@@ -56,7 +57,6 @@ impl SparseProblemSignature {
             observation_cameras,
             point_offsets: point_offsets.to_vec(),
             point_pose_incidence,
-            observation_intrinsics: None,
             gauge,
             pose_variables,
             fixed_camera_poses: canonical_pose_mask(fixed.camera_poses, camera_count),
@@ -82,21 +82,6 @@ impl SparseProblemSignature {
         self.fixed_camera_poses = canonical_mask(fixed.camera_poses, self.camera_count);
         self.explicit_pose_masks = true;
         self
-    }
-
-    pub(in crate::kernel::multi_view::sparse) fn with_observation_intrinsics(
-        mut self,
-        selectors: Option<&[usize]>,
-    ) -> Self {
-        self.observation_intrinsics = selectors.map(ToOwned::to_owned);
-        self
-    }
-
-    pub(in crate::kernel::multi_view::sparse) fn observation_intrinsics_match(
-        &self,
-        selectors: Option<&[usize]>,
-    ) -> bool {
-        self.observation_intrinsics.as_deref() == selectors
     }
 
     pub(in crate::kernel::multi_view::sparse) fn point_pose_offsets(&self) -> &[usize] {
@@ -186,21 +171,65 @@ impl SparseProblemSignature {
     }
 }
 
+/// The intrinsic grouping of a self-calibrating topology.
+///
+/// Rows name cameras, each seen through its group, or views ([`SelfCalibratingMeasurements::
+/// with_view_poses`](crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements::with_view_poses)),
+/// each seen through its own group from its camera: then `camera_to_group` holds one group per
+/// view, and a camera can couple with several groups.
 pub(in crate::kernel::multi_view::sparse) struct SelfCalibrationSignature {
     intrinsic_group_count: usize,
     camera_to_group: Vec<usize>,
     intrinsic_dimensions: Vec<usize>,
+    /// The view each row names, when rows name views; empty when they name cameras.
+    observation_views: Vec<u32>,
+    /// The `(camera, group)` pairs rows see through, ascending: every camera with its group when
+    /// rows name cameras, else the distinct pairs of the rows.
+    camera_group_pairs: Vec<(usize, usize)>,
 }
 
 impl SelfCalibrationSignature {
+    /// The grouping of `camera_count` cameras into `intrinsic_group_count` groups by
+    /// `camera_to_group`, one entry per camera, or per view of `view_poses` when the rows of
+    /// `observations` name views.
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         camera_count: usize,
         intrinsic_group_count: usize,
         camera_to_group: &[usize],
+        observations: &[crate::kernel::multi_view::PixelObservation],
+        view_poses: &[usize],
         fixed: FixedVariableBlocks<'_>,
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
         let fixed_intrinsics = fixed.intrinsics;
-        validate_group_topology(camera_count, intrinsic_group_count, camera_to_group)?;
+        let named_count = if view_poses.is_empty() {
+            camera_count
+        } else {
+            view_poses.len()
+        };
+        validate_group_topology(named_count, intrinsic_group_count, camera_to_group)?;
+        let (observation_views, camera_group_pairs) = if view_poses.is_empty() {
+            let pairs = camera_to_group.iter().copied().enumerate().collect();
+            (Vec::new(), pairs)
+        } else {
+            let mut views = Vec::with_capacity(observations.len());
+            let mut pairs = std::collections::BTreeSet::new();
+            for (index, observation) in observations.iter().enumerate() {
+                let view = observation.camera;
+                let camera = view_poses
+                    .get(view)
+                    .copied()
+                    .filter(|&camera| camera < camera_count);
+                let (Some(camera), Ok(named)) = (camera, u32::try_from(view)) else {
+                    return Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                        observation: index,
+                        camera: view,
+                    });
+                };
+                views.push(named);
+                pairs.insert((camera, camera_to_group[view]));
+            }
+            (views, pairs.into_iter().collect())
+        };
         if !fixed_intrinsics.is_empty() && fixed_intrinsics.len() != intrinsic_group_count {
             return Err(MultiViewBundleAdjustmentError::FixedBlockCountMismatch {
                 block: BundleAdjustmentBlock::RadialIntrinsics,
@@ -221,16 +250,32 @@ impl SelfCalibrationSignature {
             intrinsic_group_count,
             camera_to_group: camera_to_group.to_owned(),
             intrinsic_dimensions: intrinsic_dimensions(fixed, intrinsic_group_count),
+            observation_views,
+            camera_group_pairs,
         })
     }
 
+    /// Whether this grouping is the one of `camera_to_group` and `fixed`, with rows that name the
+    /// views `observations` names when `views` holds, else cameras.
     pub(in crate::kernel::multi_view::sparse) fn matches(
         &self,
         intrinsic_group_count: usize,
         camera_to_group: &[usize],
+        observations: &[crate::kernel::multi_view::PixelObservation],
+        views: bool,
         fixed: FixedVariableBlocks<'_>,
     ) -> bool {
-        self.intrinsic_group_count == intrinsic_group_count
+        let views_match = if views {
+            self.observation_views.len() == observations.len()
+                && observations
+                    .iter()
+                    .zip(&self.observation_views)
+                    .all(|(observation, &view)| observation.camera == view as usize)
+        } else {
+            self.observation_views.is_empty()
+        };
+        views_match
+            && self.intrinsic_group_count == intrinsic_group_count
             && self.camera_to_group == camera_to_group
             && (fixed.intrinsics.is_empty() || fixed.intrinsics.len() == intrinsic_group_count)
             && (fixed.intrinsic_dimensions.is_empty()
@@ -246,9 +291,34 @@ impl SelfCalibrationSignature {
         self.intrinsic_group_count
     }
 
-    pub(in crate::kernel::multi_view::sparse) fn camera_to_group(&self) -> &[usize] {
-        &self.camera_to_group
+    /// The `(camera, group)` pairs rows see through, ascending.
+    pub(in crate::kernel::multi_view::sparse) fn camera_group_pairs(&self) -> &[(usize, usize)] {
+        &self.camera_group_pairs
     }
+
+    /// The groups of the rows: each camera's, or, when rows name views, each row's.
+    pub(in crate::kernel::multi_view::sparse) fn row_groups(&self) -> RowGroups<'_> {
+        if self.observation_views.is_empty() {
+            RowGroups::PerCamera(&self.camera_to_group)
+        } else {
+            RowGroups::PerView {
+                observation_views: &self.observation_views,
+                view_groups: &self.camera_to_group,
+            }
+        }
+    }
+}
+
+/// How the rows of a self-calibrating topology find their intrinsic group.
+#[derive(Clone, Copy)]
+pub(in crate::kernel::multi_view::sparse) enum RowGroups<'a> {
+    /// Each row sees through its camera's group.
+    PerCamera(&'a [usize]),
+    /// Each row sees through the group of the view it names.
+    PerView {
+        observation_views: &'a [u32],
+        view_groups: &'a [usize],
+    },
 }
 
 pub(in crate::kernel::multi_view::sparse) struct ReducedLayout {
@@ -307,8 +377,8 @@ impl ReducedLayout {
         self.dimension
     }
 
-    /// The reduced system's blocks, one pose block per camera then one block per free intrinsic
-    /// group, each camera with the pose chart `signature` gives it.
+    /// The reduced system's blocks: one pose block per camera, with the pose chart `signature`
+    /// gives it, then the intrinsic-group blocks.
     pub(in crate::kernel::multi_view::sparse) fn variable_layout<'a>(
         &'a self,
         signature: &'a SparseProblemSignature,
@@ -515,7 +585,8 @@ fn unique_point_poses(
             if !*mark {
                 *mark = true;
                 touched.push(camera);
-                // First encounter order matches ActiveParameterTracker's rows.
+                // First-observation order, in which the point linearization registers its
+                // cross rows.
                 incidence.poses.push(pose);
             }
         }
@@ -546,8 +617,5 @@ mod shared_incidence_tests {
         assert_eq!(signature.observation_cameras(), &[2, 0, 2, 1, 1, 1]);
         assert_eq!(signature.point_pose_offsets(), &[0, 3, 4]);
         assert_eq!(signature.point_poses(), &[2, 0, 1, 1]);
-        let signature = signature.with_observation_intrinsics(Some(&[0, 1, 2, 3, 4, 5]));
-        assert!(signature.observation_intrinsics_match(Some(&[0, 1, 2, 3, 4, 5])));
-        assert!(!signature.observation_intrinsics_match(Some(&[2, 1, 0, 3, 4, 5])));
     }
 }

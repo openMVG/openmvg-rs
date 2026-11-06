@@ -144,7 +144,7 @@ fn problem(scene: &Scene, lens: Lens, sigma: f64) -> BundleProblem {
                 Vector2::zeros()
             };
             let pixel = Point2::new(pixel.x, pixel.y) + offset;
-            observations.push(BundleObservation::try_new(camera, group, point, pixel).unwrap());
+            observations.push(BundleObservation::try_new(camera, point, pixel).unwrap());
         }
     }
     let (variables, certification) = match lens {
@@ -177,7 +177,9 @@ fn problem(scene: &Scene, lens: Lens, sigma: f64) -> BundleProblem {
     let points = (scene.points.iter().zip(&scene.fixed_points))
         .map(|(point, &fixed)| BundlePoint::try_new(*point).unwrap().with_fixed(fixed))
         .collect();
-    BundleProblem::builder(poses, intrinsics, points, observations)
+    // One view per camera, through the camera's group.
+    let views = views(scene.poses.len(), |camera| scene.camera_group[camera]);
+    BundleProblem::builder(poses, intrinsics, views, points, observations)
         .with_gauge(Gauge::Free)
         .build()
         .unwrap()

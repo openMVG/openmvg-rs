@@ -10,7 +10,7 @@
 use nalgebra::{Matrix2x3, Matrix3, Point2, Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    ConvergenceReason, Gauge, IntrinsicVariables, LinearSolver, NativeBundleAdjuster,
+    BundleView, ConvergenceReason, Gauge, IntrinsicVariables, LinearSolver, NativeBundleAdjuster,
     Observability, PoseVariables, ResidualScale, ResidualSpace, RobustLoss, Solution,
     SolutionError, SolveConfig, SolveError, SolveStatus,
 };
@@ -163,7 +163,7 @@ fn observations(
         .enumerate()
         .flat_map(|(point_id, point)| {
             poses.iter().enumerate().map(move |(pose_id, pose)| {
-                BundleObservation::try_new(pose_id, 0, point_id, calibration.project(pose, point))
+                BundleObservation::try_new(pose_id, point_id, calibration.project(pose, point))
                     .unwrap()
             })
         })
@@ -183,8 +183,16 @@ fn noisy_observations(
         .map(|(index, row)| {
             let i = index as f64;
             let noise = amplitude * Vector2::new((1.7 * i).sin(), (2.3 * i).cos());
-            BundleObservation::try_new(row.pose(), 0, row.point(), row.pixel() + noise).unwrap()
+            BundleObservation::try_new(row.view(), row.point(), row.pixel() + noise).unwrap()
         })
+        .collect()
+}
+
+/// One view per pose, each through intrinsic `intrinsic(pose)`: view `pose` is taken from pose
+/// `pose`.
+fn views_per_pose(count: usize, intrinsic: impl Fn(usize) -> usize) -> Vec<BundleView> {
+    (0..count)
+        .map(|pose| BundleView::new(pose, intrinsic(pose)))
         .collect()
 }
 
@@ -200,6 +208,7 @@ fn problem(
     gauge: Gauge,
 ) -> BundleProblem {
     assert_eq!(poses.len(), masks.len());
+    let views = views_per_pose(poses.len(), |_| 0);
     BundleProblem::builder(
         poses
             .into_iter()
@@ -215,6 +224,7 @@ fn problem(
             )
             .unwrap(),
         ],
+        views,
         points
             .into_iter()
             .map(|point| {
@@ -268,7 +278,7 @@ fn solve_with_linear_solver(
         .observations()
         .iter()
         .map(|observation| {
-            let pose = &solution.poses()[observation.pose()];
+            let pose = &solution.poses()[problem.views()[observation.view()].pose()];
             let point = &solution.points()[observation.point()];
             match problem.residual_space() {
                 ResidualSpace::Pixels => {
@@ -474,7 +484,6 @@ fn fixed_world_controls_allow_single_view_and_unused_inventory() {
             let view = point / 6;
             BundleObservation::try_new(
                 view,
-                0,
                 point,
                 Calibration::PINHOLE.project(&truth[view], position),
             )
@@ -735,6 +744,7 @@ fn angular_controls_support_mixed_pose_masks() {
     let input = BundleProblem::builder(
         pixels.poses().to_vec(),
         pixels.intrinsics().to_vec(),
+        pixels.views().to_vec(),
         pixels.points().to_vec(),
         pixels.observations().to_vec(),
     )
@@ -787,6 +797,7 @@ fn insufficient_world_controls_do_not_certify_hidden_anchor() {
     let input = BundleProblem::builder(
         unconstrained.poses().to_vec(),
         unconstrained.intrinsics().to_vec(),
+        unconstrained.views().to_vec(),
         fixed,
         unconstrained.observations().to_vec(),
     )
@@ -840,6 +851,7 @@ fn inactive_survey_inventory_preserves_extreme_values_and_active_solution() {
     let input = BundleProblem::builder(
         poses,
         plain.intrinsics().to_vec(),
+        plain.views().to_vec(),
         points,
         plain.observations().to_vec(),
     )
@@ -905,6 +917,7 @@ fn unused_variable_intrinsics_do_not_change_a_two_view_solve() {
     let input = BundleProblem::builder(
         plain.poses().to_vec(),
         intrinsics,
+        plain.views().to_vec(),
         plain.points().to_vec(),
         plain.observations().to_vec(),
     )
@@ -1074,9 +1087,9 @@ fn shared_physical_poses_use_each_observations_fixed_lens_and_keep_distinct_pose
                     .into_iter()
                     .enumerate()
                     .map(move |(intrinsic, calibration)| {
+                        // View `2 * pose + intrinsic` is pose `pose` seen through `intrinsic`.
                         BundleObservation::try_new(
-                            pose,
-                            intrinsic,
+                            2 * pose + intrinsic,
                             point,
                             calibration.project(physical, position),
                         )
@@ -1110,6 +1123,9 @@ fn shared_physical_poses_use_each_observations_fixed_lens_and_keep_distinct_pose
         );
     }
     let translation = PoseVariables::FIXED.with_translation(true);
+    let views: Vec<_> = (0..truth.len())
+        .flat_map(|pose| (0..calibrations.len()).map(move |lens| BundleView::new(pose, lens)))
+        .collect();
     let input = BundleProblem::builder(
         initial
             .iter()
@@ -1138,6 +1154,7 @@ fn shared_physical_poses_use_each_observations_fixed_lens_and_keep_distinct_pose
                 .unwrap()
             })
             .collect(),
+        views.clone(),
         points
             .iter()
             .map(|position| BundlePoint::try_new(*position).unwrap().with_fixed(true))
@@ -1177,7 +1194,8 @@ fn shared_physical_poses_use_each_observations_fixed_lens_and_keep_distinct_pose
         observations
             .iter()
             .map(|row| {
-                (calibrations[row.intrinsic()].project(&poses[row.pose()], &points[row.point()])
+                let view = views[row.view()];
+                (calibrations[view.intrinsic()].project(&poses[view.pose()], &points[row.point()])
                     - row.pixel())
                 .norm_squared()
             })
@@ -1238,7 +1256,7 @@ fn a_rig_mixing_a_fixed_complete_lens_with_a_refined_lens_passes_the_audit() {
         .flat_map(|(point, position)| {
             truth.iter().enumerate().map(move |(pose, camera)| {
                 let pixel = calibrations[group(pose)].project(camera, position);
-                BundleObservation::try_new(pose, group(pose), point, pixel).unwrap()
+                BundleObservation::try_new(pose, point, pixel).unwrap()
             })
         })
         .collect();
@@ -1270,9 +1288,11 @@ fn a_rig_mixing_a_fixed_complete_lens_with_a_refined_lens_passes_the_audit() {
         .map(|(index, (pose, &mask))| BundlePose::new(perturb_pose(pose, mask, index), mask))
         .collect();
     let distance = (truth[1].center() - truth[0].center()).norm();
+    let views = views_per_pose(truth.len(), group);
     let input = BundleProblem::builder(
         poses,
         intrinsics,
+        views.clone(),
         perturb_points(&points)
             .into_iter()
             .map(|point| BundlePoint::try_new(point).unwrap())
@@ -1321,9 +1341,10 @@ fn a_rig_mixing_a_fixed_complete_lens_with_a_refined_lens_passes_the_audit() {
     ];
     let squared: f64 = (observations.iter())
         .map(|row| {
-            let pose = &output.poses()[row.pose()];
+            let view = views[row.view()];
+            let pose = &output.poses()[view.pose()];
             let point = &output.points()[row.point()];
-            (estimated[row.intrinsic()].project(pose, point) - row.pixel()).norm_squared()
+            (estimated[view.intrinsic()].project(pose, point) - row.pixel()).norm_squared()
         })
         .sum();
     let rmse = (squared / observations.len() as f64).sqrt();
@@ -1392,7 +1413,7 @@ impl Rig {
             .flat_map(|(point, position)| {
                 truth.iter().enumerate().map(move |(pose, camera)| {
                     let pixel = lenses[Self::group(pose)].project(camera, position);
-                    BundleObservation::try_new(pose, Self::group(pose), point, pixel).unwrap()
+                    BundleObservation::try_new(pose, point, pixel).unwrap()
                 })
             })
             .collect();
@@ -1445,6 +1466,7 @@ impl Rig {
         BundleProblem::builder(
             poses,
             intrinsics,
+            views_per_pose(self.truth.len(), Self::group),
             perturb_points(&self.points)
                 .into_iter()
                 .map(|point| BundlePoint::try_new(point).unwrap())
@@ -1711,7 +1733,7 @@ fn fixed_wide_angle_pixels_recover_world_geometry_behind_the_image_plane() {
                 {
                     pixel.x += f64::from(width);
                 }
-                observations.push(BundleObservation::try_new(pose, 0, point, pixel).unwrap());
+                observations.push(BundleObservation::try_new(pose, point, pixel).unwrap());
             }
         }
         assert!(points.len() > 120 && behind > observations.len() / 20);
@@ -1733,6 +1755,7 @@ fn fixed_wide_angle_pixels_recover_world_geometry_behind_the_image_plane() {
                 )
                 .unwrap(),
             ],
+            views_per_pose(truth.len(), |_| 0),
             perturb_points(&points)
                 .into_iter()
                 .map(|point| BundlePoint::try_new(point).unwrap())
@@ -1762,7 +1785,7 @@ fn fixed_wide_angle_pixels_recover_world_geometry_behind_the_image_plane() {
         // Independent residuals, the shorter way around the sphere, are the reported ones.
         let squared: f64 = (observations.iter())
             .map(|row| {
-                let pose = &output.poses()[row.pose()];
+                let pose = &output.poses()[input.views()[row.view()].pose()];
                 let point = &output.points()[row.point()];
                 lens.offset(lens.project(pose, point), row.pixel())
                     .norm_squared()
@@ -1791,7 +1814,6 @@ fn repeated_measurements_contribute_to_the_native_least_squares_optimum() {
         .map(|(point, position)| {
             BundleObservation::try_new(
                 0,
-                0,
                 point,
                 calibration.project(&WorldToCameraPose::identity(), position),
             )
@@ -1799,7 +1821,7 @@ fn repeated_measurements_contribute_to_the_native_least_squares_optimum() {
         })
         .collect::<Vec<_>>();
     let repeated =
-        BundleObservation::try_new(0, 0, 0, *rows[0].pixel() + nalgebra::Vector2::new(6.0, 0.0))
+        BundleObservation::try_new(0, 0, *rows[0].pixel() + nalgebra::Vector2::new(6.0, 0.0))
             .unwrap();
     rows.extend([repeated, repeated]);
     assert_eq!(rows[4], rows[5]);
@@ -1878,9 +1900,7 @@ fn inlier_error_leaves_out_observations_beyond_the_robust_scale() {
     // One wrong match, 40 px off its point; three views of that point cannot absorb it.
     let wrong = &observed[0];
     let shifted = wrong.pixel() + nalgebra::Vector2::new(0.0, 40.0);
-    observed[0] =
-        BundleObservation::try_new(wrong.pose(), wrong.intrinsic(), wrong.point(), shifted)
-            .unwrap();
+    observed[0] = BundleObservation::try_new(wrong.view(), wrong.point(), shifted).unwrap();
     let total = observed.len();
     let cauchy = RobustLoss::Cauchy(ResidualScale::Pixels(
         openmvg_core::PixelThreshold::try_new(1.0).unwrap(),
@@ -1899,6 +1919,7 @@ fn inlier_error_leaves_out_observations_beyond_the_robust_scale() {
             )
             .unwrap(),
         ],
+        views_per_pose(truth.len(), |_| 0),
         perturb_points(&points)
             .into_iter()
             .map(|point| BundlePoint::try_new(point).unwrap())
@@ -1956,6 +1977,7 @@ fn the_report_names_the_linear_solver_that_ran() {
             )
             .unwrap(),
         ],
+        views_per_pose(truth.len(), |_| 0),
         perturb_points(&points)
             .into_iter()
             .map(|point| BundlePoint::try_new(point).unwrap())
@@ -2048,6 +2070,7 @@ fn observation_residuals_need_the_problem_the_solution_answers() {
                 )
                 .unwrap(),
             ],
+            views_per_pose(truth.len(), |_| 0),
             perturb_points(&points)
                 .into_iter()
                 .map(|point| BundlePoint::try_new(point).unwrap())
@@ -2091,6 +2114,7 @@ fn every_converged_stop_passes_the_audit() {
         BundleProblem::builder(
             poses,
             vec![intrinsic],
+            views_per_pose(views, |_| 0),
             start
                 .map(|point| BundlePoint::try_new(point).unwrap())
                 .collect(),
@@ -2227,6 +2251,7 @@ fn a_receding_two_view_minimum_does_not_fail_the_solve() {
         let two_view = BundleProblem::builder(
             two_view.poses().to_vec(),
             two_view.intrinsics().to_vec(),
+            two_view.views().to_vec(),
             two_view.points().to_vec(),
             two_view.observations().to_vec(),
         )
@@ -2367,7 +2392,7 @@ fn an_end_that_fits_its_kept_points_worse_than_the_input_is_not_returned() {
         .enumerate()
         .flat_map(|(point, pair)| {
             pair.iter().enumerate().map(move |(pose, &[x, y])| {
-                BundleObservation::try_new(pose, 0, point, Point2::new(x, y)).unwrap()
+                BundleObservation::try_new(pose, point, Point2::new(x, y)).unwrap()
             })
         })
         .collect();
@@ -2382,6 +2407,7 @@ fn an_end_that_fits_its_kept_points_worse_than_the_input_is_not_returned() {
             )
             .unwrap(),
         ],
+        views_per_pose(2, |_| 0),
         points
             .iter()
             .map(|&[x, y, z]| BundlePoint::try_new(Point3::new(x, y, z)).unwrap())
@@ -2459,13 +2485,12 @@ fn self_calibration_keeps_single_view_controls_and_unused_inventory() {
     let mut observations: Vec<_> = (points[..control].iter().enumerate())
         .flat_map(|(point, position)| {
             truth.iter().enumerate().map(move |(pose, camera)| {
-                BundleObservation::try_new(pose, 0, point, lens.project(camera, position)).unwrap()
+                BundleObservation::try_new(pose, point, lens.project(camera, position)).unwrap()
             })
         })
         .collect();
     observations.push(
-        BundleObservation::try_new(2, 0, control, lens.project(&truth[2], &points[control]))
-            .unwrap(),
+        BundleObservation::try_new(2, control, lens.project(&truth[2], &points[control])).unwrap(),
     );
     let start = Camera::BrownConrady(
         BrownConradyCamera::try_new(
@@ -2498,6 +2523,7 @@ fn self_calibration_keeps_single_view_controls_and_unused_inventory() {
             )
             .unwrap(),
         ],
+        views_per_pose(truth.len(), |_| 0),
         bundle_points,
         observations,
     )

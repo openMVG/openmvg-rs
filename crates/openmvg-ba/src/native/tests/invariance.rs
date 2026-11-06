@@ -51,6 +51,7 @@ fn scaled(problem: &BundleProblem, scale: f64) -> BundleProblem {
     BundleProblem::builder(
         poses,
         problem.intrinsics().to_vec(),
+        problem.views().to_vec(),
         points,
         problem.observations().to_vec(),
     )
@@ -75,8 +76,7 @@ fn rough(problem: &BundleProblem) -> BundleProblem {
         .map(|(index, observation)| {
             let outlier = if index % 37 == 0 { 25.0 } else { 0.0 };
             let pixel = observation.pixel() + Vector2::new(uniform() + outlier, uniform());
-            let (pose, point) = (observation.pose(), observation.point());
-            BundleObservation::try_new(pose, observation.intrinsic(), point, pixel).unwrap()
+            BundleObservation::try_new(observation.view(), observation.point(), pixel).unwrap()
         })
         .collect();
     let anchor = problem.poses()[0].pose();
@@ -92,17 +92,25 @@ fn rough(problem: &BundleProblem) -> BundleProblem {
     let mut points = problem.points().to_vec();
     points.push(BundlePoint::try_new(lone).unwrap());
     let camera = problem.intrinsics()[0].intrinsics().camera();
+    let mut views = problem.views().to_vec();
     for pose in [0, poses.len() - 1] {
         let seen = poses[pose].pose().project_to_camera(&lone);
         let pixel = CameraModel::project(camera, &seen.coords).unwrap();
-        observations.push(BundleObservation::try_new(pose, 0, points.len() - 1, pixel).unwrap());
+        let view = view_index(&mut views, pose, 0);
+        observations.push(BundleObservation::try_new(view, points.len() - 1, pixel).unwrap());
     }
     let loss = RobustLoss::Cauchy(ResidualScale::Pixels(PixelThreshold::try_new(2.0).unwrap()));
-    BundleProblem::builder(poses, problem.intrinsics().to_vec(), points, observations)
-        .with_robust_loss(loss)
-        .with_gauge(Gauge::Free)
-        .build()
-        .unwrap()
+    BundleProblem::builder(
+        poses,
+        problem.intrinsics().to_vec(),
+        views,
+        points,
+        observations,
+    )
+    .with_robust_loss(loss)
+    .with_gauge(Gauge::Free)
+    .build()
+    .unwrap()
 }
 
 /// [`mixed_model_fixture`] with only central pixels in the last three cameras, so the group they
@@ -205,6 +213,7 @@ fn anchored_at(problem: &BundleProblem, anchor: usize) -> BundleProblem {
     BundleProblem::builder(
         poses,
         problem.intrinsics().to_vec(),
+        problem.views().to_vec(),
         problem.points().to_vec(),
         problem.observations().to_vec(),
     )

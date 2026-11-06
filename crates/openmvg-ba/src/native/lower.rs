@@ -18,6 +18,10 @@ use openmvg_core::camera::Camera;
 /// the requested scale, the anchor camera first, the observations grouped by point, and the
 /// calibration each observation needs.
 ///
+/// The kernel cameras are the poses, each seen through the one intrinsic block of its observed
+/// views, or, when some observed pose is seen through two or more intrinsic blocks, the problem's
+/// views, each taken from the lowered camera of its pose (`view_frames`).
+///
 /// `O` is what an observation measures: a pixel, or a bearing for angular residuals. The
 /// calibration is either a table of fixed cameras, for pixels with fixed intrinsics, or a table of
 /// radial intrinsic groups, when the solve refines them, with the fixed cameras of the groups the
@@ -31,9 +35,12 @@ pub(super) struct Lowered<O = PixelObservation> {
     pub(super) poses: Vec<RelativePose>,
     pub(super) points: Vec<[f64; 3]>,
     /// Point `j`'s observations are `observations[point_offsets[j]..point_offsets[j + 1]]`, in
-    /// problem order; `observation_source_order` holds each one's problem index.
+    /// problem order. Each observation names its lowered camera, or its problem view when
+    /// `view_frames` is not empty.
     pub(super) observations: Vec<O>,
     pub(super) point_offsets: Vec<usize>,
+    /// The problem index of each observation, for tests.
+    #[cfg(test)]
     pub(super) observation_source_order: Vec<usize>,
     /// The gauge plan's pose masks in lowered camera order: the input masks, with the anchor held
     /// whole when nothing else fixes the frame.
@@ -41,18 +48,24 @@ pub(super) struct Lowered<O = PixelObservation> {
     pub(super) fixed_poses: Vec<bool>,
     pub(super) fixed_points: Vec<bool>,
     pub(super) gauge: ScaleGauge,
-    /// Fixed intrinsics: one camera per lowered camera, or one per used intrinsic block when
-    /// `observation_intrinsics` selects one per observation.
+    /// Fixed intrinsics: one camera per lowered camera, or one per problem view when
+    /// `view_frames` is not empty.
     pub(super) cameras: Vec<Camera>,
-    pub(super) observation_intrinsics: Vec<usize>,
+    /// The lowered camera of each problem view's pose, when the observations name views; empty
+    /// when they name lowered cameras.
+    pub(super) view_frames: Vec<usize>,
     /// Free intrinsics: the problem index of each lowered intrinsic block, the blocks some
-    /// observation uses in problem order; one radial camera per lowered block, the lowered block of
-    /// each lowered camera, and each lowered block's fixed flag and free `(log f, k1, k2)` prefix.
-    /// A block no observation uses stays out of the tables and keeps its input values.
+    /// observation uses, in problem order. A block no observation uses stays out of the tables
+    /// and keeps its input values.
     pub(super) intrinsic_source_order: Vec<usize>,
+    /// Free intrinsics: the radial camera of each lowered block.
     pub(super) intrinsics: Vec<RadialCamera>,
+    /// Free intrinsics: the lowered block of each lowered camera, or of each problem view when
+    /// the observations name views.
     pub(super) camera_to_intrinsic: Vec<usize>,
+    /// Free intrinsics: whether each lowered block is fixed.
     pub(super) fixed_intrinsics: Vec<bool>,
+    /// Free intrinsics: the length of each lowered block's free `(log f, k1, k2)` prefix.
     pub(super) intrinsic_dimensions: Vec<usize>,
     /// The fixed lens of each lowered intrinsic block, or empty when every block is radial: `Some`
     /// for a fixed block the radial model cannot represent (a fisheye or spherical camera, or a
@@ -63,7 +76,9 @@ pub(super) struct Lowered<O = PixelObservation> {
 
 impl<O> Lowered<O> {
     /// Lower `problem` into the frame and camera order of `plan`. `observation` lowers one
-    /// observation, given the lowered index of its camera. The calibration tables start empty.
+    /// observation, given the index it names: its view's when `by_view`, which also fills
+    /// `view_frames`, else the lowered index of its view's pose. The calibration tables start
+    /// empty.
     ///
     /// The poses and the fixed points that no observation sees enter as placeholders, which
     /// nothing reads: the kernels take their gauge from the plan's masks, not from the fixed
@@ -72,6 +87,7 @@ impl<O> Lowered<O> {
     pub(super) fn try_new(
         problem: &BundleProblem,
         plan: CalibratedGaugePlan,
+        by_view: bool,
         observation: impl Fn(&BundleObservation, usize) -> Result<O, SolveError>,
     ) -> Result<Self, SolveError> {
         let rebase = WorldRebase::try_new(problem.poses()[plan.anchor].pose(), plan.scale)?;
@@ -87,7 +103,6 @@ impl<O> Lowered<O> {
             .iter()
             .map(|&source| {
                 if !observed[source] {
-                    // Inactive poses are copied on output and never enter the native objective.
                     Ok(RelativePose::new(
                         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                         [0.0; 3],
@@ -107,7 +122,6 @@ impl<O> Lowered<O> {
             .zip(&observed_points)
             .map(|(block, &observed)| {
                 if block.is_fixed() && !observed {
-                    // Survey inventory outside the objective needs no coordinate conversion.
                     Ok([0.0; 3])
                 } else {
                     rebase.point_to_native(block.position())
@@ -121,7 +135,12 @@ impl<O> Lowered<O> {
             .iter()
             .map(|&source| {
                 let row = &problem.observations()[source];
-                observation(row, camera_destination[row.pose()])
+                let camera = if by_view {
+                    row.view()
+                } else {
+                    camera_destination[problem.view_of(row).pose()]
+                };
+                observation(row, camera)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut point_offsets = vec![0; problem.points().len() + 1];
@@ -141,6 +160,7 @@ impl<O> Lowered<O> {
             points,
             observations,
             point_offsets,
+            #[cfg(test)]
             observation_source_order,
             fixed_poses: pose_masks.iter().map(|mask| mask.is_fixed()).collect(),
             pose_masks,
@@ -157,7 +177,15 @@ impl<O> Lowered<O> {
             },
             camera_source_order,
             cameras: Vec::new(),
-            observation_intrinsics: Vec::new(),
+            view_frames: if by_view {
+                problem
+                    .views()
+                    .iter()
+                    .map(|view| camera_destination[view.pose()])
+                    .collect()
+            } else {
+                Vec::new()
+            },
             intrinsic_source_order: Vec::new(),
             intrinsics: Vec::new(),
             camera_to_intrinsic: Vec::new(),

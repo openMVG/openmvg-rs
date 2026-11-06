@@ -8,9 +8,10 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 
 ## [Unreleased]
 
-Bundle adjustment changes after 0.1.0: self-calibration accepts more problems, the linear solver
-choice no longer depends on the thread count, and multi-view solves no longer depend on the units
-of the scene. A rank-deficient solve names the poses its deficiency lies on.
+Bundle adjustment changes after 0.1.0: problems gain a view table, self-calibration accepts more
+problems, the linear solver choice no longer depends on the thread count, and multi-view solves
+no longer depend on the units of the scene. A rank-deficient solve names the poses its deficiency
+lies on.
 
 ### Added
 
@@ -31,10 +32,10 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
 - `SolveReport::rank_deficient_poses` names the poses that the weakest direction of a
   rank-deficient multi-view solve with fixed intrinsics moves. When the list is short, remove
   those cameras with the points only they see and solve again.
-- Self-calibration accepts any mixture of pose masks, and fixed lenses of every supported model
-  next to the blocks it refines: pinhole, complete Brown-Conrady (unequal focal lengths, `k3`,
-  tangential distortion), fisheye and spherical. Such problems returned
-  `SolveError::Unsupported`.
+- Self-calibration accepts any mixture of pose masks, views that share one pose through different
+  intrinsic blocks, and fixed lenses of every supported model next to the blocks it refines:
+  pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye
+  and spherical. Such problems returned `SolveError::Unsupported`.
 - The native adjuster solves pixel residuals through fixed fisheye and spherical cameras, where
   it returned `SolveError::Unsupported` and asked for angular residuals.
 
@@ -51,10 +52,24 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
 
 #### `openmvg-ba`
 
+- Breaking: a problem has a table of views. `BundleView::new(pose, intrinsic)` pairs a pose with
+  the intrinsic block it is seen through: pass the views to
+  `BundleProblem::builder(poses, intrinsics, views, points, observations)`, build observations
+  with `BundleObservation::try_new(view, point, pixel)`, and read an observation's pose and
+  intrinsic from `problem.views()[observation.view()]`. With one view per pose, view `i` is
+  `BundleView::new(i, intrinsic_of(i))` and keeps the pose index as view index;
+  `ProblemError::ViewPoseOutOfBounds`, `ViewIntrinsicOutOfBounds`, `ObservationViewOutOfBounds`
+  and `EmptyViews` replace `ObservationPoseOutOfBounds` and `IntrinsicIndexOutOfBounds`.
+- Breaking: `Solution::try_new(problem, state, report)` and
+  `Solution::try_new_with_quarantined_points` take a `BundleState` instead of the pose,
+  intrinsic and point vectors. Start it from `BundleProblem::initial_state` and overwrite the
+  blocks the adjuster refined.
 - Breaking: `StepRejections` is `#[non_exhaustive]`: read its fields, and build one with
   `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
-  every sparse workspace.
+  every sparse workspace. `MultiViewMeasurements::FixedPerspectiveViews` (replacing
+  `FixedPerspectiveIndexed`) and `SelfCalibratingMeasurements::with_view_poses` describe views that
+  share poses.
 - `Gauge::FixedBaseline` with a free second center returns `SolveError::Unsupported` when
   something else already sets the scale: a held camera center away from the first pose's, or an
   observed control point. Use `Gauge::Free` there.
@@ -97,6 +112,9 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
 
 #### `openmvg-sfm`
 
+- `openmvg_sfm::ba` re-exports `BundleView` and `BundleState`, which `BundleProblem::builder`
+  and `Solution::try_new` take; a reconstruction's bundle adjustment problem has one view per
+  registered view.
 - A component whose gauge is a fixed baseline, adjusted with held points (fixed points or
   `OptimizationScope::PosesOnly`) or with the held pose of a view other than the baseline's,
   takes its scale from those: the problem holds the baseline's first pose under `Gauge::Free`,
@@ -118,8 +136,9 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
   `MultiViewMeasurements::Pixel` (give pinhole cameras as Core cameras in `FixedPerspective`),
   `SelfCalibratingMeasurements::new_signed_depth`, the `normalization_scale` accessors
   (covariances are in world units), and the error variants
-  `MultiViewBundleAdjustmentError::InitialDampingInvalid` and `InvalidGaugeTranslationComponent`.
-  Use the sparse drivers and `SparseWorkspace` instead.
+  `MultiViewBundleAdjustmentError::InitialDampingInvalid`, `ObservationIntrinsicCountMismatch`,
+  `InvalidObservationIntrinsic` and `InvalidGaugeTranslationComponent`. Use the sparse drivers and
+  `SparseWorkspace` instead.
 - Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
   observability probe never returned: a point it cannot project makes its track weak.
 

@@ -122,19 +122,19 @@ pub enum MultiViewMeasurements<'a> {
         /// One fixed Core model per camera pose; only observed models must be valid.
         cameras: &'a [openmvg_core::camera::Camera],
     },
-    /// Fixed Core models selected independently for every residual, each projecting like a
-    /// [`FixedPerspective`](Self::FixedPerspective) camera. Physical pose indices remain in
-    /// `PixelObservation.camera`; repeated pose/point rows are independent measurements and are
-    /// all retained.
-    FixedPerspectiveIndexed {
-        /// Point-major pixel observations, indexed by physical pose.
+    /// Views that share camera poses, each through its own fixed Core camera, projecting like a
+    /// [`FixedPerspective`](Self::FixedPerspective) camera: `PixelObservation.camera` names a
+    /// view, and `view_poses` the camera pose each view is taken from. Repeated rows of one view
+    /// and point are independent measurements, all kept.
+    FixedPerspectiveViews {
+        /// Point-major pixel observations, indexed by view.
         observations: &'a [PixelObservation],
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
-        /// Fixed camera models; their count is independent of the pose count.
+        /// One fixed Core model per view.
         cameras: &'a [openmvg_core::camera::Camera],
-        /// One index into `cameras` per observation, in the same point-major order.
-        observation_intrinsics: &'a [usize],
+        /// The camera pose of each view.
+        view_poses: &'a [usize],
     },
 }
 
@@ -144,7 +144,7 @@ impl<'a> MultiViewMeasurements<'a> {
         match self {
             Self::Angular { observations, .. } => observations.len(),
             Self::FixedPerspective { observations, .. }
-            | Self::FixedPerspectiveIndexed { observations, .. } => observations.len(),
+            | Self::FixedPerspectiveViews { observations, .. } => observations.len(),
         }
     }
 
@@ -161,29 +161,7 @@ impl<'a> MultiViewMeasurements<'a> {
         match self {
             Self::Angular { point_offsets, .. }
             | Self::FixedPerspective { point_offsets, .. }
-            | Self::FixedPerspectiveIndexed { point_offsets, .. } => point_offsets,
-        }
-    }
-
-    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
-    pub(super) const fn observation_intrinsics(self) -> Option<&'a [usize]> {
-        match self {
-            Self::FixedPerspectiveIndexed {
-                observation_intrinsics,
-                ..
-            } => Some(observation_intrinsics),
-            _ => None,
-        }
-    }
-
-    #[cfg(any(feature = "faer", test))]
-    pub(super) const fn observation_camera(self, observation: usize) -> usize {
-        match self {
-            Self::Angular { observations, .. } => observations[observation].camera,
-            Self::FixedPerspective { observations, .. }
-            | Self::FixedPerspectiveIndexed { observations, .. } => {
-                observations[observation].camera
-            }
+            | Self::FixedPerspectiveViews { point_offsets, .. } => point_offsets,
         }
     }
 }
@@ -567,11 +545,12 @@ pub enum MultiViewBundleAdjustmentError {
         /// Number of observations in the track.
         actual: usize,
     },
-    /// An observation refers to a camera outside the pose slice.
+    /// An observation refers to a camera outside the pose slice, or to a view outside the view
+    /// table, or its view's pose is outside the pose slice.
     InvalidObservationCamera {
         /// Invalid observation index.
         observation: usize,
-        /// Out-of-range camera index.
+        /// Out-of-range camera index: the view index when the view is missing, else the pose.
         camera: usize,
     },
     /// An observation component contains NaN or infinity.
@@ -584,29 +563,13 @@ pub enum MultiViewBundleAdjustmentError {
         /// Invalid observation index.
         observation: usize,
     },
-    /// Fixed or per-view intrinsic count does not match camera count, or a self-calibrating table
-    /// of fixed lenses does not have one entry per intrinsic group.
+    /// Fixed or per-view intrinsic count does not match the camera or view count, or a
+    /// self-calibrating table of fixed lenses does not have one entry per intrinsic group.
     IntrinsicsCountMismatch {
         /// Required number of camera models, or of intrinsic groups for a fixed-lens table.
         expected: usize,
         /// Supplied number of camera models, or of fixed-lens entries.
         actual: usize,
-    },
-    /// Per-observation intrinsic selectors do not match the residual row count.
-    ObservationIntrinsicCountMismatch {
-        /// Number of residual rows requiring a selector.
-        expected: usize,
-        /// Number of supplied selectors.
-        actual: usize,
-    },
-    /// A residual selects a fixed camera model outside its model table.
-    InvalidObservationIntrinsic {
-        /// Residual row index.
-        observation: usize,
-        /// Invalid fixed-camera model index.
-        intrinsic: usize,
-        /// Number of fixed-camera models.
-        intrinsic_count: usize,
     },
     /// Grouped camera-to-intrinsic map does not match camera count.
     IntrinsicGroupMapCountMismatch {
@@ -819,12 +782,6 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
             Self::InvalidBearing { observation } => write!(
                 formatter,
                 "observation {observation} bearing must be finite and nonzero"
-            ),
-            Self::ObservationIntrinsicCountMismatch { expected, actual } => write!(
-                formatter, "expected {expected} observation intrinsic selectors, got {actual}",
-            ),
-            Self::InvalidObservationIntrinsic { observation, intrinsic, intrinsic_count } => write!(
-                formatter, "observation {observation} selects intrinsic {intrinsic} outside {intrinsic_count} fixed models",
             ),
             Self::IntrinsicsCountMismatch { expected, actual } => write!(
                 formatter,

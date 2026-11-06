@@ -89,8 +89,7 @@ pub struct BundlePose {
 }
 
 impl BundlePose {
-    /// Construct one physical pose block from its initial state and variable mask.
-    /// Observations select their calibration independently.
+    /// Construct a pose block from its initial value and variable mask.
     #[must_use]
     pub const fn new(pose: WorldToCameraPose, variables: PoseVariables) -> Self {
         Self { pose, variables }
@@ -194,7 +193,9 @@ pub struct BundlePoint {
 }
 
 impl BundlePoint {
-    /// Construct a finite point block; the point is optimized unless fixed.
+    /// Construct a free point block.
+    ///
+    /// Fails with [`ProblemError::NonFinitePoint`] when a coordinate is not finite.
     pub fn try_new(position: Point3<f64>) -> Result<Self, ProblemError> {
         if !position.coords.iter().all(|value| value.is_finite()) {
             return Err(ProblemError::NonFinitePoint);
@@ -225,48 +226,67 @@ impl BundlePoint {
     }
 }
 
-/// One independent pixel measurement joining pose, intrinsic and point blocks.
+/// One camera exposure: the pose it is taken from and the intrinsic block it is seen through.
 ///
-/// Multiple exposures may measure the same point at one physical pose, with
-/// either the same or different calibration. Every row contributes separately
-/// to the objective and information; measurement identity belongs to the caller.
+/// Observations select a view, and through it a pose and an intrinsic block, by index. Several
+/// views can share one pose: two cameras mounted together with the same center and orientation,
+/// or two exposures of one camera through different lenses. Each view still sees its pose
+/// directly, so the pose is that camera's world-to-camera pose.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BundleObservation {
+pub struct BundleView {
     pose: usize,
     intrinsic: usize,
-    point: usize,
-    pixel: Point2<f64>,
 }
 
-impl BundleObservation {
-    /// Construct an observation with finite pixel coordinates.
-    pub fn try_new(
-        pose: usize,
-        intrinsic: usize,
-        point: usize,
-        pixel: Point2<f64>,
-    ) -> Result<Self, ProblemError> {
-        if !pixel.coords.iter().all(|value| value.is_finite()) {
-            return Err(ProblemError::NonFiniteObservation);
-        }
-        Ok(Self {
-            pose,
-            intrinsic,
-            point,
-            pixel,
-        })
+impl BundleView {
+    /// Construct a view taken from pose `pose` and seen through intrinsic block `intrinsic`;
+    /// [`BundleProblemBuilder::build`] checks both indices.
+    #[must_use]
+    pub const fn new(pose: usize, intrinsic: usize) -> Self {
+        Self { pose, intrinsic }
     }
 
-    /// Index of the observing pose in [`BundleProblem::poses`].
+    /// Index of the pose in [`BundleProblem::poses`].
     #[must_use]
     pub const fn pose(&self) -> usize {
         self.pose
     }
 
-    /// Calibration of this exposure in [`BundleProblem::intrinsics`].
+    /// Index of the intrinsic block in [`BundleProblem::intrinsics`].
     #[must_use]
     pub const fn intrinsic(&self) -> usize {
         self.intrinsic
+    }
+}
+
+/// One independent pixel measurement of a point in a view.
+///
+/// Several observations may measure the same point in one view, or in several views of one pose.
+/// Every row contributes separately to the objective and information; measurement identity
+/// belongs to the caller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BundleObservation {
+    view: usize,
+    point: usize,
+    pixel: Point2<f64>,
+}
+
+impl BundleObservation {
+    /// Construct an observation of point `point` in view `view`; [`BundleProblemBuilder::build`]
+    /// checks the indices.
+    ///
+    /// Fails with [`ProblemError::NonFiniteObservation`] when a pixel coordinate is not finite.
+    pub fn try_new(view: usize, point: usize, pixel: Point2<f64>) -> Result<Self, ProblemError> {
+        if !pixel.coords.iter().all(|value| value.is_finite()) {
+            return Err(ProblemError::NonFiniteObservation);
+        }
+        Ok(Self { view, point, pixel })
+    }
+
+    /// Index of the observing view in [`BundleProblem::views`].
+    #[must_use]
+    pub const fn view(&self) -> usize {
+        self.view
     }
 
     /// Index of the observed point in [`BundleProblem::points`].
@@ -305,7 +325,7 @@ pub enum ResidualScale {
 }
 
 impl ResidualScale {
-    /// Residual space whose unit this scale carries.
+    /// Residual space of this scale's unit.
     #[must_use]
     pub const fn space(self) -> ResidualSpace {
         match self {
@@ -443,34 +463,57 @@ pub enum Gauge {
     },
 }
 
-/// A fully owned, checked, index-based bundle-adjustment problem.
+/// The values of every block of a problem: what an adjuster refines and returns.
 ///
-/// Construct one with [`BundleProblem::builder`]. A problem holds the initial state, which a
-/// solve never changes, and the objective: the [`ResidualSpace`], the [`RobustLoss`] and the
-/// [`Gauge`].
+/// Start from [`BundleProblem::initial_state`], so the state has the problem's shape, and overwrite
+/// the blocks the adjuster refines; [`Solution::try_new`](crate::Solution::try_new) checks the
+/// state against the problem. The fields are public so they can be read and assigned, but a
+/// state cannot be built as a struct literal, so later versions can add blocks.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BundleState {
+    /// World-to-camera poses, one per [`BundleProblem::poses`] entry.
+    pub poses: Vec<WorldToCameraPose>,
+    /// Camera intrinsics, one per [`BundleProblem::intrinsics`] entry.
+    pub intrinsics: Vec<CameraIntrinsics>,
+    /// World-frame points, one per [`BundleProblem::points`] entry.
+    pub points: Vec<Point3<f64>>,
+}
+
+/// A checked bundle adjustment problem: the initial state, the views and observations that link
+/// it, and the objective.
+///
+/// Construct one with [`BundleProblem::builder`]. A solve never changes the problem. The
+/// objective is the [`ResidualSpace`], the [`RobustLoss`] and the [`Gauge`].
 ///
 /// Each [`BundlePose`] is a physical world-to-camera pose, independent of lenses. Each
-/// [`BundleObservation`] selects its pose, its intrinsic group and its world point by index, so
-/// several views can share one pose while using different fixed lenses. Distinct pose indices
-/// stay distinct even when their initial values are equal. Observations form an ordered
-/// multiset: a repeated measurement contributes a repeated term to the objective.
+/// [`BundleView`] pairs a pose with the intrinsic block it is seen through, and each
+/// [`BundleObservation`] selects its view and its world point by index, so several views can
+/// share one pose while using different lenses. Distinct pose indices stay distinct even when
+/// their initial values are equal. Observations form an ordered multiset: a repeated measurement
+/// contributes a repeated term to the objective.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleProblem {
     poses: Vec<BundlePose>,
     intrinsics: Vec<BundleIntrinsic>,
+    views: Vec<BundleView>,
     points: Vec<BundlePoint>,
     observations: Vec<BundleObservation>,
     residual_space: ResidualSpace,
     robust_loss: RobustLoss,
     gauge: Gauge,
+    /// Whether some observation is measured in each view, from the one pass `build` makes over
+    /// the observations: the poses and intrinsic blocks a solve uses follow from the views.
+    observed_views: Vec<bool>,
 }
 
-/// Unchecked parts of a [`BundleProblem`]; [`BundleProblemBuilder::build`] validates them.
+/// Unchecked parts of a [`BundleProblem`]; [`BundleProblemBuilder::build`] checks them.
 #[derive(Clone, Debug)]
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct BundleProblemBuilder {
     poses: Vec<BundlePose>,
     intrinsics: Vec<BundleIntrinsic>,
+    views: Vec<BundleView>,
     points: Vec<BundlePoint>,
     observations: Vec<BundleObservation>,
     residual_space: ResidualSpace,
@@ -504,6 +547,7 @@ impl BundleProblemBuilder {
         let Self {
             poses,
             intrinsics,
+            views,
             points,
             observations,
             residual_space,
@@ -515,6 +559,9 @@ impl BundleProblemBuilder {
         }
         if intrinsics.is_empty() {
             return Err(ProblemError::EmptyIntrinsics);
+        }
+        if views.is_empty() {
+            return Err(ProblemError::EmptyViews);
         }
         if points.is_empty() {
             return Err(ProblemError::EmptyPoints);
@@ -528,26 +575,37 @@ impl BundleProblemBuilder {
                 .validate()
                 .map_err(|_| ProblemError::InvalidPose { pose })?;
         }
-        for (observation, value) in observations.iter().enumerate() {
-            if value.pose >= poses.len() {
-                return Err(ProblemError::ObservationPoseOutOfBounds {
-                    observation,
-                    pose: value.pose,
+        for (index, view) in views.iter().enumerate() {
+            if view.pose >= poses.len() {
+                return Err(ProblemError::ViewPoseOutOfBounds {
+                    view: index,
+                    pose: view.pose,
                     pose_count: poses.len(),
                 });
             }
+            if view.intrinsic >= intrinsics.len() {
+                return Err(ProblemError::ViewIntrinsicOutOfBounds {
+                    view: index,
+                    intrinsic: view.intrinsic,
+                    intrinsic_count: intrinsics.len(),
+                });
+            }
+        }
+        let mut observed_views = vec![false; views.len()];
+        for (observation, value) in observations.iter().enumerate() {
+            let Some(observed) = observed_views.get_mut(value.view) else {
+                return Err(ProblemError::ObservationViewOutOfBounds {
+                    observation,
+                    view: value.view,
+                    view_count: views.len(),
+                });
+            };
+            *observed = true;
             if value.point >= points.len() {
                 return Err(ProblemError::ObservationPointOutOfBounds {
                     observation,
                     point: value.point,
                     point_count: points.len(),
-                });
-            }
-            if value.intrinsic >= intrinsics.len() {
-                return Err(ProblemError::IntrinsicIndexOutOfBounds {
-                    observation,
-                    intrinsic: value.intrinsic,
-                    intrinsic_count: intrinsics.len(),
                 });
             }
         }
@@ -578,11 +636,13 @@ impl BundleProblemBuilder {
         Ok(BundleProblem {
             poses,
             intrinsics,
+            views,
             points,
             observations,
             residual_space,
             robust_loss,
             gauge,
+            observed_views,
         })
     }
 }
@@ -590,18 +650,19 @@ impl BundleProblemBuilder {
 impl BundleProblem {
     /// Start a problem from its required blocks.
     ///
-    /// The residual space, robust loss and gauge take their documented defaults
-    /// unless set on the returned builder. Nothing is checked until
-    /// [`BundleProblemBuilder::build`].
+    /// The residual space, robust loss and gauge keep their defaults unless set on the returned
+    /// builder. Nothing is checked until [`BundleProblemBuilder::build`].
     pub fn builder(
         poses: Vec<BundlePose>,
         intrinsics: Vec<BundleIntrinsic>,
+        views: Vec<BundleView>,
         points: Vec<BundlePoint>,
         observations: Vec<BundleObservation>,
     ) -> BundleProblemBuilder {
         BundleProblemBuilder {
             poses,
             intrinsics,
+            views,
             points,
             observations,
             residual_space: ResidualSpace::Pixels,
@@ -610,16 +671,67 @@ impl BundleProblem {
         }
     }
 
-    /// Pose blocks, indexed by [`BundleObservation::pose`].
+    /// Pose blocks, indexed by [`BundleView::pose`].
     #[must_use]
     pub fn poses(&self) -> &[BundlePose] {
         &self.poses
     }
 
-    /// Intrinsic blocks, indexed by [`BundleObservation::intrinsic`].
+    /// Intrinsic blocks, indexed by [`BundleView::intrinsic`].
     #[must_use]
     pub fn intrinsics(&self) -> &[BundleIntrinsic] {
         &self.intrinsics
+    }
+
+    /// Views, indexed by [`BundleObservation::view`].
+    #[must_use]
+    pub fn views(&self) -> &[BundleView] {
+        &self.views
+    }
+
+    /// The view `observation` is measured in; [`BundleProblemBuilder::build`] checked its index.
+    pub(crate) fn view_of(&self, observation: &BundleObservation) -> BundleView {
+        self.views[observation.view]
+    }
+
+    /// The views some observation is measured in.
+    pub(crate) fn observed_views(&self) -> impl Iterator<Item = BundleView> + '_ {
+        self.views
+            .iter()
+            .zip(&self.observed_views)
+            .filter_map(|(view, &observed)| observed.then_some(*view))
+    }
+
+    /// Whether some observation sees through each pose.
+    pub(crate) fn observed_poses(&self) -> Vec<bool> {
+        let mut observed = vec![false; self.poses.len()];
+        for view in self.observed_views() {
+            observed[view.pose] = true;
+        }
+        observed
+    }
+
+    /// Whether some observation sees through each intrinsic block.
+    pub(crate) fn observed_intrinsics(&self) -> Vec<bool> {
+        let mut observed = vec![false; self.intrinsics.len()];
+        for view in self.observed_views() {
+            observed[view.intrinsic] = true;
+        }
+        observed
+    }
+
+    /// The intrinsic block each observed pose is seen through, `None` for an unobserved pose,
+    /// when the observed views of every pose share one; `None` when some observed pose is seen
+    /// through two or more intrinsic blocks.
+    pub(crate) fn pose_intrinsics(&self) -> Option<Vec<Option<usize>>> {
+        let mut intrinsics = vec![None; self.poses.len()];
+        for view in self.observed_views() {
+            match intrinsics[view.pose] {
+                Some(intrinsic) if intrinsic != view.intrinsic => return None,
+                _ => intrinsics[view.pose] = Some(view.intrinsic),
+            }
+        }
+        Some(intrinsics)
     }
 
     /// Point blocks, indexed by [`BundleObservation::point`].
@@ -641,7 +753,7 @@ impl BundleProblem {
         self.residual_space
     }
 
-    /// Robust objective applied to every residual.
+    /// Robust loss applied to every residual.
     #[must_use]
     pub const fn robust_loss(&self) -> RobustLoss {
         self.robust_loss
@@ -651,6 +763,21 @@ impl BundleProblem {
     #[must_use]
     pub const fn gauge(&self) -> Gauge {
         self.gauge
+    }
+
+    /// The problem's initial values, the state an adjuster starts from and overwrites with what
+    /// it refines before it builds its [`Solution`](crate::Solution).
+    #[must_use]
+    pub fn initial_state(&self) -> BundleState {
+        BundleState {
+            poses: self.poses.iter().map(|block| block.pose.clone()).collect(),
+            intrinsics: self
+                .intrinsics
+                .iter()
+                .map(|block| block.intrinsics.clone())
+                .collect(),
+            points: self.points.iter().map(|block| block.position).collect(),
+        }
     }
 
     /// This problem without the `dropped` points and their observations, optionally starting from
@@ -708,7 +835,7 @@ impl BundleProblem {
                 ..*observation
             })
             .collect();
-        let restricted = Self::builder(poses, intrinsics, points, observations)
+        let restricted = Self::builder(poses, intrinsics, self.views.clone(), points, observations)
             .with_residual_space(self.residual_space)
             .with_robust_loss(self.robust_loss)
             .with_gauge(self.gauge)
@@ -727,6 +854,9 @@ pub enum ProblemError {
     /// The intrinsic list is empty.
     #[error("bundle adjustment requires at least one intrinsic")]
     EmptyIntrinsics,
+    /// The view list is empty.
+    #[error("bundle adjustment requires at least one view")]
+    EmptyViews,
     /// The point list is empty.
     #[error("bundle adjustment requires at least one point")]
     EmptyPoints,
@@ -745,30 +875,38 @@ pub enum ProblemError {
     /// An observation has a non-finite pixel coordinate.
     #[error("observation pixels must be finite")]
     NonFiniteObservation,
-    /// A fixed intrinsic was given variable coordinates.
+    /// Intrinsics marked fixed ([`CameraIntrinsics::is_fixed`]) were given a variable mask.
     #[error("a fixed intrinsic cannot expose variable coordinates")]
     FixedIntrinsicIsVariable,
-    /// An observation references a missing intrinsic block.
-    #[error(
-        "observation {observation} references intrinsic {intrinsic}, but only {intrinsic_count} exist"
-    )]
-    IntrinsicIndexOutOfBounds {
-        /// Index of the observation.
-        observation: usize,
+    /// A view references a missing pose.
+    #[error("view {view} references pose {pose}, but only {pose_count} exist")]
+    ViewPoseOutOfBounds {
+        /// Index of the view.
+        view: usize,
+        /// Referenced pose index.
+        pose: usize,
+        /// Number of poses in the problem.
+        pose_count: usize,
+    },
+    /// A view references a missing intrinsic block.
+    #[error("view {view} references intrinsic {intrinsic}, but only {intrinsic_count} exist")]
+    ViewIntrinsicOutOfBounds {
+        /// Index of the view.
+        view: usize,
         /// Referenced intrinsic index.
         intrinsic: usize,
         /// Number of intrinsic blocks in the problem.
         intrinsic_count: usize,
     },
-    /// An observation references a missing pose.
-    #[error("observation {observation} references pose {pose}, but only {pose_count} exist")]
-    ObservationPoseOutOfBounds {
+    /// An observation references a missing view.
+    #[error("observation {observation} references view {view}, but only {view_count} exist")]
+    ObservationViewOutOfBounds {
         /// Index of the observation.
         observation: usize,
-        /// Referenced pose index.
-        pose: usize,
-        /// Number of poses in the problem.
-        pose_count: usize,
+        /// Referenced view index.
+        view: usize,
+        /// Number of views in the problem.
+        view_count: usize,
     },
     /// An observation references a missing point.
     #[error("observation {observation} references point {point}, but only {point_count} exist")]

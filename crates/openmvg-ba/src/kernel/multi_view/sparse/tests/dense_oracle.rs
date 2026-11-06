@@ -403,7 +403,7 @@ fn evaluate_without(
                         sqrt_weight * dot(&projection.jacobian[axis], &motion);
                 }
             }
-            if let Some(block) = model.intrinsic_group(camera)
+            if let Some(block) = model.observation_group(observation)
                 && let Some(column) = columns.intrinsics[block]
             {
                 let derivative = model
@@ -758,6 +758,11 @@ fn unit(axis: usize) -> [f64; 3] {
 }
 
 const CAMERA_TO_GROUP: [usize; 8] = [0, 1, 2, 0, 1, 2, 0, 1];
+/// The camera of each view of [`Scene::view_rows`]: one per camera, then camera 1 again, through
+/// group 0, and camera 3 again, through group 2, so that cameras 1 and 3 couple with two groups.
+const VIEW_POSES: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 3];
+/// The group of each view of [`Scene::view_rows`].
+const VIEW_GROUPS: [usize; 10] = [0, 1, 2, 0, 1, 2, 0, 1, 0, 2];
 /// Agreement every first step must reach.
 const TOLERANCE: f64 = 1e-9;
 
@@ -774,6 +779,10 @@ struct Scene {
     /// Group 0 seen through a fixed Brown-Conrady camera with unequal focal lengths, `k3` and
     /// tangential distortion; groups 1 and 2 keep their radial lens.
     lenses: Vec<Option<openmvg_core::camera::Camera>>,
+    /// The centered pixels with rows that name views: view `c` is camera `c` through its group,
+    /// and every third row of cameras 1 and 3 is seen through another group instead, by the views
+    /// [`VIEW_POSES`] adds on them.
+    view_rows: Vec<PixelObservation>,
     offsets: Vec<usize>,
     cameras: Vec<openmvg_core::camera::Camera>,
     /// The truth seen through `wide_cameras`, the pinhole fixture camera, a fisheye or a spherical
@@ -834,7 +843,7 @@ fn scene() -> Scene {
         })
         .collect();
     let (mut pixels, mut bearings, mut centered) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut mixed, mut wide_pixels) = (Vec::new(), Vec::new());
+    let (mut mixed, mut wide_pixels, mut view_rows) = (Vec::new(), Vec::new(), Vec::new());
     for (observation, measured) in truth.observations.iter().enumerate() {
         let camera = measured.camera;
         let point = truth
@@ -866,6 +875,17 @@ fn scene() -> Scene {
         let distorted =
             std::array::from_fn(|axis| radial.focal * distortion * normalized[axis] + noise[axis]);
         centered.push(PixelObservation::new(camera, distorted));
+        let view = match camera {
+            1 if observation % 3 == 0 => 8,
+            3 if observation % 3 == 0 => 9,
+            _ => camera,
+        };
+        let lens = groups[VIEW_GROUPS[view]];
+        let distortion = 1.0 + lens.k1 * squared + lens.k2 * squared * squared;
+        view_rows.push(PixelObservation::new(
+            view,
+            std::array::from_fn(|axis| lens.focal * distortion * normalized[axis] + noise[axis]),
+        ));
         let seen_through_lens = if CAMERA_TO_GROUP[camera] == 0 {
             let raw = openmvg_core::camera::CameraModel::project(
                 &fixed_lens,
@@ -931,6 +951,7 @@ fn scene() -> Scene {
         centered,
         mixed,
         lenses: vec![Some(fixed_lens), None, None],
+        view_rows,
         offsets: truth.offsets,
         cameras: truth.cameras,
         wide_pixels,
@@ -1154,6 +1175,8 @@ impl Scene {
             "grouped",
             Measurements::Radial(measurements, &CAMERA_TO_GROUP),
         );
+        let views = SelfCalibratingMeasurements::new(&self.view_rows, &self.offsets)
+            .with_view_poses(&VIEW_POSES);
         let baseline = ScaleGauge::FixedBaseline { camera: 2 };
         with_losses(&[
             grouped,
@@ -1223,6 +1246,27 @@ impl Scene {
                 name: "grouped, pose masks, partially free intrinsics, fixed baseline on a translation-only camera",
                 poses: Poses::Masks(&self.masks),
                 gauge: ScaleGauge::FixedBaseline { camera: 3 },
+                fixed: FixedVariableBlocks {
+                    intrinsic_dimensions: &[1, 2, 3],
+                    ..FixedVariableBlocks::NONE
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, views that share cameras, fixed blocks, fixed baseline",
+                measurements: Measurements::Radial(views, &VIEW_GROUPS),
+                gauge: baseline,
+                fixed: FixedVariableBlocks {
+                    camera_poses: &self.fixed_cameras,
+                    points: &self.fixed_points,
+                    ..FixedVariableBlocks::NONE
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, views that share cameras, pose masks, partially free intrinsics",
+                measurements: Measurements::Radial(views, &VIEW_GROUPS),
+                poses: Poses::Masks(&self.masks),
                 fixed: FixedVariableBlocks {
                     intrinsic_dimensions: &[1, 2, 3],
                     ..FixedVariableBlocks::NONE
@@ -2589,7 +2633,6 @@ fn assert_block_matches<const N: usize>(
 #[test]
 fn masked_intrinsic_marginals_match_the_dense_information() {
     let scene = scene();
-    let measurements = SelfCalibratingMeasurements::new(&scene.centered, &scene.offsets);
     let problems = scene.radial_problems();
     let masked = problems
         .iter()
@@ -2604,6 +2647,9 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
         let Poses::Masks(masks) = problem.poses else {
             unreachable!("filtered")
         };
+        let Measurements::Radial(measurements, camera_to_group) = problem.measurements else {
+            unreachable!("a self-calibrating problem")
+        };
         let dense = dense_covariance(problem, state, 1e-12);
         let columns = problem.columns(state);
         let options = [
@@ -2615,7 +2661,7 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
                 SparseTopology::grouped_with_pose_masks(
                     state.poses.len(),
                     state.intrinsics.len(),
-                    &CAMERA_TO_GROUP,
+                    camera_to_group,
                     measurements,
                     problem.gauge,
                     masks,
@@ -2629,7 +2675,7 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
                 &state.points,
                 &state.intrinsics,
                 &[true; 3],
-                &CAMERA_TO_GROUP,
+                camera_to_group,
                 measurements,
                 problem.gauge,
                 problem.fixed,
@@ -2661,7 +2707,7 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
             }
         }
     }
-    assert_eq!(compared, 3 * 2 * 2 * 3);
+    assert_eq!(compared, 4 * 2 * 2 * 3);
 }
 
 /// Selected covariance on explicit pose masks: the six-coordinate marginal of a camera whose mask

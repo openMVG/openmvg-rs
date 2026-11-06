@@ -74,8 +74,6 @@ use rayon::prelude::*;
 /// The largest block: a full pose; an intrinsic group has at most 3 coordinates.
 const POSE_BLOCK_DIMENSION: usize = 6;
 const PACKED_BLOCK_STORAGE: usize = POSE_BLOCK_DIMENSION * (POSE_BLOCK_DIMENSION + 1) / 2;
-/// The edge slot of a camera whose pose or group has no free coordinate.
-const NO_EDGE: usize = usize::MAX;
 
 type PackedBlock = PackedSymmetricCameraBlock<POSE_BLOCK_DIMENSION, PACKED_BLOCK_STORAGE>;
 
@@ -297,8 +295,8 @@ fn auto_point_major_bytes(
 }
 
 /// The retained blocks and edges as a Hessian accumulator: a value inside a block adds to it,
-/// one between a pose and its camera's intrinsic group to their edge, and any other coupling
-/// marks the assembly invalid, since the retained system cannot hold it.
+/// one between a pose and an intrinsic group it is seen through to their edge, and any other
+/// coupling marks the assembly invalid, since the retained system cannot hold it.
 pub(super) struct RetainedHessian<'a> {
     blocks: &'a mut [PackedBlock],
     edges: &'a mut [PoseIntrinsicEdge],
@@ -307,6 +305,26 @@ pub(super) struct RetainedHessian<'a> {
     block_offsets: &'a [usize],
     camera_count: usize,
     valid: bool,
+}
+
+/// The edge of `edges` between pose block `pose_block` and intrinsic block `intrinsic_block`, if
+/// any, with `pose_edges` where each pose block's edges start.
+#[inline]
+fn pose_intrinsic_edge<'e>(
+    edges: &'e mut [PoseIntrinsicEdge],
+    pose_edges: &[usize],
+    pose_block: usize,
+    intrinsic_block: usize,
+) -> Option<&'e mut PoseIntrinsicEdge> {
+    let start = *pose_edges.get(pose_block)?;
+    let end = pose_edges
+        .get(pose_block + 1)
+        .copied()
+        .unwrap_or(edges.len());
+    edges
+        .get_mut(start..end)?
+        .iter_mut()
+        .find(|edge| edge.intrinsic_block == intrinsic_block)
 }
 
 impl HessianAccumulator for RetainedHessian<'_> {
@@ -345,11 +363,8 @@ impl HessianAccumulator for RetainedHessian<'_> {
                 self.valid = false;
                 return;
             };
-        let Some(edge) = self
-            .pose_edges
-            .get(pose_block)
-            .and_then(|&edge| self.edges.get_mut(edge))
-            .filter(|edge| edge.intrinsic_block == intrinsic_block)
+        let Some(edge) =
+            pose_intrinsic_edge(self.edges, self.pose_edges, pose_block, intrinsic_block)
         else {
             self.valid = false;
             return;
@@ -399,11 +414,8 @@ impl HessianAccumulator for RetainedHessian<'_> {
             self.valid = false;
             return;
         };
-        let Some(edge) = self
-            .pose_edges
-            .get(pose_block)
-            .and_then(|&edge| self.edges.get_mut(edge))
-            .filter(|edge| edge.intrinsic_block == intrinsic_block)
+        let Some(edge) =
+            pose_intrinsic_edge(self.edges, self.pose_edges, pose_block, intrinsic_block)
         else {
             self.valid = false;
             return;
@@ -433,10 +445,11 @@ pub(super) struct RetainedSchurWorkspace {
     /// One block per camera pose, then one per intrinsic group.
     blocks: Vec<PackedBlock>,
     preconditioner: CameraPreconditioner,
-    /// The pose-to-intrinsic coupling of every camera whose pose and group both have free
-    /// coordinates; none for calibrated cameras.
+    /// The pose-to-intrinsic coupling of every camera with every group it is seen through,
+    /// ordered by camera, where both have free coordinates; none for calibrated cameras.
     edges: Vec<PoseIntrinsicEdge>,
-    /// Each camera's edge slot; empty without edges.
+    /// Where each camera's edges start in `edges`, which they fill to the next camera's start;
+    /// empty for calibrated cameras.
     pose_edges: Vec<usize>,
     point_hessians: Vec<PackedPointBlock>,
     /// The block of every reduced coordinate.
@@ -465,9 +478,10 @@ pub(super) struct RetainedSchurWorkspace {
 
 impl RetainedSchurWorkspace {
     /// The retained operator of the pose blocks in `camera_offsets` and `camera_dimensions`
-    /// and the intrinsic-group blocks in `intrinsic_offsets` and `intrinsic_dimensions`, each
-    /// camera's group in `camera_to_group` (empty for calibrated cameras), for `point_count`
-    /// points and `observation_count` observations; parallel operators balance their shards on
+    /// and the intrinsic-group blocks in `intrinsic_offsets` and `intrinsic_dimensions`, of a
+    /// `self_calibrating` topology whose free cameras couple with the free groups of
+    /// `pose_group_edges`, ascending `(camera, group)` pairs, for `point_count` points and
+    /// `observation_count` observations; parallel operators balance their shards on
     /// `point_work`, the prefix-summed work of each point.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new(
@@ -475,7 +489,8 @@ impl RetainedSchurWorkspace {
         camera_dimensions: &[usize],
         intrinsic_offsets: &[usize],
         intrinsic_dimensions: &[usize],
-        camera_to_group: &[usize],
+        self_calibrating: bool,
+        pose_group_edges: &[(usize, usize)],
         point_count: usize,
         observation_count: usize,
         point_work: &[usize],
@@ -500,12 +515,20 @@ impl RetainedSchurWorkspace {
         }
         let mut edges = Vec::new();
         let mut pose_edges = Vec::new();
-        if !camera_to_group.is_empty() {
-            pose_edges = vec![NO_EDGE; camera_count];
-            for (camera, &group) in camera_to_group.iter().enumerate() {
-                if camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0 {
-                    pose_edges[camera] = edges.len();
-                    edges.push(PoseIntrinsicEdge::new(camera, camera_count + group));
+        if self_calibrating {
+            // One start per camera: the edges are ordered by camera.
+            for &(camera, group) in pose_group_edges {
+                edges.push(PoseIntrinsicEdge::new(camera, camera_count + group));
+            }
+            pose_edges = vec![0; camera_count];
+            let mut next = 0;
+            for (camera, start) in pose_edges.iter_mut().enumerate() {
+                *start = next;
+                while pose_group_edges
+                    .get(next)
+                    .is_some_and(|&(edge_camera, _)| edge_camera == camera)
+                {
+                    next += 1;
                 }
             }
         }
@@ -523,7 +546,7 @@ impl RetainedSchurWorkspace {
                 let smoother = BlockJacobi::new(block_offsets.len());
                 // Calibrated solves stop on the block-Jacobi norm, which the coarse correction
                 // leaves unchanged; self-calibrating ones keep block Jacobi alone.
-                if camera_to_group.is_empty() {
+                if !self_calibrating {
                     CameraPreconditioner::TwoLevel {
                         smoother,
                         coarse: Box::new(SimilarityCoarse::new(dimension)),
@@ -552,7 +575,7 @@ impl RetainedSchurWorkspace {
             fail_next_materializer_for_test: false,
             maximum_iterations,
             relative_tolerance_bits: relative_tolerance.to_bits(),
-            pcg_stop: if camera_to_group.is_empty() {
+            pcg_stop: if !self_calibrating {
                 super::pcg::PcgStop::PreconditionedResidual
             } else {
                 super::pcg::PcgStop::EuclideanResidual

@@ -347,7 +347,9 @@ impl<'a> CachedSteps<'a, ()> {
 }
 
 impl<R: PointCrossRows> CachedSteps<'_, R> {
-    fn step(&self, point: usize) -> Option<([f64; 3], f64)> {
+    /// The step and damping norm of free point `point`, where rows name views (`VIEWS`,
+    /// [`BlockRuns::names_views`]) or cameras.
+    fn step<const VIEWS: bool>(&self, point: usize) -> Option<([f64; 3], f64)> {
         if !self.valid[point] {
             return None;
         }
@@ -358,7 +360,7 @@ impl<R: PointCrossRows> CachedSteps<'_, R> {
         }
         let mut row = rows.start;
         let mut matches = true;
-        self.runs.for_each(
+        self.runs.for_each_with::<VIEWS>(
             point,
             |BlockRun {
                  offset, dimension, ..
@@ -491,6 +493,36 @@ fn evaluate_cached_steps<R: PointCrossRows>(
     point_metrics: &mut [PointMetrics],
     executor: CandidateExecutor<'_>,
 ) -> Option<PointSums> {
+    if steps.runs.names_views() {
+        evaluate_cached_steps_with::<R, true>(
+            inputs,
+            steps,
+            candidate_poses,
+            candidate_points,
+            point_metrics,
+            executor,
+        )
+    } else {
+        evaluate_cached_steps_with::<R, false>(
+            inputs,
+            steps,
+            candidate_poses,
+            candidate_points,
+            point_metrics,
+            executor,
+        )
+    }
+}
+
+/// [`evaluate_cached_steps`] where rows name views (`VIEWS`) or cameras.
+fn evaluate_cached_steps_with<R: PointCrossRows, const VIEWS: bool>(
+    inputs: &CandidateInputs<'_>,
+    steps: CachedSteps<'_, R>,
+    candidate_poses: &[RelativePose],
+    candidate_points: &mut [[f64; 3]],
+    point_metrics: &mut [PointMetrics],
+    executor: CandidateExecutor<'_>,
+) -> Option<PointSums> {
     #[cfg(feature = "parallel")]
     if point_metrics.len() == candidate_points.len()
         && let CandidateExecutor::Pool(pool) = executor
@@ -501,7 +533,9 @@ fn evaluate_cached_steps<R: PointCrossRows>(
                 .zip(point_metrics.par_iter_mut())
                 .enumerate()
                 .for_each(|(point, (candidate, metrics))| {
-                    match evaluate_point(inputs, candidate_poses, point, || steps.step(point)) {
+                    match evaluate_point(inputs, candidate_poses, point, || {
+                        steps.step::<VIEWS>(point)
+                    }) {
                         Some((position, evaluated)) => {
                             *candidate = position;
                             *metrics = evaluated;
@@ -515,7 +549,7 @@ fn evaluate_cached_steps<R: PointCrossRows>(
     #[cfg(not(feature = "parallel"))]
     let _ = (point_metrics, executor);
     evaluate_serial(inputs, candidate_poses, candidate_points, |point| {
-        steps.step(point)
+        steps.step::<VIEWS>(point)
     })
 }
 
@@ -627,11 +661,19 @@ pub(super) fn visit_vetoing_points(
             match point_inverse_cross_values {
                 PointCrossCache::F64(rows) => {
                     let steps = steps.with_rows(rows.as_slice());
-                    scan(&|point| steps.step(point));
+                    if steps.runs.names_views() {
+                        scan(&|point| steps.step::<true>(point));
+                    } else {
+                        scan(&|point| steps.step::<false>(point));
+                    }
                 }
                 PointCrossCache::F32(rows) => {
                     let steps = steps.with_rows(rows.as_slice());
-                    scan(&|point| steps.step(point));
+                    if steps.runs.names_views() {
+                        scan(&|point| steps.step::<true>(point));
+                    } else {
+                        scan(&|point| steps.step::<false>(point));
+                    }
                 }
                 PointCrossCache::Recomputed { .. } => {}
             }

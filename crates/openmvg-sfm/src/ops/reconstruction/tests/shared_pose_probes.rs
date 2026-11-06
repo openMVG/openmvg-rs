@@ -404,13 +404,16 @@ fn shared_pose_preflight_preserves_exposures_and_fixes_the_selected_alias_group(
     for point in 0..POINT_COUNT {
         let exposures = &problem.observations()[4 * point..4 * point + 4];
         assert_eq!(
-            exposures.iter().map(|obs| obs.pose()).collect::<Vec<_>>(),
+            exposures
+                .iter()
+                .map(|obs| problem.views()[obs.view()].pose())
+                .collect::<Vec<_>>(),
             VIEW_POSES
         );
         assert_eq!(
             exposures
                 .iter()
-                .map(|obs| obs.intrinsic())
+                .map(|obs| problem.views()[obs.view()].intrinsic())
                 .collect::<Vec<_>>(),
             [0, 0, 1, 0]
         );

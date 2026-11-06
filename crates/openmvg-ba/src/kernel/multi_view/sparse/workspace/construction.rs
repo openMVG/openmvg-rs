@@ -32,7 +32,8 @@
 //! certificate that fits beside it.
 
 use super::pattern::{
-    analyze_reduced_pattern, point_cross_offsets, reduced_block_columns, reduced_nonzero_count,
+    analyze_reduced_pattern, pattern_groups, point_cross_offsets, reduced_block_columns,
+    reduced_nonzero_count,
 };
 use super::topology::{ReducedLayout, SelfCalibrationSignature, SparseProblemSignature};
 use super::{
@@ -83,23 +84,26 @@ impl SparseWorkspace {
             TopologyKind::Grouped {
                 intrinsic_group_count,
                 camera_to_group,
+                measurements,
                 ..
             } => {
                 let signature = SelfCalibrationSignature::try_new(
                     camera_count,
                     intrinsic_group_count,
                     camera_to_group,
+                    measurements.observations(),
+                    measurements.view_poses(),
                     fixed,
                 )?;
                 candidate_lenses = vec![RadialCamera::new(1.0, 0.0, 0.0); intrinsic_group_count];
                 Some(signature)
             }
         };
-        let (model, camera_to_group, pose_charts) = match kind {
+        let (model, pose_charts) = match kind {
             TopologyKind::Calibrated {
                 measurements,
                 pose_charts,
-            } => (ObservationModel::from(measurements), &[][..], pose_charts),
+            } => (ObservationModel::from(measurements), pose_charts),
             TopologyKind::Grouped {
                 camera_to_group,
                 measurements,
@@ -111,8 +115,8 @@ impl SparseWorkspace {
                     measurements.point_offsets(),
                     &candidate_lenses,
                     camera_to_group,
-                ),
-                camera_to_group,
+                )
+                .with_view_frames(measurements.view_poses()),
                 pose_charts,
             ),
         };
@@ -185,9 +189,7 @@ impl SparseWorkspace {
             .checked_mul(3)
             .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
         let signature = if grouping.is_none() {
-            signature
-                .with_model_identity(model.identity())
-                .with_observation_intrinsics(model.observation_intrinsics())
+            signature.with_model_identity(model.identity())
         } else {
             signature
         };
@@ -209,10 +211,15 @@ impl SparseWorkspace {
         } else {
             (Vec::new(), 0)
         };
-        let group_runs = if point_cross_offsets.is_empty() || grouping.is_none() {
-            GroupRuns::default()
-        } else {
-            GroupRuns::try_new(model, camera_to_group, intrinsic_dimensions, fixed.points)?
+        let group_runs = match &grouping {
+            Some(grouping) if !point_cross_offsets.is_empty() => GroupRuns::try_new(
+                model,
+                grouping.row_groups(),
+                signature.point_pose_offsets(),
+                intrinsic_dimensions,
+                fixed.points,
+            )?,
+            _ => GroupRuns::default(),
         };
         let point_cross_count = point_cross_offsets.last().copied().unwrap_or(0);
         // A retained-only self-calibrating solve without a direct fallback never consumes the
@@ -225,10 +232,13 @@ impl SparseWorkspace {
             || policy.exact_camera_rank_diagnostics
             || policy.iterative_direct_fallback)
             .then(|| {
+                let (camera_to_group, view_rows) =
+                    pattern_groups(grouping.as_ref(), signature.point_offsets());
                 reduced_block_columns(
                     signature.point_pose_offsets(),
                     signature.point_poses(),
                     camera_to_group,
+                    view_rows,
                     camera_dimensions,
                     intrinsic_dimensions,
                     fixed.points,
@@ -236,14 +246,20 @@ impl SparseWorkspace {
             });
         let block_offsets = [layout.camera_offsets(), layout.intrinsic_offsets()].concat();
         let block_dimensions = [camera_dimensions, intrinsic_dimensions].concat();
-        let base_block_edges = camera_to_group
+        // Each free camera with each free group it is seen through.
+        let pose_group_edges = grouping.as_ref().map_or(Vec::new(), |grouping| {
+            grouping
+                .camera_group_pairs()
+                .iter()
+                .copied()
+                .filter(|&(camera, group)| {
+                    camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0
+                })
+                .collect::<Vec<_>>()
+        });
+        let base_block_edges = pose_group_edges
             .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(camera, group)| {
-                camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0
-            })
-            .map(|(camera, group)| (camera_count + group, camera))
+            .map(|&(camera, group)| (camera_count + group, camera))
             .collect::<Vec<_>>();
         let reduced_nonzero_count = block_columns.as_ref().map_or(0, |block_columns| {
             reduced_nonzero_count(block_columns, &block_dimensions)
@@ -524,7 +540,8 @@ impl SparseWorkspace {
                 camera_dimensions,
                 layout.intrinsic_offsets(),
                 intrinsic_dimensions,
-                camera_to_group,
+                grouping.is_some(),
+                &pose_group_edges,
                 point_count,
                 model.observation_count(),
                 retained_point_work,

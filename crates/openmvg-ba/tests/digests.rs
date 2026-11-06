@@ -35,7 +35,7 @@
 use nalgebra::{Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    ConvergenceReason, Gauge, IntrinsicCertification, IntrinsicVariables, LinearSolver,
+    BundleView, ConvergenceReason, Gauge, IntrinsicCertification, IntrinsicVariables, LinearSolver,
     NativeBundleAdjuster, Observability, PoseVariables, ResidualScale, ResidualSpace, RobustLoss,
     Solution, SolveConfig, SolveError, SolveStatus,
 };
@@ -198,7 +198,7 @@ impl Setup {
                     0.0
                 };
                 let pixel = pixel + Vector2::new(noise.x + outlier, noise.y);
-                BundleObservation::try_new(pose, group, point, pixel).unwrap()
+                BundleObservation::try_new(pose, point, pixel).unwrap()
             })
             .collect();
         for far in 0..self.far_points {
@@ -212,7 +212,7 @@ impl Setup {
                 let pixel = self.groups[group].0.project(&seen.coords).unwrap();
                 let pixel = pixel + Vector2::new(shift, 0.0);
                 let point = points.len() - 1;
-                observations.push(BundleObservation::try_new(pose, group, point, pixel).unwrap());
+                observations.push(BundleObservation::try_new(pose, point, pixel).unwrap());
             }
         }
         let loss = if self.rough {
@@ -220,7 +220,11 @@ impl Setup {
         } else {
             RobustLoss::Squared
         };
-        BundleProblem::builder(poses, intrinsics, points, observations)
+        // One view per pose: view `pose` sees through group `group_of_pose(pose)`.
+        let views = (0..self.scene.poses.len())
+            .map(|pose| BundleView::new(pose, (self.group_of_pose)(pose)))
+            .collect();
+        BundleProblem::builder(poses, intrinsics, views, points, observations)
             .with_residual_space(self.residual_space)
             .with_robust_loss(loss)
             .with_gauge(self.gauge)

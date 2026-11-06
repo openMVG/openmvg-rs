@@ -12,6 +12,7 @@ use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::sparse::api::SparseBundleAdjustmentError;
 
 use super::SparseWorkspaceCore;
+use super::topology::{RowGroups, SelfCalibrationSignature};
 
 pub(in crate::kernel::multi_view::sparse) struct SparseScatter {
     parameter_blocks: Vec<u32>,
@@ -273,16 +274,18 @@ pub(super) fn analyze_reduced_pattern(
     Ok((cholesky, scatter))
 }
 
-/// Analyze the reduced pattern of `core`, whose cameras map to the intrinsic groups
-/// `camera_to_group` (none for calibrated cameras), and keep it with its entry count.
+/// Analyze the reduced pattern of `core`, whose rows see through the intrinsic groups of
+/// `grouping` (none for calibrated cameras), and keep it with its entry count.
 pub(super) fn analyze_direct_pattern(
     core: &mut SparseWorkspaceCore,
-    camera_to_group: &[usize],
+    grouping: Option<&SelfCalibrationSignature>,
 ) -> Result<(), SparseBundleAdjustmentError> {
+    let (camera_to_group, view_rows) = pattern_groups(grouping, core.signature.point_offsets());
     let block_columns = reduced_block_columns(
         core.signature.point_pose_offsets(),
         core.signature.point_poses(),
         camera_to_group,
+        view_rows,
         core.layout.camera_dimensions(),
         core.layout.intrinsic_dimensions(),
         core.signature.fixed_points(),
@@ -335,7 +338,7 @@ pub(super) fn point_cross_offsets(
                 let blocks = [Some((camera, camera_dimensions[camera]))]
                     .into_iter()
                     .chain([model
-                        .intrinsic_group(camera)
+                        .observation_group(observation)
                         .map(|group| (camera_count + group, intrinsic_dimensions[group]))]);
                 for (block, dimension) in blocks.flatten() {
                     if dimension == 0 || marks[block] {
@@ -360,16 +363,51 @@ pub(super) fn point_cross_offsets(
     Ok((offsets, active_block_references))
 }
 
+/// The rows of a self-calibrating topology whose rows name views: the rows of each point, the
+/// view each row names, and the distinct `(camera, group)` pairs the rows see through.
+#[derive(Clone, Copy)]
+pub(super) struct ViewRows<'a> {
+    pub(super) observation_offsets: &'a [usize],
+    pub(super) observation_views: &'a [u32],
+    pub(super) camera_group_pairs: &'a [(usize, usize)],
+}
+
+/// The group table and, when rows name views, the rows of `grouping` for the reduced pattern,
+/// with `observation_offsets` the rows of each point; no groups for calibrated cameras.
+pub(super) fn pattern_groups<'a>(
+    grouping: Option<&'a SelfCalibrationSignature>,
+    observation_offsets: &'a [usize],
+) -> (&'a [usize], Option<ViewRows<'a>>) {
+    match grouping.map(SelfCalibrationSignature::row_groups) {
+        None => (&[], None),
+        Some(RowGroups::PerCamera(camera_to_group)) => (camera_to_group, None),
+        Some(RowGroups::PerView {
+            observation_views,
+            view_groups,
+        }) => (
+            view_groups,
+            grouping.map(|grouping| ViewRows {
+                observation_offsets,
+                observation_views,
+                camera_group_pairs: grouping.camera_group_pairs(),
+            }),
+        ),
+    }
+}
+
 /// The block columns of the reduced pattern: for each pose block, then each intrinsic-group
 /// block, the ascending blocks of its lower triangle, itself included when it has free
 /// coordinates.
 ///
 /// A free point couples every pair of free blocks it observes through. A fixed point couples
 /// only each observing camera with its intrinsic group. A calibrated topology passes no groups.
+/// With `view_rows`, `camera_to_group` holds each view's group, every `(camera, group)` pair a
+/// row sees through is coupled, and a free point's groups are its rows'.
 pub(super) fn reduced_block_columns(
     point_offsets: &[usize],
     observation_cameras: &[u32],
     camera_to_group: &[usize],
+    view_rows: Option<ViewRows<'_>>,
     camera_dimensions: &[usize],
     intrinsic_dimensions: &[usize],
     fixed_points: &[bool],
@@ -380,6 +418,7 @@ pub(super) fn reduced_block_columns(
         point_offsets,
         observation_cameras,
         camera_to_group,
+        view_rows,
         camera_dimensions,
         intrinsic_dimensions,
         fixed_points,
@@ -389,10 +428,12 @@ pub(super) fn reduced_block_columns(
 
 /// [`reduced_block_columns`] with a bitmap of at most `maximum_bitmap_bytes`, beyond which the
 /// columns are ordered sets.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reduced_block_columns_with_bitmap_limit(
     point_offsets: &[usize],
     observation_cameras: &[u32],
     camera_to_group: &[usize],
+    view_rows: Option<ViewRows<'_>>,
     camera_dimensions: &[usize],
     intrinsic_dimensions: &[usize],
     fixed_points: &[bool],
@@ -429,10 +470,21 @@ pub(super) fn reduced_block_columns_with_bitmap_limit(
             columns.insert(camera_count + group, camera_count + group);
         }
     }
+    // Rows that name views couple every pair they see through, fixed points' rows included.
+    if let Some(rows) = view_rows {
+        for &(camera, group) in rows.camera_group_pairs {
+            if camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0 {
+                columns.insert(camera, camera_count + group);
+            }
+        }
+    }
     let mut active_blocks = Vec::new();
     for point in 0..point_offsets.len().saturating_sub(1) {
         let cameras = &observation_cameras[point_offsets[point]..point_offsets[point + 1]];
         if !fixed_points.is_empty() && fixed_points[point] {
+            if view_rows.is_some() {
+                continue;
+            }
             for &camera in cameras {
                 let camera = camera as usize;
                 if let Some((group_block, group_dimension)) = group(camera)
@@ -450,10 +502,21 @@ pub(super) fn reduced_block_columns_with_bitmap_limit(
             if camera_dimensions[camera] > 0 {
                 active_blocks.push(camera);
             }
-            if let Some((group_block, group_dimension)) = group(camera)
+            if view_rows.is_none()
+                && let Some((group_block, group_dimension)) = group(camera)
                 && group_dimension > 0
             {
                 active_blocks.push(group_block);
+            }
+        }
+        if let Some(rows) = view_rows {
+            let point_rows = rows.observation_offsets[point]..rows.observation_offsets[point + 1];
+            for &view in &rows.observation_views[point_rows] {
+                if let Some((group_block, group_dimension)) = group(view as usize)
+                    && group_dimension > 0
+                {
+                    active_blocks.push(group_block);
+                }
             }
         }
         active_blocks.sort_unstable();

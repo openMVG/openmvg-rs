@@ -32,30 +32,24 @@ use openmvg_core::{
 };
 
 impl Lowered {
-    /// Lower a pixel problem that refines intrinsic groups, with their radial table. Pixels are
-    /// measured from each group's principal point, which stays fixed. A fixed group the radial
-    /// model cannot represent keeps its camera instead, and its pixels stay raw: a fisheye or
-    /// spherical group, or a pinhole or Brown-Conrady group with unequal focal lengths, `k3` or
-    /// tangential distortion; any other fixed group takes the radial model, so the solves that
-    /// need no fixed lens are unchanged. A group no observation uses stays out of the table and
-    /// keeps its input values. A pose no observation sees is held at its input, which the direct
-    /// solver needs: the kernel would otherwise carry a free block without information. The other
-    /// poses keep the gauge plan's masks, as with fixed intrinsics.
+    /// Lower a pixel problem that refines intrinsic groups, with their radial table.
+    ///
+    /// Pixels are measured from each group's principal point, which stays fixed. A fixed group the
+    /// radial model cannot represent keeps its camera instead, and its pixels stay raw: a fisheye
+    /// or spherical group, or a pinhole or Brown-Conrady group with unequal focal lengths, `k3` or
+    /// tangential distortion; every other group takes the radial model. A group no observation
+    /// uses stays out of the table and keeps its input values. A pose no observation sees is held
+    /// at its input, because the direct solver cannot factor a free block without information; the
+    /// other poses keep the gauge plan's masks. When a pose is seen through two or more groups, the
+    /// observations name views.
     pub(super) fn try_self_calibrating(problem: &BundleProblem) -> Result<Self, SolveError> {
-        let intrinsic_indices = super::single_pose_intrinsics(problem).ok_or_else(|| {
-            SolveError::Unsupported(
-                "native self-calibration requires one intrinsic group per observed pose".to_owned(),
-            )
-        })?;
+        let pose_intrinsics = problem.pose_intrinsics();
         if !matches!(problem.residual_space(), ResidualSpace::Pixels) {
             return Err(SolveError::Unsupported(
                 "self-calibration requires pixel residuals".to_owned(),
             ));
         }
-        let mut used = vec![false; problem.intrinsics().len()];
-        for row in problem.observations() {
-            used[row.intrinsic()] = true;
-        }
+        let used = problem.observed_intrinsics();
         let intrinsic_source_order: Vec<usize> = (0..problem.intrinsics().len())
             .filter(|&source| used[source])
             .collect();
@@ -108,14 +102,16 @@ impl Lowered {
                     .then(|| problem.intrinsics()[source].intrinsics().camera().clone())
             })
             .collect();
-        let mut lowered = Self::try_new(problem, plan, |row, camera| {
-            if keeps_lens[row.intrinsic()] {
+        let by_view = pose_intrinsics.is_none();
+        let mut lowered = Self::try_new(problem, plan, by_view, |row, camera| {
+            let intrinsic = problem.view_of(row).intrinsic();
+            if keeps_lens[intrinsic] {
                 return Ok(PixelObservation::new(
                     camera,
                     [row.pixel().x, row.pixel().y],
                 ));
             }
-            let principal = problem.intrinsics()[row.intrinsic()]
+            let principal = problem.intrinsics()[intrinsic]
                 .intrinsics()
                 .camera()
                 .principal_point();
@@ -147,17 +143,24 @@ impl Lowered {
             })
             .collect();
         lowered.intrinsic_source_order = intrinsic_source_order;
-        // An unobserved pose's placeholder block may be one no observation uses: it then takes
-        // the first lowered block, which it never projects through either.
-        lowered.camera_to_intrinsic = lowered
-            .camera_source_order
-            .iter()
-            .map(|&source| {
-                lowered
-                    .intrinsic_group(intrinsic_indices[source])
-                    .unwrap_or(0)
-            })
-            .collect();
+        // An unobserved pose or view takes the first lowered block, which it never projects
+        // through.
+        lowered.camera_to_intrinsic = match &pose_intrinsics {
+            Some(pose_intrinsics) => lowered
+                .camera_source_order
+                .iter()
+                .map(|&source| {
+                    pose_intrinsics[source]
+                        .and_then(|intrinsic| lowered.intrinsic_group(intrinsic))
+                        .unwrap_or(0)
+                })
+                .collect(),
+            None => problem
+                .views()
+                .iter()
+                .map(|view| lowered.intrinsic_group(view.intrinsic()).unwrap_or(0))
+                .collect(),
+        };
         // Nothing determines a pose no observation sees: its placeholder is held, and the raise
         // leaves the pose at its input.
         let observed = observed_cameras(problem);
@@ -173,6 +176,7 @@ impl Lowered {
     fn measurements(&self) -> SelfCalibratingMeasurements<'_> {
         SelfCalibratingMeasurements::new(&self.observations, &self.point_offsets)
             .with_fixed_lenses(&self.fixed_lenses)
+            .with_view_poses(&self.view_frames)
     }
 }
 
@@ -487,7 +491,8 @@ fn refine_self_calibrating(
     // Field borrows, not the helper methods: the solve mutates poses, points, and intrinsics.
     let measurements =
         SelfCalibratingMeasurements::new(&lowered.observations, &lowered.point_offsets)
-            .with_fixed_lenses(&lowered.fixed_lenses);
+            .with_fixed_lenses(&lowered.fixed_lenses)
+            .with_view_poses(&lowered.view_frames);
     let fixed = FixedVariableBlocks {
         camera_poses: &lowered.fixed_poses,
         points: &lowered.fixed_points,
@@ -637,7 +642,7 @@ pub(super) fn with_radial_parameters(
 mod tests {
     use super::*;
     use crate::{
-        BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose,
+        BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleView,
         IntrinsicCertification, IntrinsicVariables, NativeBundleAdjuster, ResidualScale,
         RobustLoss,
     };
@@ -674,7 +679,7 @@ mod tests {
                     let pixel = camera
                         .project(&pose.project_to_camera(position).coords)
                         .unwrap();
-                    BundleObservation::try_new(view, 0, point, pixel).unwrap()
+                    BundleObservation::try_new(view, point, pixel).unwrap()
                 })
             })
             .collect();
@@ -698,12 +703,18 @@ mod tests {
             .iter()
             .map(|point| BundlePoint::try_new(point + Vector3::new(0.01, -0.01, 0.02)).unwrap())
             .collect();
-        let problem = BundleProblem::builder(poses, vec![intrinsic], initial, observations)
-            .with_robust_loss(RobustLoss::Cauchy(ResidualScale::Pixels(
-                PixelThreshold::try_new(2.0).unwrap(),
-            )))
-            .build()
-            .unwrap();
+        let problem = BundleProblem::builder(
+            poses,
+            vec![intrinsic],
+            (0..3).map(|pose| BundleView::new(pose, 0)).collect(),
+            initial,
+            observations,
+        )
+        .with_robust_loss(RobustLoss::Cauchy(ResidualScale::Pixels(
+            PixelThreshold::try_new(2.0).unwrap(),
+        )))
+        .build()
+        .unwrap();
         let config = SolveConfig::default().with_linear_solver(LinearSolver::Direct);
         let options = solver_options(&problem, &config).unwrap();
         let mut lowered = Lowered::try_self_calibrating(&problem).unwrap();

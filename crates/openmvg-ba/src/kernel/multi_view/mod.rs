@@ -79,8 +79,8 @@
 //! points. `ℓ` is L2, Huber, or Cauchy; Cauchy starts with
 //! `min(max_iterations/4, 5)` L2 iterations. `MultiViewMeasurements` picks the
 //! residual: `Angular` (S² logarithm, radians), `FixedPerspective` and
-//! `FixedPerspectiveIndexed` (fixed Core cameras of any model, pixels).
-//! `ScaleGauge::Free` leaves one null direction
+//! `FixedPerspectiveViews` (fixed Core cameras, pixels; the second for views
+//! that share camera poses). `ScaleGauge::Free` leaves one null direction
 //! in `S`, which the final check expects unless a fixed pose, a fixed point, or
 //! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S².
 //!

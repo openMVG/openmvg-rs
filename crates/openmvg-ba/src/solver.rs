@@ -6,7 +6,9 @@ use openmvg_core::camera::{Camera, CameraModel, PinholeCamera};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
 use crate::numerics::refine::StepRejections;
-use crate::{BundleObservation, BundleProblem, IntrinsicVariables, ResidualScale, ResidualSpace};
+use crate::{
+    BundleObservation, BundleProblem, BundleState, IntrinsicVariables, ResidualScale, ResidualSpace,
+};
 
 /// Native linear-solver policy requested by the caller.
 ///
@@ -906,23 +908,20 @@ impl Solution {
     /// For adjuster implementers: check the returned state against the problem's shape and its
     /// fixed blocks, and build the solution.
     ///
-    /// A report claiming quarantined points must use
-    /// [`Self::try_new_with_quarantined_points`] to supply their identities.
+    /// Start `state` from [`BundleProblem::initial_state`] and overwrite the blocks the adjuster
+    /// refined; a block left alone returns its input value. A report that counts quarantined
+    /// points needs [`Self::try_new_with_quarantined_points`], which takes their indices.
+    ///
+    /// # Errors
+    ///
+    /// A [`SolutionError`] when the state's shape differs from the problem's, a value is invalid,
+    /// a fixed block changed, or the report's quarantine count is not zero.
     pub fn try_new(
         problem: &BundleProblem,
-        poses: Vec<WorldToCameraPose>,
-        intrinsics: Vec<CameraIntrinsics>,
-        points: Vec<Point3<f64>>,
+        state: BundleState,
         report: SolveReport,
     ) -> Result<Self, SolutionError> {
-        Self::try_new_with_quarantined_points(
-            problem,
-            poses,
-            intrinsics,
-            points,
-            report,
-            Vec::new(),
-        )
+        Self::try_new_with_quarantined_points(problem, state, report, Vec::new())
     }
 
     /// For adjuster implementers: build the solution of a solve that held some points out
@@ -941,12 +940,15 @@ impl Solution {
     /// break a rule above.
     pub fn try_new_with_quarantined_points(
         problem: &BundleProblem,
-        poses: Vec<WorldToCameraPose>,
-        intrinsics: Vec<CameraIntrinsics>,
-        points: Vec<Point3<f64>>,
+        state: BundleState,
         mut report: SolveReport,
         mut quarantined_points: Vec<usize>,
     ) -> Result<Self, SolutionError> {
+        let BundleState {
+            poses,
+            intrinsics,
+            points,
+        } = state;
         validate_solution_blocks(problem, &poses, &intrinsics, &points)?;
         quarantined_points.sort_unstable();
         if quarantined_points.len() != report.diagnostics.quarantined_point_count
@@ -1039,9 +1041,11 @@ impl Solution {
         report.diagnostics = report.diagnostics.with_quarantined_point_count(quarantined);
         Self::try_new_with_quarantined_points(
             original,
-            self.poses,
-            self.intrinsics,
-            points,
+            BundleState {
+                poses: self.poses,
+                intrinsics: self.intrinsics,
+                points,
+            },
             report,
             quarantined_points,
         )
@@ -1159,11 +1163,12 @@ impl Solution {
                 if quarantined[observation.point()] {
                     return None;
                 }
+                let view = problem.view_of(observation);
                 residual_norm(
                     self.residual_space,
                     observation,
-                    &self.poses[observation.pose()],
-                    self.intrinsics[observation.intrinsic()].camera(),
+                    &self.poses[view.pose()],
+                    self.intrinsics[view.intrinsic()].camera(),
                     &self.points[observation.point()],
                 )
             })
@@ -1297,8 +1302,9 @@ impl Solution {
             let Some(block) = blocks[observation.point()].as_mut() else {
                 continue;
             };
-            let pose = &self.poses[observation.pose()];
-            let camera = self.intrinsics[observation.intrinsic()].camera();
+            let view = problem.view_of(observation);
+            let pose = &self.poses[view.pose()];
+            let camera = self.intrinsics[view.intrinsic()].camera();
             let camera_point = pose
                 .project_to_camera(&self.points[observation.point()])
                 .coords;
@@ -1548,10 +1554,11 @@ fn visit_residual_norms(
         if !active[observation.point()] {
             continue;
         }
-        let pose = solution.map_or(problem.poses()[observation.pose()].pose(), |solution| {
-            &solution.poses[observation.pose()]
+        let view = problem.view_of(observation);
+        let pose = solution.map_or(problem.poses()[view.pose()].pose(), |solution| {
+            &solution.poses[view.pose()]
         });
-        let intrinsic = observation.intrinsic();
+        let intrinsic = view.intrinsic();
         let camera = solution.map_or(
             problem.intrinsics()[intrinsic].intrinsics().camera(),
             |solution| solution.intrinsics[intrinsic].camera(),
@@ -1671,16 +1678,20 @@ pub enum SolveError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SolutionError {
-    /// The returned state changed the anchored pose or requested center-to-center baseline.
+    /// The returned state moved the anchor pose of a
+    /// [`Gauge::FixedBaseline`](crate::Gauge::FixedBaseline) or missed its distance.
     #[error("solution changed its fixed-baseline gauge")]
     GaugeChanged,
-    /// The represented coordinates cannot certify the requested baseline to the relative tolerance.
+    /// The solved distance misses the requested baseline by more than the tolerance, but within
+    /// the rounding of the two camera centers' coordinates: the scene is too far from the
+    /// origin for that distance.
     #[error("solution coordinates cannot represent its fixed-baseline gauge precisely enough")]
     GaugePrecisionLimited,
-    /// The proposal's residual domain differs from the problem being audited.
+    /// The solution's residual space differs from the problem's.
     #[error("solution residual units do not match the problem")]
     ResidualSpaceMismatch,
-    /// Held-out point identities are duplicated, out of bounds, changed, or disagree with the report.
+    /// The quarantined point indices are duplicated, out of range, moved from their input
+    /// positions, or disagree with the report.
     #[error("solution quarantine identities do not match the problem or report")]
     InvalidQuarantine,
     /// The pose, intrinsic or point count differs from the problem's.
@@ -1731,15 +1742,18 @@ pub enum SolutionError {
     InvalidStationarityAudit,
 }
 
-/// Stateful bundle-adjustment implementation.
+/// A bundle adjustment solver: refines a [`BundleProblem`] into a [`Solution`].
 ///
-/// Implementations reject a config that fails [`SolveConfig::validate`] with that error.
+/// The crate's own implementation is `NativeBundleAdjuster` (feature `faer`); another solver
+/// implements this trait to replace it. Implementations reject a config that fails
+/// [`SolveConfig::validate`] with that error, and build their result with [`Solution::try_new`]
+/// or [`Solution::try_new_with_quarantined_points`], which check it against the problem.
 pub trait BundleAdjuster: Send {
     /// Stable implementation identifier, recorded in SfM reports.
     fn name(&self) -> &'static str;
 
-    /// Refine `problem` from its initial state and return the proposal without mutating
-    /// the problem.
+    /// Refine `problem` from its initial state and return the solution; the problem is not
+    /// changed.
     fn solve(
         &mut self,
         problem: &BundleProblem,

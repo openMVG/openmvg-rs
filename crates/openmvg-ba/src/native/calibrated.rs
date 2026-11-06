@@ -25,19 +25,29 @@ impl Lowered<AngularObservation> {
                 "angular BA requires fixed intrinsics".to_owned(),
             ));
         }
-        Self::try_new(problem, calibrated_gauge_plan(problem)?, |row, camera| {
-            let model = problem.intrinsics()[row.intrinsic()].intrinsics().camera();
-            let bearing = model
-                .bearing(row.pixel())
-                .map_err(|error| SolveError::Numerical(error.to_string()))?;
-            Ok(AngularObservation::new(
-                camera,
-                [bearing.x, bearing.y, bearing.z],
-            ))
-        })
+        // A bearing carries its lens, so the kernel cameras stay the poses.
+        Self::try_new(
+            problem,
+            calibrated_gauge_plan(problem)?,
+            false,
+            |row, camera| {
+                let model = problem.intrinsics()[problem.view_of(row).intrinsic()]
+                    .intrinsics()
+                    .camera();
+                let bearing = model
+                    .bearing(row.pixel())
+                    .map_err(|error| SolveError::Numerical(error.to_string()))?;
+                Ok(AngularObservation::new(
+                    camera,
+                    [bearing.x, bearing.y, bearing.z],
+                ))
+            },
+        )
     }
 }
 
+/// Solve an angular problem: the sparse multi-view solve over the bearings of the measured
+/// pixels, with fixed intrinsics.
 pub(super) fn solve_angular(
     problem: &BundleProblem,
     config: &SolveConfig,
@@ -95,82 +105,69 @@ pub(super) fn solve_angular(
 
 impl Lowered {
     /// Lower a pixel problem with fixed intrinsics and its table of fixed cameras: pinhole,
-    /// Brown-Conrady, fisheye or spherical, each projecting in its own Core domain.
+    /// Brown-Conrady, fisheye or spherical, each projecting over its `openmvg-core` domain.
     pub(super) fn try_calibrated(problem: &BundleProblem) -> Result<Self, SolveError> {
         if !matches!(problem.residual_space(), ResidualSpace::Pixels) {
             return Err(SolveError::Unsupported(
-                "direct native lowering supports pixel residuals only".to_owned(),
+                "fixed-intrinsics pixel BA requires pixel residuals".to_owned(),
             ));
         }
         if has_free_intrinsics(problem) {
             return Err(SolveError::Unsupported(
-                "direct native lowering does not support self-calibration".to_owned(),
+                "fixed-intrinsics pixel BA requires every observed intrinsic to be fixed"
+                    .to_owned(),
             ));
         }
-        let mut lowered =
-            Self::try_new(problem, calibrated_gauge_plan(problem)?, |row, camera| {
+        let pose_intrinsics = problem.pose_intrinsics();
+        let mut lowered = Self::try_new(
+            problem,
+            calibrated_gauge_plan(problem)?,
+            pose_intrinsics.is_none(),
+            |row, camera| {
                 Ok(PixelObservation::new(
                     camera,
                     [row.pixel().x, row.pixel().y],
                 ))
-            })?;
-        lowered.lower_fixed_cameras(problem)?;
+            },
+        )?;
+        lowered.lower_fixed_cameras(problem, pose_intrinsics.as_deref())?;
         Ok(lowered)
     }
 
-    /// Fill the table of fixed cameras: the model of each camera, or of each used intrinsic block
-    /// when a pose observes through several.
-    fn lower_fixed_cameras(&mut self, problem: &BundleProblem) -> Result<(), SolveError> {
-        let observed = super::gauge::observed_cameras(problem);
-        let pose_intrinsics = super::single_pose_intrinsics(problem);
-        let indexed_models = pose_intrinsics.is_none();
-        let mut model_destination = vec![usize::MAX; problem.intrinsics().len()];
-        self.cameras = if let Some(mapping) = pose_intrinsics.as_ref() {
-            // A pose without observations contributes no projection: it takes the first
-            // observation's model, which nothing projects through. Its declared variables
-            // remain in the final information and rank assessment.
-            let fallback = problem
-                .observations()
-                .first()
-                .ok_or_else(|| {
-                    SolveError::Internal("calibrated problem has no observations".to_owned())
-                })?
-                .intrinsic();
-            self.camera_source_order
-                .iter()
-                .map(|&source| {
-                    let intrinsic = if observed[source] {
-                        mapping[source]
-                    } else {
-                        fallback
-                    };
-                    problem.intrinsics()[intrinsic]
-                        .intrinsics()
-                        .camera()
-                        .clone()
-                })
-                .collect()
-        } else {
-            let used = problem
-                .observations()
-                .iter()
-                .map(|row| row.intrinsic())
-                .collect::<std::collections::BTreeSet<_>>();
-            used.into_iter()
-                .enumerate()
-                .map(|(destination, source)| {
-                    model_destination[source] = destination;
-                    problem.intrinsics()[source].intrinsics().camera().clone()
-                })
-                .collect()
+    /// Fill the table of fixed cameras: the lens of each lowered camera's pose, from
+    /// `pose_intrinsics`, or of each view when the observations name views. A pose no observation
+    /// sees takes the first observation's lens, which nothing projects through.
+    fn lower_fixed_cameras(
+        &mut self,
+        problem: &BundleProblem,
+        pose_intrinsics: Option<&[Option<usize>]>,
+    ) -> Result<(), SolveError> {
+        let lens = |intrinsic: usize| {
+            problem.intrinsics()[intrinsic]
+                .intrinsics()
+                .camera()
+                .clone()
         };
-        if indexed_models {
-            self.observation_intrinsics = self
-                .observation_source_order
+        self.cameras = match pose_intrinsics {
+            Some(pose_intrinsics) => {
+                let fallback = problem
+                    .observations()
+                    .first()
+                    .map(|row| problem.view_of(row).intrinsic())
+                    .ok_or_else(|| {
+                        SolveError::Internal("calibrated problem has no observations".to_owned())
+                    })?;
+                self.camera_source_order
+                    .iter()
+                    .map(|&source| lens(pose_intrinsics[source].unwrap_or(fallback)))
+                    .collect()
+            }
+            None => problem
+                .views()
                 .iter()
-                .map(|&source| model_destination[problem.observations()[source].intrinsic()])
-                .collect();
-        }
+                .map(|view| lens(view.intrinsic()))
+                .collect(),
+        };
         Ok(())
     }
 }

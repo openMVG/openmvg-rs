@@ -4,13 +4,20 @@
 use nalgebra::{Point2, Point3, Rotation3};
 use openmvg_ba::{
     AuditError, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    ConvergenceReason, IntrinsicVariables, Observability, PoseVariables, Solution, SolutionError,
-    SolveConfig, SolveDiagnostics, SolveReport, SolveStatus, StationarityAudit,
+    BundleView, ConvergenceReason, IntrinsicVariables, Observability, PoseVariables, Solution,
+    SolutionError, SolveConfig, SolveDiagnostics, SolveReport, SolveStatus, StationarityAudit,
 };
 use openmvg_core::{
     camera::Camera,
     model::{CameraIntrinsics, WorldToCameraPose},
 };
+
+/// One view per pose, each seen through intrinsic 0: view `i` is taken from pose `i`.
+fn views(pose_count: usize) -> Vec<BundleView> {
+    (0..pose_count)
+        .map(|pose| BundleView::new(pose, 0))
+        .collect()
+}
 
 fn problem() -> BundleProblem {
     let intrinsic = CameraIntrinsics::try_new(
@@ -25,8 +32,9 @@ fn problem() -> BundleProblem {
             PoseVariables::FIXED.with_translation(true),
         )],
         vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED).unwrap()],
+        views(1),
         vec![BundlePoint::try_new(Point3::new(0.0, 0.0, 4.0)).unwrap()],
-        vec![BundleObservation::try_new(0, 0, 0, Point2::new(32.0, 24.0)).unwrap()],
+        vec![BundleObservation::try_new(0, 0, Point2::new(32.0, 24.0)).unwrap()],
     )
     .build()
     .unwrap()
@@ -65,14 +73,10 @@ fn translation_only_solution_rejects_rotation_changes() {
     )
     .unwrap();
 
+    let mut state = problem.initial_state();
+    state.poses = vec![changed];
     assert_eq!(
-        Solution::try_new(
-            &problem,
-            vec![changed],
-            vec![problem.intrinsics()[0].intrinsics().clone()],
-            vec![*problem.points()[0].position()],
-            report(),
-        ),
+        Solution::try_new(&problem, state, report()),
         Err(SolutionError::FixedPoseChanged { pose: 0 })
     );
 }
@@ -86,14 +90,9 @@ fn translation_only_solution_accepts_translation_changes() {
     )
     .unwrap();
 
-    Solution::try_new(
-        &problem,
-        vec![changed],
-        vec![problem.intrinsics()[0].intrinsics().clone()],
-        vec![*problem.points()[0].position()],
-        report(),
-    )
-    .unwrap();
+    let mut state = problem.initial_state();
+    state.poses = vec![changed];
+    Solution::try_new(&problem, state, report()).unwrap();
 }
 
 #[test]
@@ -101,9 +100,7 @@ fn audit_does_not_certify_gradient_convergence_against_an_invalid_control() {
     let problem = problem();
     let solution = Solution::try_new(
         &problem,
-        vec![problem.poses()[0].pose().clone()],
-        vec![problem.intrinsics()[0].intrinsics().clone()],
-        vec![*problem.points()[0].position()],
+        problem.initial_state(),
         report_with(SolveStatus::Converged(ConvergenceReason::Gradient)),
     )
     .unwrap();
@@ -134,6 +131,8 @@ mod fixed_contract_regressions {
         camera::{Camera, CameraModel},
         model::{CameraIntrinsics, WorldToCameraPose},
     };
+
+    use super::views;
 
     fn evidence_report() -> SolveReport {
         SolveReport::try_new(
@@ -169,21 +168,20 @@ mod fixed_contract_regressions {
                 BundleIntrinsic::try_new(initial, IntrinsicVariables::FIXED.with_focal(true))
                     .unwrap(),
             ],
+            views(1),
             vec![BundlePoint::try_new(Point3::new(0., 0., 4.)).unwrap()],
-            vec![BundleObservation::try_new(0, 0, 0, Point2::new(32., 24.)).unwrap()],
+            vec![BundleObservation::try_new(0, 0, Point2::new(32., 24.)).unwrap()],
         )
         .build()
         .unwrap();
         let changed =
             CameraIntrinsics::try_new(Camera::try_pinhole(110., 110., 33., 24.).unwrap(), 64, 48)
                 .unwrap();
-        let candidate = Solution::try_new(
-            &problem,
-            vec![WorldToCameraPose::identity()],
-            vec![changed],
-            vec![Point3::new(0., 0., 4.)],
-            evidence_report(),
-        );
+        let mut state = problem.initial_state();
+        state.poses = vec![WorldToCameraPose::identity()];
+        state.intrinsics = vec![changed];
+        state.points = vec![Point3::new(0., 0., 4.)];
+        let candidate = Solution::try_new(&problem, state, evidence_report());
         assert!(
             candidate.is_err(),
             "partial variable mask accepted changed fixed principal point"
@@ -229,7 +227,6 @@ mod fixed_contract_regressions {
                 poses.iter().enumerate().map(move |(pose_id, pose)| {
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera
                             .project(&pose.project_to_camera(point).coords)
@@ -239,6 +236,7 @@ mod fixed_contract_regressions {
                 })
             })
             .collect();
+        let views = views(poses.len());
         BundleProblem::builder(
             poses
                 .into_iter()
@@ -261,6 +259,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            views,
             points
                 .into_iter()
                 .enumerate()
@@ -289,8 +288,9 @@ mod fixed_contract_regressions {
                     PoseVariables::FIXED,
                 )],
                 vec![BundleIntrinsic::try_new(initial.clone(), variables).unwrap()],
+                views(1),
                 vec![BundlePoint::try_new(Point3::new(0., 0., 4.)).unwrap()],
-                vec![BundleObservation::try_new(0, 0, 0, Point2::new(32., 24.)).unwrap()],
+                vec![BundleObservation::try_new(0, 0, Point2::new(32., 24.)).unwrap()],
             )
             .build()
             .unwrap()
@@ -304,14 +304,11 @@ mod fixed_contract_regressions {
         let changed =
             CameraIntrinsics::try_new(Camera::try_pinhole(110., 110., 33., 24.).unwrap(), 64, 48)
                 .unwrap();
-        let proposal = Solution::try_new(
-            &loose,
-            vec![WorldToCameraPose::identity()],
-            vec![changed],
-            vec![Point3::new(0., 0., 4.)],
-            evidence_report(),
-        )
-        .unwrap();
+        let mut state = loose.initial_state();
+        state.poses = vec![WorldToCameraPose::identity()];
+        state.intrinsics = vec![changed];
+        state.points = vec![Point3::new(0., 0., 4.)];
+        let proposal = Solution::try_new(&loose, state, evidence_report()).unwrap();
         assert!(matches!(
             proposal.audit_for_commit(&strict, &SolveConfig::default()),
             Err(openmvg_ba::AuditError::InvalidSolution(
@@ -332,31 +329,13 @@ mod fixed_contract_regressions {
             Vector3::new(1e12, 0., 0.),
             Rotation3::identity(),
         );
-        let mut poses: Vec<_> = problem
-            .poses()
-            .iter()
-            .map(|block| block.pose().clone())
-            .collect();
-        poses[1] = WorldToCameraPose::from_rotation_center(
+        let mut state = problem.initial_state();
+        state.poses[1] = WorldToCameraPose::from_rotation_center(
             Rotation3::identity(),
             Point3::new(1e12 + 1.99, 0., 0.),
         )
         .unwrap();
-        let proposed = Solution::try_new(
-            &problem,
-            poses,
-            problem
-                .intrinsics()
-                .iter()
-                .map(|block| block.intrinsics().clone())
-                .collect(),
-            problem
-                .points()
-                .iter()
-                .map(|block| *block.position())
-                .collect(),
-            evidence_report(),
-        );
+        let proposed = Solution::try_new(&problem, state, evidence_report());
         assert!(
             proposed.is_err(),
             "large origin hid a one-percent baseline error"
@@ -413,17 +392,7 @@ mod fixed_contract_regressions {
             Vector3::zeros(),
             Rotation3::identity(),
         );
-        let candidate = Solution::try_new(
-            &problem,
-            problem.poses().iter().map(|b| b.pose().clone()).collect(),
-            problem
-                .intrinsics()
-                .iter()
-                .map(|b| b.intrinsics().clone())
-                .collect(),
-            problem.points().iter().map(|b| *b.position()).collect(),
-            evidence_report(),
-        );
+        let candidate = Solution::try_new(&problem, problem.initial_state(), evidence_report());
         if let Ok(solution) = candidate {
             assert!(
                 solution
@@ -447,9 +416,8 @@ mod fixed_contract_regressions {
             .observations()
             .iter()
             .map(|o| {
-                if o.pose() == 0 {
+                if o.view() == 0 {
                     BundleObservation::try_new(
-                        0,
                         0,
                         o.point(),
                         camera
@@ -473,6 +441,7 @@ mod fixed_contract_regressions {
                 .map(|b| BundlePose::new(b.pose().clone(), PoseVariables::FREE))
                 .collect(),
             exact.intrinsics().to_vec(),
+            exact.views().to_vec(),
             exact
                 .points()
                 .iter()
@@ -547,7 +516,6 @@ mod fixed_contract_regressions {
                 poses.iter().enumerate().map(move |(pose_id, pose)| {
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera.project(&pose.project_to_camera(p).coords).unwrap(),
                     )
@@ -555,6 +523,7 @@ mod fixed_contract_regressions {
                 })
             })
             .collect();
+        let views = views(poses.len());
         let problem = BundleProblem::builder(
             poses
                 .into_iter()
@@ -577,6 +546,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            views,
             truth
                 .into_iter()
                 .map(|p| BundlePoint::try_new(p + Vector3::new(0.01 * scale, 0., 0.)).unwrap())
@@ -595,8 +565,9 @@ mod fixed_contract_regressions {
         let mut gradients = vec![Vector3::zeros(); solution.points().len()];
         let mut diagonals = gradients.clone();
         for o in problem.observations() {
-            let pose = &solution.poses()[o.pose()];
-            let camera = solution.intrinsics()[o.intrinsic()].camera();
+            let view = problem.views()[o.view()];
+            let pose = &solution.poses()[view.pose()];
+            let camera = solution.intrinsics()[view.intrinsic()].camera();
             let (pixel, jacobian) = camera
                 .project_with_jacobian(
                     &pose.project_to_camera(&solution.points()[o.point()]).coords,
@@ -660,12 +631,18 @@ mod fixed_contract_regressions {
             let pixel = camera
                 .project(&base.poses()[pose].pose().project_to_camera(&truth).coords)
                 .unwrap();
-            observations.push(BundleObservation::try_new(pose, 0, index, pixel).unwrap());
+            // View `pose` is taken from pose `pose`.
+            observations.push(BundleObservation::try_new(pose, index, pixel).unwrap());
         }
-        let problem =
-            BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
-                .build()
-                .unwrap();
+        let problem = BundleProblem::builder(
+            poses,
+            base.intrinsics().to_vec(),
+            base.views().to_vec(),
+            points,
+            observations,
+        )
+        .build()
+        .unwrap();
         let solution = NativeBundleAdjuster::new()
             .solve(&problem, SolveConfig::default())
             .unwrap();
@@ -708,16 +685,23 @@ mod fixed_contract_regressions {
             observations.push(
                 BundleObservation::try_new(
                     pose_id,
-                    0,
                     points.len() - 1,
                     pixel + nalgebra::Vector2::new(30., 0.),
                 )
                 .unwrap(),
             );
         }
-        BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
-            .build()
-            .unwrap()
+        // The base views, and view 3 for the added pose.
+        let views = views(poses.len());
+        BundleProblem::builder(
+            poses,
+            base.intrinsics().to_vec(),
+            views,
+            points,
+            observations,
+        )
+        .build()
+        .unwrap()
     }
 
     #[test]
@@ -752,28 +736,13 @@ mod fixed_contract_regressions {
         )
         .unwrap();
         assert_eq!(stale.observation_count(), None);
-        let poses = solution.poses().to_vec();
-        let intrinsics = solution.intrinsics().to_vec();
-        let points = solution.points().to_vec();
-        assert!(
-            Solution::try_new(
-                &problem,
-                poses.clone(),
-                intrinsics.clone(),
-                points.clone(),
-                stale.clone()
-            )
-            .is_err()
-        );
-        let external = Solution::try_new_with_quarantined_points(
-            &problem,
-            poses,
-            intrinsics,
-            points,
-            stale,
-            vec![held],
-        )
-        .unwrap();
+        let mut state = problem.initial_state();
+        state.poses = solution.poses().to_vec();
+        state.intrinsics = solution.intrinsics().to_vec();
+        state.points = solution.points().to_vec();
+        assert!(Solution::try_new(&problem, state.clone(), stale.clone()).is_err());
+        let external =
+            Solution::try_new_with_quarantined_points(&problem, state, stale, vec![held]).unwrap();
         assert_eq!(
             external.report().observation_count(),
             solution.report().observation_count()
@@ -827,7 +796,6 @@ mod fixed_contract_regressions {
                     };
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera
                             .project(&pose.project_to_camera(point.position()).coords)
@@ -846,6 +814,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            base.views().to_vec(),
             base.points().to_vec(),
             observations,
         )
@@ -989,6 +958,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            base.views().to_vec(),
             base.points().to_vec(),
             base.observations().to_vec(),
         )
@@ -1038,6 +1008,7 @@ mod fixed_contract_regressions {
             let angular = BundleProblem::builder(
                 angular_poses,
                 base.intrinsics().to_vec(),
+                base.views().to_vec(),
                 base.points().to_vec(),
                 base.observations().to_vec(),
             )
@@ -1077,6 +1048,7 @@ mod fixed_contract_regressions {
         let metric = BundleProblem::builder(
             metric_poses,
             base.intrinsics().to_vec(),
+            base.views().to_vec(),
             base.points().to_vec(),
             base.observations().to_vec(),
         )
@@ -1140,7 +1112,8 @@ fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
                 1000.0 + 500.0 * seen.x / seen.z,
                 1000.0 + 500.0 * seen.y / seen.z,
             );
-            BundleObservation::try_new(pose, 0, point, pixel).unwrap()
+            // View `pose` is taken from pose `pose`.
+            BundleObservation::try_new(pose, point, pixel).unwrap()
         })
         .collect();
     let poses: Vec<BundlePose> = centers
@@ -1152,9 +1125,11 @@ fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
             )
         })
         .collect();
+    let views = views(poses.len());
     let problem = BundleProblem::builder(
         poses,
         vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED).unwrap()],
+        views,
         points
             .iter()
             .map(|point| BundlePoint::try_new(*point).unwrap())
@@ -1182,19 +1157,11 @@ fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
         diagnostics,
     )
     .unwrap();
-    let solution = Solution::try_new_with_quarantined_points(
-        &problem,
-        problem
-            .poses()
-            .iter()
-            .map(|pose| pose.pose().clone())
-            .collect(),
-        vec![problem.intrinsics()[0].intrinsics().clone()],
-        points.clone(),
-        report,
-        vec![far_index],
-    )
-    .unwrap();
+    let mut state = problem.initial_state();
+    state.points = points.clone();
+    let solution =
+        Solution::try_new_with_quarantined_points(&problem, state, report, vec![far_index])
+            .unwrap();
 
     assert_eq!(solution.weak_points(&problem), [far_index]);
 }

@@ -15,7 +15,7 @@ Two fixed cameras see nine points; refine the points from a start 5 cm off on ea
 use nalgebra::{Point3, Rotation3, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    IntrinsicVariables, NativeBundleAdjuster, PoseVariables, SolveConfig,
+    BundleView, IntrinsicVariables, NativeBundleAdjuster, PoseVariables, SolveConfig,
 };
 use openmvg_core::camera::{Camera, CameraModel};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
@@ -31,12 +31,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let points: Vec<_> =
         (0..9).map(|i| Point3::new(f64::from(i % 3) - 0.5, f64::from(i / 3) - 1.0, 5.0)).collect();
 
-    // One observation per camera and point: (pose index, intrinsic index, point index, pixel).
+    // One view per pose, each seen through intrinsic 0: (pose index, intrinsic index).
+    let views = (0..poses.len()).map(|pose_index| BundleView::new(pose_index, 0)).collect();
+    // One observation per view and point: (view index, point index, pixel).
     let mut observations = Vec::new();
-    for (pose_index, pose) in poses.iter().enumerate() {
+    for (view_index, pose) in poses.iter().enumerate() {
         for (point_index, point) in points.iter().enumerate() {
             let pixel = camera.project(&pose.project_to_camera(point).coords)?;
-            observations.push(BundleObservation::try_new(pose_index, 0, point_index, pixel)?);
+            observations.push(BundleObservation::try_new(view_index, point_index, pixel)?);
         }
     }
 
@@ -45,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let problem = BundleProblem::builder(
         poses.into_iter().map(|pose| BundlePose::new(pose, PoseVariables::FIXED)).collect(),
         vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED)?],
+        views,
         start.collect::<Result<_, _>>()?,
         observations,
     )

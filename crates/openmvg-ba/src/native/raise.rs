@@ -9,7 +9,7 @@ use super::lower::Lowered;
 use super::reporting::{map_solution_error, solve_report};
 use super::self_calibration::with_radial_parameters;
 use crate::kernel::multi_view::sparse::SparseBundleAdjustmentReport;
-use crate::{BundleProblem, Solution, SolveError};
+use crate::{BundleProblem, BundleState, Solution, SolveError};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
 /// The solution of `problem` at the state of `lowered` after the solve `native_report`
@@ -91,9 +91,11 @@ pub(super) fn raise<O>(
     let report = solve_report(native_report, preflight)?;
     Solution::try_new(
         problem,
-        poses,
-        intrinsics,
-        points,
+        BundleState {
+            poses,
+            intrinsics,
+            points,
+        },
         report.with_unconstrained_intrinsics(unconstrained_intrinsics),
     )
     .map_err(map_solution_error)

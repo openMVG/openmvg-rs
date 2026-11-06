@@ -199,26 +199,29 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         [0.4, -0.7, 6.1],
         [-0.1, -0.4, 4.8],
     ];
+    // View `v` sees through camera model `v` from pose `view_poses[v]`: pose 1 has two views.
+    let view_poses = [0, 1, 1, 2];
+    // The oracle's rows name their pose and calibration; the kernel's rows name their view.
     let mut observations = Vec::new();
     let mut selectors = Vec::new();
+    let mut view_observations = Vec::new();
     for point in truth_points {
-        // Aliases of pose1 are deliberately separated by a fixed-pose row.
+        // A fixed-pose row separates the two rows of pose 1, so its aliases are not adjacent.
         for (physical, intrinsic) in [(1, 1), (0, 0), (1, 2), (2, 3)] {
             let camera_point = rotation(truth_poses[physical]) * Vector3::from(point)
                 + Vector3::from(truth_poses[physical].translation);
-            observations.push(PixelObservation::new(
-                physical,
-                calibrations[intrinsic].project(camera_point),
-            ));
+            let pixel = calibrations[intrinsic].project(camera_point);
+            observations.push(PixelObservation::new(physical, pixel));
             selectors.push(intrinsic);
+            view_observations.push(PixelObservation::new(intrinsic, pixel));
         }
     }
     let offsets = [0, 4, 8, 12, 16, 20, 24, 28, 32];
-    let measurements = MultiViewMeasurements::FixedPerspectiveIndexed {
-        observations: &observations,
+    let measurements = MultiViewMeasurements::FixedPerspectiveViews {
+        observations: &view_observations,
         point_offsets: &offsets,
         cameras: &cameras,
-        observation_intrinsics: &selectors,
+        view_poses: &view_poses,
     };
     let masks = [
         PoseVariables::FIXED,
@@ -351,13 +354,15 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
             "{name}: full gradient"
         );
         if name == "direct" {
-            let mut changed = selectors.clone();
-            changed[0] = 2;
-            let changed_measurements = MultiViewMeasurements::FixedPerspectiveIndexed {
-                observations: &observations,
+            // The camera of each row is the topology, not the lens its view sees through: moving
+            // the first row from a view of pose 1 to the view of pose 0 changes it.
+            let mut changed = view_observations.clone();
+            changed[0].camera = 0;
+            let changed_measurements = MultiViewMeasurements::FixedPerspectiveViews {
+                observations: &changed,
                 point_offsets: &offsets,
                 cameras: &cameras,
-                observation_intrinsics: &changed,
+                view_poses: &view_poses,
             };
             assert_eq!(
                 refine_ba_multi_view_sparse_with_factors(

@@ -9,8 +9,8 @@ pub(crate) mod native;
 #[doc(no_inline)]
 pub use openmvg_ba::{
     AuditError, BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose,
-    BundleProblem, BundleProblemBuilder, ConvergenceReason, Gauge, IntrinsicCertification,
-    IntrinsicVariables, LinearSolver, NativeBundleAdjuster, Observability,
+    BundleProblem, BundleProblemBuilder, BundleState, BundleView, ConvergenceReason, Gauge,
+    IntrinsicCertification, IntrinsicVariables, LinearSolver, NativeBundleAdjuster, Observability,
     ObservabilityDiagnostics, PoseVariables, ProblemError, ResidualScale, ResidualSpace,
     RobustLoss, Solution, SolutionError, SolveConfig, SolveDiagnostics, SolveError, SolveReport,
     SolveStatus, StationarityAudit,

@@ -374,26 +374,7 @@ impl BundleAdjustmentBackend for RmseRegressingSeedBa {
         )
         .unwrap();
         Ok(BaBackendStatus::Proposed(Box::new(
-            openmvg_sfm::ba::Solution::try_new(
-                problem,
-                problem
-                    .poses()
-                    .iter()
-                    .map(|camera| camera.pose().clone())
-                    .collect(),
-                problem
-                    .intrinsics()
-                    .iter()
-                    .map(|intrinsic| intrinsic.intrinsics().clone())
-                    .collect(),
-                problem
-                    .points()
-                    .iter()
-                    .map(|point| *point.position())
-                    .collect(),
-                report,
-            )
-            .unwrap(),
+            openmvg_sfm::ba::Solution::try_new(problem, problem.initial_state(), report).unwrap(),
         )))
     }
 }

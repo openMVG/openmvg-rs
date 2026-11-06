@@ -205,7 +205,11 @@ pub fn bundle_solution_with_diagnostics(
         Ok(report) => report,
         Err(error) => panic!("test report must be valid: {error}"),
     };
-    match openmvg_ba::Solution::try_new(problem, poses, intrinsics, points, report) {
+    let mut state = problem.initial_state();
+    state.poses = poses;
+    state.intrinsics = intrinsics;
+    state.points = points;
+    match openmvg_ba::Solution::try_new(problem, state, report) {
         Ok(solution) => solution,
         Err(error) => panic!("test solution must be valid: {error}"),
     }

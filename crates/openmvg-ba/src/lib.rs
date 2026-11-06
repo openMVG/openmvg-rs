@@ -10,8 +10,10 @@
 //!
 //! ## Start here
 //!
-//! - [`BundleProblem::builder`] takes the initial poses, intrinsics, points and observations,
-//!   and the objective: the [`ResidualSpace`], the [`RobustLoss`] and the [`Gauge`].
+//! - [`BundleProblem::builder`] takes the initial poses, intrinsics, views, points and
+//!   observations, and the objective: the [`ResidualSpace`], the [`RobustLoss`] and the [`Gauge`].
+//!   A [`BundleView`] pairs a pose with the intrinsics it is seen through, and each
+//!   [`BundleObservation`] measures one point in one view.
 //! - [`NativeBundleAdjuster`] solves it with Levenberg-Marquardt on the reduced camera system
 //!   that [`LinearSolver`] describes.
 //! - The returned [`Solution`] holds the refined state and a [`SolveReport`]. The problem stays
@@ -27,7 +29,7 @@
 //! use nalgebra::{Point3, Rotation3, Vector3};
 //! use openmvg_ba::{
 //!     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-//!     IntrinsicVariables, NativeBundleAdjuster, PoseVariables, SolveConfig,
+//!     BundleView, IntrinsicVariables, NativeBundleAdjuster, PoseVariables, SolveConfig,
 //! };
 //! use openmvg_core::camera::{Camera, CameraModel};
 //! use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
@@ -42,12 +44,14 @@
 //! let points: Vec<_> =
 //!     (0..9).map(|i| Point3::new(f64::from(i % 3) - 0.5, f64::from(i / 3) - 1.0, 5.0)).collect();
 //!
-//! // One observation per camera and point: (pose index, intrinsic index, point index, pixel).
+//! // One view per pose, each seen through intrinsic 0: (pose index, intrinsic index).
+//! let views = (0..poses.len()).map(|pose_index| BundleView::new(pose_index, 0)).collect();
+//! // One observation per view and point: (view index, point index, pixel).
 //! let mut observations = Vec::new();
-//! for (pose_index, pose) in poses.iter().enumerate() {
+//! for (view_index, pose) in poses.iter().enumerate() {
 //!     for (point_index, point) in points.iter().enumerate() {
 //!         let pixel = camera.project(&pose.project_to_camera(point).coords)?;
-//!         observations.push(BundleObservation::try_new(pose_index, 0, point_index, pixel)?);
+//!         observations.push(BundleObservation::try_new(view_index, point_index, pixel)?);
 //!     }
 //! }
 //!
@@ -56,6 +60,7 @@
 //! let problem = BundleProblem::builder(
 //!     poses.into_iter().map(|pose| BundlePose::new(pose, PoseVariables::FIXED)).collect(),
 //!     vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED)?],
+//!     views,
 //!     start.collect::<Result<_, _>>()?,
 //!     observations,
 //! )
@@ -179,8 +184,9 @@
 //!
 //! ## Learning path
 //!
-//! 1. [`BundleProblem`]: the variables (poses, intrinsics, points), the observations, and the
-//!    objective ([`ResidualSpace`], [`RobustLoss`], [`Gauge`]).
+//! 1. [`BundleProblem`]: the variables (poses, intrinsics, points), the views that pair poses
+//!    with intrinsics, the observations, and the objective ([`ResidualSpace`], [`RobustLoss`],
+//!    [`Gauge`]).
 //! 2. [`NativeBundleAdjuster`]: how the problem is solved, and the [`LinearSolver`] choices for
 //!    the camera system.
 //! 3. [`Solution`] and [`SolveReport`]: the refined state, the convergence status, and the
@@ -251,8 +257,8 @@ pub use native::{NativePreflight, NativePreflightStatus};
 pub use numerics::refine::{StepRejection, StepRejections};
 pub use problem::{
     BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    BundleProblemBuilder, Gauge, IntrinsicCertification, IntrinsicVariables, PoseVariables,
-    ProblemError, ResidualScale, ResidualSpace, RobustLoss,
+    BundleProblemBuilder, BundleState, BundleView, Gauge, IntrinsicCertification,
+    IntrinsicVariables, PoseVariables, ProblemError, ResidualScale, ResidualSpace, RobustLoss,
 };
 pub use solver::{
     AuditError, BundleAdjuster, ConvergenceReason, LinearSolver, Observability,

@@ -61,11 +61,16 @@ impl RadialCamera {
 /// through a fixed camera ([`with_fixed_lenses`](Self::with_fixed_lenses)) applies that camera's
 /// own principal point, so its rows stay raw image pixels. One table can mix both kinds of rows,
 /// one kind per group.
+///
+/// Rows name their camera, or, with [`with_view_poses`](Self::with_view_poses), their view: then
+/// the camera-to-group map is a view-to-group map, and each view is taken from the camera pose
+/// `view_poses` gives it, so views that share a pose can see through different groups.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelfCalibratingMeasurements<'a> {
     pub(super) observations: &'a [PixelObservation],
     pub(super) point_offsets: &'a [usize],
     pub(super) fixed: &'a [Option<Camera>],
+    pub(super) view_poses: &'a [usize],
 }
 
 impl<'a> SelfCalibratingMeasurements<'a> {
@@ -78,7 +83,15 @@ impl<'a> SelfCalibratingMeasurements<'a> {
             observations,
             point_offsets,
             fixed: &[],
+            view_poses: &[],
         }
+    }
+
+    /// Let rows name views, each taken from camera pose `view_poses[view]`; empty when rows name
+    /// cameras. The camera-to-group map then holds one group per view.
+    pub const fn with_view_poses(mut self, view_poses: &'a [usize]) -> Self {
+        self.view_poses = view_poses;
+        self
     }
 
     /// See some intrinsic groups through a fixed camera instead of their radial lens.
@@ -115,6 +128,12 @@ impl<'a> SelfCalibratingMeasurements<'a> {
     pub(in crate::kernel::multi_view) const fn point_offsets(self) -> &'a [usize] {
         self.point_offsets
     }
+
+    /// The camera pose of each view; empty when rows name cameras.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) const fn view_poses(self) -> &'a [usize] {
+        self.view_poses
+    }
 }
 
 /// The observation model of `measurements` with per-camera intrinsics, or with intrinsic groups
@@ -139,6 +158,7 @@ pub(in crate::kernel::multi_view) fn radial_model<'a>(
         ),
     }
     .with_fixed_lenses(measurements.fixed)
+    .with_view_frames(measurements.view_poses)
 }
 
 /// Zero-copy radial self-calibration problem description.

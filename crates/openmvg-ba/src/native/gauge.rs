@@ -46,11 +46,7 @@ pub(super) fn common_pose_variables(
 /// An unobserved camera enters no residual, so it never anchors the gauge or sets its scale: one
 /// whose observations were all rejected can sit arbitrarily far away.
 pub(super) fn observed_cameras(problem: &BundleProblem) -> Vec<bool> {
-    let mut observed = vec![false; problem.poses().len()];
-    for observation in problem.observations() {
-        observed[observation.pose()] = true;
-    }
-    observed
+    problem.observed_poses()
 }
 
 /// The free-scale gauge camera: the candidate farthest from the anchor, ties broken towards the
@@ -77,8 +73,8 @@ pub(super) fn farthest_camera(
 /// `2^-32`, about `2e-10`.
 pub(super) fn scale_margin(problem: &BundleProblem) -> f64 {
     let length = crate::kernel::scene_length(problem.observations().iter().map(|row| {
-        (problem.points()[row.point()].position() - problem.poses()[row.pose()].pose().center())
-            .norm_squared()
+        let pose = problem.poses()[problem.view_of(row).pose()].pose();
+        (problem.points()[row.point()].position() - pose.center()).norm_squared()
     }));
     let margin = length * 2.0_f64.powi(-20);
     margin * margin

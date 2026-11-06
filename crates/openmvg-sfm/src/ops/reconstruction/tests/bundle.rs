@@ -170,7 +170,7 @@ fn bundle_problem_uses_only_triangulation_support() {
     let pose_indices: Vec<_> = problem
         .observations()
         .iter()
-        .map(|observation| observation.pose())
+        .map(|observation| problem.views()[observation.view()].pose())
         .collect();
 
     assert_eq!(pose_indices, vec![0, 2]);
