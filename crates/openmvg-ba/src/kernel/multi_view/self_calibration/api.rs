@@ -71,6 +71,7 @@ pub struct SelfCalibratingMeasurements<'a> {
     pub(super) point_offsets: &'a [usize],
     pub(super) fixed: &'a [Option<Camera>],
     pub(super) view_poses: &'a [usize],
+    pub(super) view_sensors: &'a [crate::kernel::RelativePose],
 }
 
 impl<'a> SelfCalibratingMeasurements<'a> {
@@ -84,6 +85,7 @@ impl<'a> SelfCalibratingMeasurements<'a> {
             point_offsets,
             fixed: &[],
             view_poses: &[],
+            view_sensors: &[],
         }
     }
 
@@ -91,6 +93,17 @@ impl<'a> SelfCalibratingMeasurements<'a> {
     /// cameras. The camera-to-group map then holds one group per view.
     pub const fn with_view_poses(mut self, view_poses: &'a [usize]) -> Self {
         self.view_poses = view_poses;
+        self
+    }
+
+    /// See each view of [`Self::with_view_poses`] through the fixed body-to-sensor transform
+    /// `view_sensors[view]`, composed with its camera pose (the identity for a view without a
+    /// sensor); empty when no view has a sensor.
+    pub const fn with_view_sensors(
+        mut self,
+        view_sensors: &'a [crate::kernel::RelativePose],
+    ) -> Self {
+        self.view_sensors = view_sensors;
         self
     }
 
@@ -158,7 +171,8 @@ pub(in crate::kernel::multi_view) fn radial_model<'a>(
         ),
     }
     .with_fixed_lenses(measurements.fixed)
-    .with_view_frames(measurements.view_poses)
+    .with_view_poses(measurements.view_poses)
+    .with_view_sensors(measurements.view_sensors)
 }
 
 /// Zero-copy radial self-calibration problem description.

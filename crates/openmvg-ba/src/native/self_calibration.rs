@@ -40,10 +40,12 @@ impl Lowered {
     /// tangential distortion; every other group takes the radial model. A group no observation
     /// uses stays out of the table and keeps its input values. A pose no observation sees is held
     /// at its input, because the direct solver cannot factor a free block without information; the
-    /// other poses keep the gauge plan's masks. When a pose is seen through two or more groups, the
-    /// observations name views.
+    /// other poses keep the gauge plan's masks. When a pose is seen through two or more groups, or
+    /// a view through a sensor, the observations name views.
     pub(super) fn try_self_calibrating(problem: &BundleProblem) -> Result<Self, SolveError> {
-        let pose_intrinsics = problem.pose_intrinsics();
+        let pose_intrinsics = problem
+            .pose_intrinsics()
+            .filter(|_| !problem.has_observed_sensors());
         if !matches!(problem.residual_space(), ResidualSpace::Pixels) {
             return Err(SolveError::Unsupported(
                 "self-calibration requires pixel residuals".to_owned(),
@@ -176,7 +178,8 @@ impl Lowered {
     fn measurements(&self) -> SelfCalibratingMeasurements<'_> {
         SelfCalibratingMeasurements::new(&self.observations, &self.point_offsets)
             .with_fixed_lenses(&self.fixed_lenses)
-            .with_view_poses(&self.view_frames)
+            .with_view_poses(&self.view_poses)
+            .with_view_sensors(&self.view_sensors)
     }
 }
 
@@ -256,6 +259,7 @@ pub(super) fn solve_self_calibrating(
     let weak: BTreeSet<usize> = if requires_certificate {
         solution
             .weak_points(problem)
+            .map_err(super::reporting::map_solution_error)?
             .into_iter()
             .filter(|&point| !problem.points()[point].is_fixed())
             .collect()
@@ -492,7 +496,8 @@ fn refine_self_calibrating(
     let measurements =
         SelfCalibratingMeasurements::new(&lowered.observations, &lowered.point_offsets)
             .with_fixed_lenses(&lowered.fixed_lenses)
-            .with_view_poses(&lowered.view_frames);
+            .with_view_poses(&lowered.view_poses)
+            .with_view_sensors(&lowered.view_sensors);
     let fixed = FixedVariableBlocks {
         camera_poses: &lowered.fixed_poses,
         points: &lowered.fixed_points,

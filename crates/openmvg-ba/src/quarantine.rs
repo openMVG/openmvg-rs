@@ -56,7 +56,10 @@ pub(crate) const MAX_RESOLVES: usize = 6;
 /// than twice, which have no depth, and those that sit on an observing camera center, collapse
 /// onto their cameras against the scene, or have no parallax.
 #[cfg(feature = "faer")]
-pub(crate) fn degenerate_input_points(problem: &BundleProblem) -> Vec<usize> {
+pub(crate) fn degenerate_input_points(
+    problem: &BundleProblem,
+    view_poses: &[WorldToCameraPose],
+) -> Vec<usize> {
     let mut observation_counts = vec![0_usize; problem.points().len()];
     for observation in problem.observations() {
         observation_counts[observation.point()] += 1;
@@ -65,9 +68,7 @@ pub(crate) fn degenerate_input_points(problem: &BundleProblem) -> Vec<usize> {
     let degenerate_points = degenerate(
         problem.points().len(),
         problem.observations().iter().map(|observation| {
-            let center = problem.poses()[problem.view_of(observation).pose()]
-                .pose()
-                .center();
+            let center = view_poses[observation.view()].center();
             let point = problem.points()[observation.point()].position();
             (observation.point(), (point - center).into())
         }),
@@ -81,12 +82,12 @@ pub(crate) fn degenerate_input_points(problem: &BundleProblem) -> Vec<usize> {
 }
 
 /// Points that sit on an observing camera center, collapse onto their cameras against the scene, or
-/// have no parallax at the given state, in ascending order. The scene is measured on the
-/// observations of the points not `quarantined` (ascending), which keep their input positions out
-/// of the solved system.
+/// have no parallax at the state of `view_poses` and `points`, in ascending order. The scene is
+/// measured on the observations of the points not `quarantined` (ascending), which keep their
+/// input positions out of the solved system.
 pub(crate) fn degenerate_points(
     problem: &BundleProblem,
-    poses: &[WorldToCameraPose],
+    view_poses: &[WorldToCameraPose],
     points: &[Point3<f64>],
     quarantined: &[usize],
 ) -> Vec<usize> {
@@ -97,8 +98,8 @@ pub(crate) fn degenerate_points(
             .iter()
             .filter(|observation| quarantined.binary_search(&observation.point()).is_err())
             .map(|observation| {
-                let pose = &poses[problem.view_of(observation).pose()];
-                let offset = points[observation.point()] - pose.center();
+                let center = view_poses[observation.view()].center();
+                let offset = points[observation.point()] - center;
                 (observation.point(), offset.into())
             }),
     )

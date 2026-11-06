@@ -416,16 +416,14 @@ fn ray_intersection(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera = model.camera(observation);
         let direction_camera = model.observation_bearing(observation)?;
-        let direction_world = normalize(&transpose_multiply(
-            &poses[camera].rotation,
-            &direction_camera,
-        ))?;
-        let center = transpose_multiply(
-            &poses[camera].rotation,
-            &poses[camera].translation.map(|value| -value),
-        );
+        let (direction_world, center) = model.with_observation_pose(observation, poses, |pose| {
+            (
+                normalize(&transpose_multiply(&pose.rotation, &direction_camera)),
+                transpose_multiply(&pose.rotation, &pose.translation.map(|value| -value)),
+            )
+        });
+        let direction_world = direction_world?;
         let projector: [[f64; 3]; 3] = std::array::from_fn(|row| {
             std::array::from_fn(|column| {
                 (row == column) as u8 as f64 - direction_world[row] * direction_world[column]
@@ -464,8 +462,9 @@ fn linearize_track(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera = model.camera(observation);
-        let camera_point = transform(&poses[camera], point);
+        let (camera_point, rotation) = model.with_observation_pose(observation, poses, |pose| {
+            (transform(pose, point), pose.rotation)
+        });
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }
@@ -482,7 +481,7 @@ fn linearize_track(
                     * (0..3)
                         .map(|camera_coordinate| {
                             projection.jacobian[residual][camera_coordinate]
-                                * poses[camera].rotation[camera_coordinate][world]
+                                * rotation[camera_coordinate][world]
                         })
                         .sum::<f64>()
             });
@@ -518,7 +517,8 @@ fn track_cost(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera_point = transform(&poses[model.camera(observation)], point);
+        let camera_point =
+            model.with_observation_pose(observation, poses, |pose| transform(pose, point));
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }

@@ -726,21 +726,45 @@ impl SolveReport {
     }
 }
 
+/// Whether two poses have the same rotation and center bits.
+#[cfg(feature = "faer")]
+fn same_pose_bits(left: &WorldToCameraPose, right: &WorldToCameraPose) -> bool {
+    fn bits(pose: &WorldToCameraPose) -> impl Iterator<Item = u64> + '_ {
+        let values = pose
+            .rotation()
+            .matrix()
+            .iter()
+            .chain(pose.center().coords.iter());
+        values.map(|value| value.to_bits())
+    }
+    bits(left).eq(bits(right))
+}
+
 fn validate_solution_blocks(
     problem: &BundleProblem,
     poses: &[WorldToCameraPose],
     intrinsics: &[CameraIntrinsics],
     points: &[Point3<f64>],
+    sensors: &[WorldToCameraPose],
 ) -> Result<(), SolutionError> {
     if poses.len() != problem.poses().len()
         || intrinsics.len() != problem.intrinsics().len()
         || points.len() != problem.points().len()
+        || sensors.len() != problem.sensors().len()
     {
         return Err(SolutionError::ShapeMismatch);
     }
+    // Every `WorldToCameraPose` constructor validates, so poses and sensors need only the mask
+    // checks.
+    for (index, (sensor, initial)) in sensors.iter().zip(problem.sensors()).enumerate() {
+        let input = initial.body_to_sensor();
+        if (!initial.variables().rotation() && sensor.rotation() != input.rotation())
+            || (!initial.variables().translation() && sensor.center() != input.center())
+        {
+            return Err(SolutionError::FixedSensorChanged { sensor: index });
+        }
+    }
     for (index, (pose, initial)) in poses.iter().zip(problem.poses()).enumerate() {
-        pose.validate()
-            .map_err(|_| SolutionError::InvalidPose { pose: index })?;
         if (!initial.variables().rotation() && pose.rotation() != initial.pose().rotation())
             || (!initial.variables().translation() && pose.center() != initial.pose().center())
         {
@@ -892,6 +916,7 @@ pub struct Solution {
     poses: Vec<WorldToCameraPose>,
     intrinsics: Vec<CameraIntrinsics>,
     points: Vec<Point3<f64>>,
+    sensors: Vec<WorldToCameraPose>,
     residual_space: ResidualSpace,
     report: SolveReport,
     quarantined_points: Vec<usize>,
@@ -948,8 +973,9 @@ impl Solution {
             poses,
             intrinsics,
             points,
+            sensors,
         } = state;
-        validate_solution_blocks(problem, &poses, &intrinsics, &points)?;
+        validate_solution_blocks(problem, &poses, &intrinsics, &points, &sensors)?;
         quarantined_points.sort_unstable();
         if quarantined_points.len() != report.diagnostics.quarantined_point_count
             || quarantined_points.windows(2).any(|pair| pair[0] == pair[1])
@@ -974,6 +1000,7 @@ impl Solution {
             poses,
             intrinsics,
             points,
+            sensors,
             residual_space: problem.residual_space(),
             report,
             quarantined_points,
@@ -1045,6 +1072,7 @@ impl Solution {
                 poses: self.poses,
                 intrinsics: self.intrinsics,
                 points,
+                sensors: self.sensors,
             },
             report,
             quarantined_points,
@@ -1070,7 +1098,13 @@ impl Solution {
             return Err(SolutionError::InvalidQuarantine);
         }
         self.points = kept.iter().map(|&point| self.points[point]).collect();
-        validate_solution_blocks(restricted, &self.poses, &self.intrinsics, &self.points)?;
+        validate_solution_blocks(
+            restricted,
+            &self.poses,
+            &self.intrinsics,
+            &self.points,
+            &self.sensors,
+        )?;
         let active = vec![true; self.points.len()];
         let initial = active_objective_metrics(restricted, &active, None)?;
         let final_metrics = active_objective_metrics(restricted, &active, Some(&self))?;
@@ -1093,6 +1127,40 @@ impl Solution {
     #[must_use]
     pub fn intrinsics(&self) -> &[CameraIntrinsics] {
         &self.intrinsics
+    }
+
+    /// Returned body-to-sensor transforms, one per problem sensor, in problem order; empty without
+    /// rigs.
+    #[must_use]
+    pub fn sensors(&self) -> &[WorldToCameraPose] {
+        &self.sensors
+    }
+
+    /// The returned world-to-camera pose of every view of `problem`, in problem order: its pose,
+    /// or, through a sensor, the sensor composed with it.
+    ///
+    /// # Errors
+    ///
+    /// [`SolutionError::ShapeMismatch`] if `problem`'s pose, intrinsic, point or sensor count
+    /// differs from this solution's: `problem` must be the problem this solution answers.
+    /// [`SolutionError::InvalidPose`], naming the view's pose, if a composed camera center is not
+    /// finite.
+    pub fn view_poses(
+        &self,
+        problem: &BundleProblem,
+    ) -> Result<Vec<WorldToCameraPose>, SolutionError> {
+        if self.poses.len() != problem.poses().len()
+            || self.intrinsics.len() != problem.intrinsics().len()
+            || self.points.len() != problem.points().len()
+            || self.sensors.len() != problem.sensors().len()
+        {
+            return Err(SolutionError::ShapeMismatch);
+        }
+        problem
+            .view_poses(&self.poses, &self.sensors)
+            .map_err(|view| SolutionError::InvalidPose {
+                pose: problem.views()[view].pose(),
+            })
     }
 
     /// Returned world-frame points, one per problem point, in problem order.
@@ -1144,12 +1212,7 @@ impl Solution {
         if self.residual_space != problem.residual_space() {
             return Err(SolutionError::ResidualSpaceMismatch);
         }
-        if self.poses.len() != problem.poses().len()
-            || self.intrinsics.len() != problem.intrinsics().len()
-            || self.points.len() != problem.points().len()
-        {
-            return Err(SolutionError::ShapeMismatch);
-        }
+        let view_poses = self.view_poses(problem)?;
         let mut quarantined = vec![false; self.points.len()];
         for &point in &self.quarantined_points {
             if let Some(flag) = quarantined.get_mut(point) {
@@ -1163,12 +1226,11 @@ impl Solution {
                 if quarantined[observation.point()] {
                     return None;
                 }
-                let view = problem.view_of(observation);
                 residual_norm(
                     self.residual_space,
                     observation,
-                    &self.poses[view.pose()],
-                    self.intrinsics[view.intrinsic()].camera(),
+                    &view_poses[observation.view()],
+                    self.intrinsics[problem.view_of(observation).intrinsic()].camera(),
                     &self.points[observation.point()],
                 )
             })
@@ -1234,6 +1296,11 @@ impl Solution {
                 .iter()
                 .map(|point| *point.position())
                 .collect();
+            self.sensors = problem
+                .sensors()
+                .iter()
+                .map(|sensor| sensor.body_to_sensor().clone())
+                .collect();
             // The input's rank and gradient need not match the accepted proposal.
             // Quarantine scope and held-intrinsic attempt decisions remain unchanged.
             self.report.diagnostics.invalidate_returned_state();
@@ -1249,25 +1316,16 @@ impl Solution {
         self
     }
 
-    /// Conservative equality for reusing a certificate without reassessment.
+    /// Conservative equality for reusing a certificate without reassessment: poses, sensors and
+    /// points compare by bits.
     #[cfg(feature = "faer")]
     fn has_input_geometry(&self, problem: &BundleProblem) -> bool {
         self.poses.len() == problem.poses().len()
             && self.intrinsics.len() == problem.intrinsics().len()
             && self.points.len() == problem.points().len()
-            && self.poses.iter().zip(problem.poses()).all(|(pose, input)| {
-                pose.rotation()
-                    .matrix()
-                    .iter()
-                    .zip(input.pose().rotation().matrix().iter())
-                    .all(|(value, initial)| value.to_bits() == initial.to_bits())
-                    && pose
-                        .center()
-                        .coords
-                        .iter()
-                        .zip(input.pose().center().coords.iter())
-                        .all(|(value, initial)| value.to_bits() == initial.to_bits())
-            })
+            && self.sensors.len() == problem.sensors().len()
+            && (self.poses.iter().zip(problem.poses()))
+                .all(|(pose, input)| same_pose_bits(pose, input.pose()))
             && self
                 .intrinsics
                 .iter()
@@ -1284,6 +1342,8 @@ impl Solution {
                         .zip(input.position().coords.iter())
                         .all(|(value, initial)| value.to_bits() == initial.to_bits())
                 })
+            && (self.sensors.iter().zip(problem.sensors()))
+                .all(|(sensor, input)| same_pose_bits(sensor, input.body_to_sensor()))
     }
 
     /// Weak points of this solution: points seen by cameras that cannot project them, sitting on
@@ -1294,17 +1354,20 @@ impl Solution {
     /// Such a point carries no usable depth, so landmarks built from it must not be trusted. The
     /// native adjuster already holds them out of the system it solves
     /// ([`SolveDiagnostics::quarantined_point_count`]); this lists them for any solution.
-    #[must_use]
-    pub fn weak_points(&self, problem: &BundleProblem) -> Vec<usize> {
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::view_poses`]: `problem` must be the problem this solution answers.
+    pub fn weak_points(&self, problem: &BundleProblem) -> Result<Vec<usize>, SolutionError> {
+        let view_poses = self.view_poses(problem)?;
         let loss = problem.robust_loss().kernel_loss();
         let mut blocks = vec![Some(Matrix3::zeros()); self.points.len()];
         for observation in problem.observations() {
             let Some(block) = blocks[observation.point()].as_mut() else {
                 continue;
             };
-            let view = problem.view_of(observation);
-            let pose = &self.poses[view.pose()];
-            let camera = self.intrinsics[view.intrinsic()].camera();
+            let pose = &view_poses[observation.view()];
+            let camera = self.intrinsics[problem.view_of(observation).intrinsic()].camera();
             let camera_point = pose
                 .project_to_camera(&self.points[observation.point()])
                 .coords;
@@ -1355,7 +1418,7 @@ impl Solution {
         }
         for point in crate::quarantine::degenerate_points(
             problem,
-            &self.poses,
+            &view_poses,
             &self.points,
             &self.quarantined_points,
         ) {
@@ -1363,7 +1426,7 @@ impl Solution {
                 degenerate[point] = true;
             }
         }
-        blocks
+        Ok(blocks
             .iter()
             .enumerate()
             .filter(|(point, block)| {
@@ -1379,7 +1442,7 @@ impl Solution {
                         }))
             })
             .map(|(point, _)| point)
-            .collect()
+            .collect())
     }
 
     /// Check that this solution of `problem` is safe to use.
@@ -1405,8 +1468,14 @@ impl Solution {
                 SolutionError::ResidualSpaceMismatch,
             ));
         }
-        validate_solution_blocks(problem, &self.poses, &self.intrinsics, &self.points)
-            .map_err(AuditError::InvalidSolution)?;
+        validate_solution_blocks(
+            problem,
+            &self.poses,
+            &self.intrinsics,
+            &self.points,
+            &self.sensors,
+        )
+        .map_err(AuditError::InvalidSolution)?;
         if self.quarantined_points.iter().any(|&point| {
             point >= problem.points().len()
                 || self.points[point] != *problem.points()[point].position()
@@ -1550,15 +1619,17 @@ fn visit_residual_norms(
     solution: Option<&Solution>,
     mut visit: impl FnMut(f64),
 ) -> Result<(), SolutionError> {
+    let view_poses = match solution {
+        None => problem.input_view_poses(),
+        Some(solution) => problem.view_poses(&solution.poses, &solution.sensors),
+    }
+    .map_err(|_| SolutionError::InvalidReport)?;
     for observation in problem.observations() {
         if !active[observation.point()] {
             continue;
         }
-        let view = problem.view_of(observation);
-        let pose = solution.map_or(problem.poses()[view.pose()].pose(), |solution| {
-            &solution.poses[view.pose()]
-        });
-        let intrinsic = view.intrinsic();
+        let pose = &view_poses[observation.view()];
+        let intrinsic = problem.view_of(observation).intrinsic();
         let camera = solution.map_or(
             problem.intrinsics()[intrinsic].intrinsics().camera(),
             |solution| solution.intrinsics[intrinsic].camera(),
@@ -1694,11 +1765,14 @@ pub enum SolutionError {
     /// positions, or disagree with the report.
     #[error("solution quarantine identities do not match the problem or report")]
     InvalidQuarantine,
-    /// The pose, intrinsic or point count differs from the problem's.
+    /// The pose, intrinsic, point or sensor count differs from the problem's.
     #[error("solution shape does not match the problem")]
     ShapeMismatch,
-    /// A returned pose is not a valid rigid transform.
-    #[error("solution pose {pose} is invalid")]
+    /// A view's pose composed from a returned pose and its sensor has no finite camera center
+    /// ([`Solution::view_poses`]). Every returned pose and sensor is itself a valid rigid
+    /// transform, since every `WorldToCameraPose` constructor checks it, but two finite centers
+    /// can add up to an infinite one.
+    #[error("the camera center of a view of solution pose {pose} is not finite")]
     InvalidPose {
         /// Index of the pose in [`BundleProblem::poses`].
         pose: usize,
@@ -1708,6 +1782,13 @@ pub enum SolutionError {
     InvalidIntrinsic {
         /// Index of the intrinsic block in the problem.
         intrinsic: usize,
+    },
+    /// A rotation or center held fixed by a sensor's [`PoseVariables`](crate::PoseVariables)
+    /// changed.
+    #[error("solution changed fixed sensor {sensor}")]
+    FixedSensorChanged {
+        /// Index of the sensor in [`BundleProblem::sensors`].
+        sensor: usize,
     },
     /// A returned point has a non-finite coordinate.
     #[error("solution point {point} is non-finite")]

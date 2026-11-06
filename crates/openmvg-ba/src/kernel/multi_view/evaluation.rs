@@ -320,7 +320,10 @@ fn evaluate_track_lifecycle_model(
         let mut retained = 0;
         for observation in range.clone() {
             let camera = model.camera(observation);
-            let camera_point = transform(&poses[camera], point);
+            let (camera_point, rotation) =
+                model.with_observation_pose(observation, poses, |pose| {
+                    (transform(pose, point), pose.rotation)
+                });
             let projection = model.project(observation, &camera_point).ok_or(
                 MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,
@@ -340,7 +343,7 @@ fn evaluate_track_lifecycle_model(
                 .maximum_standardized_residual_norm
                 .max(standardized_norm);
             let sqrt_weight = inverse_sigma * loss.sqrt_weight(standardized_norm);
-            let point_jacobian = multiply_2x3_3x3(&projection.jacobian, &poses[camera].rotation);
+            let point_jacobian = multiply_2x3_3x3(&projection.jacobian, &rotation);
             accumulate_hessian(&mut complete_point_hessian, &point_jacobian, sqrt_weight);
 
             let is_inlier = standardized_norm.is_finite()
@@ -429,7 +432,10 @@ fn evaluate_model(
 
         for observation in range.clone() {
             let camera = model.camera(observation);
-            let camera_point = transform(&poses[camera], point);
+            let (camera_point, rotation) =
+                model.with_observation_pose(observation, poses, |pose| {
+                    (transform(pose, point), pose.rotation)
+                });
             let projection = model.project(observation, &camera_point).ok_or(
                 MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,
@@ -454,7 +460,7 @@ fn evaluate_model(
                 track_maximum_standardized_norm.max(standardized_norm);
 
             let sqrt_weight = inverse_sigma * loss.sqrt_weight(standardized_norm);
-            let point_jacobian = multiply_2x3_3x3(&projection.jacobian, &poses[camera].rotation);
+            let point_jacobian = multiply_2x3_3x3(&projection.jacobian, &rotation);
             accumulate_hessian(&mut point_hessian, &point_jacobian, sqrt_weight);
         }
 

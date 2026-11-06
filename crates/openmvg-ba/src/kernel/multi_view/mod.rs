@@ -78,9 +78,10 @@
 //! Gaussian prior terms `½‖L r‖²`, by Levenberg-Marquardt (LM) over poses and
 //! points. `ℓ` is L2, Huber, or Cauchy; Cauchy starts with
 //! `min(max_iterations/4, 5)` L2 iterations. `MultiViewMeasurements` picks the
-//! residual: `Angular` (S² logarithm, radians), `FixedPerspective` and
-//! `FixedPerspectiveViews` (fixed Core cameras, pixels; the second for views
-//! that share camera poses). `ScaleGauge::Free` leaves one null direction
+//! residual: `Angular` and `AngularViews` (S² logarithm, radians),
+//! `FixedPerspective` and `FixedPerspectiveViews` (fixed Core cameras, pixels);
+//! each second variant is for views that share camera poses, optionally through
+//! fixed sensors. `ScaleGauge::Free` leaves one null direction
 //! in `S`, which the final check expects unless a fixed pose, a fixed point, or
 //! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S².
 //!

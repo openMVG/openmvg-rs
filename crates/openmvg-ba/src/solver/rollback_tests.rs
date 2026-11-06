@@ -186,7 +186,7 @@ fn state_changing_roundoff_rollback_cannot_reuse_the_proposal_certificate() {
     let proposal = candidate(&problem, proposed_point, &measured, true, false, focal);
     let increase = proposal.report().final_objective() - proposal.report().initial_objective();
     assert!(increase > 0.0 && increase < 2.0 * f64::EPSILON.sqrt());
-    assert!(!proposal.weak_points(&problem).contains(&0));
+    assert!(!proposal.weak_points(&problem).unwrap().contains(&0));
     assert_eq!(
         proposal.audit_for_commit(&problem, &SolveConfig::default()),
         Err(AuditError::ObjectiveIncreased)
@@ -194,7 +194,7 @@ fn state_changing_roundoff_rollback_cannot_reuse_the_proposal_certificate() {
 
     let rolled_back = proposal.canonicalize_roundoff_non_descent(&problem);
     assert_eq!(rolled_back.points()[0], input_point);
-    assert!(rolled_back.weak_points(&problem).contains(&0));
+    assert!(rolled_back.weak_points(&problem).unwrap().contains(&0));
     assert_eq!(rolled_back.quarantined_points(), [1]);
     assert_eq!(rolled_back.report().observation_count(), Some(2));
     assert_eq!(rolled_back.report().unconstrained_intrinsics(), [1]);

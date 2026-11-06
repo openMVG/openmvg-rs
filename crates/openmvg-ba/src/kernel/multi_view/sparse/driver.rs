@@ -27,7 +27,8 @@
 //!
 //! 1. the options, then the workspace's initial damping;
 //! 2. the topology against the workspace: a self-calibrating solve first checks its fixed-block
-//!    masks against its lens groups, which a calibrated workspace checked at construction;
+//!    masks against its lens groups, which a calibrated workspace checked at construction; then
+//!    the sensors of a rig;
 //! 3. the noise model against the observations;
 //! 4. the problem: the camera and point counts and the gauge camera, the tracks and the cameras
 //!    or lens groups they observe through, the poses, the anchor and the gauge baseline, then

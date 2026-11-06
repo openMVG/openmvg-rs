@@ -96,6 +96,7 @@
 //! | Polishing an estimate, with a known distance between two cameras | [`Gauge::FixedBaseline`], every pose free | the frame of pose `first` and the known scale |
 //! | Polishing an estimate, scale unknown | [`Gauge::Free`], every pose free or one pose fixed | the frame and the scale of the start |
 //! | Known world coordinates of some points | those [`BundlePoint`]s fixed with [`BundlePoint::with_fixed`], [`Gauge::Free`]; with free intrinsics, also one fixed pose | the frame and the scale of the control points |
+//! | A rig whose cameras' mountings are known | views through fixed [`BundleSensor`]s ([`BundleView::with_sensor`]), [`Gauge::Free`] | the frame of the start and the scale of the mountings, when two cameras of one pose see common points or the rig turns (see [`Gauge`]) |
 //!
 //! Do not fix two estimated poses to set the scale. Two held poses fix twelve directions, five
 //! more than the gauge needs, and impose their errors on every other camera and point. The
@@ -257,7 +258,7 @@ pub use native::{NativePreflight, NativePreflightStatus};
 pub use numerics::refine::{StepRejection, StepRejections};
 pub use problem::{
     BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    BundleProblemBuilder, BundleState, BundleView, Gauge, IntrinsicCertification,
+    BundleProblemBuilder, BundleSensor, BundleState, BundleView, Gauge, IntrinsicCertification,
     IntrinsicVariables, PoseVariables, ProblemError, ResidualScale, ResidualSpace, RobustLoss,
 };
 pub use solver::{

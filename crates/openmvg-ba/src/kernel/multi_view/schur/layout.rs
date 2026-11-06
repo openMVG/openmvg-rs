@@ -252,8 +252,35 @@ impl<'a> ActiveParameterTracker<'a> {
                 *slot = parameter;
             }
             self.count = count;
-            cross_rows[run].fill([0.0; POINT_DIMENSION]);
+            zero_rows(&mut cross_rows[run]);
         }
+    }
+}
+
+/// Zero `rows`, a run of one variable block: a fixed-size store for every block width, which
+/// stays inline in every caller instead of becoming a `memset` call.
+#[inline(always)]
+fn zero_rows(rows: &mut [[f64; POINT_DIMENSION]]) {
+    fn fixed<const N: usize>(rows: &mut [[f64; POINT_DIMENSION]]) -> bool {
+        match <&mut [[f64; POINT_DIMENSION]; N]>::try_from(rows) {
+            Ok(rows) => {
+                *rows = [[0.0; POINT_DIMENSION]; N];
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    let zeroed = match rows.len() {
+        1 => fixed::<1>(rows),
+        2 => fixed::<2>(rows),
+        3 => fixed::<3>(rows),
+        4 => fixed::<4>(rows),
+        5 => fixed::<5>(rows),
+        6 => fixed::<6>(rows),
+        _ => false,
+    };
+    if !zeroed {
+        rows.fill([0.0; POINT_DIMENSION]);
     }
 }
 

@@ -19,8 +19,9 @@ use openmvg_core::camera::Camera;
 /// calibration each observation needs.
 ///
 /// The kernel cameras are the poses, each seen through the one intrinsic block of its observed
-/// views, or, when some observed pose is seen through two or more intrinsic blocks, the problem's
-/// views, each taken from the lowered camera of its pose (`view_frames`).
+/// views, or, when some observed pose is seen through two or more intrinsic blocks or some view
+/// through a sensor, the problem's views, each taken from the lowered camera of its pose
+/// (`view_poses`) through its fixed sensor (`view_sensors`).
 ///
 /// `O` is what an observation measures: a pixel, or a bearing for angular residuals. The
 /// calibration is either a table of fixed cameras, for pixels with fixed intrinsics, or a table of
@@ -36,7 +37,7 @@ pub(super) struct Lowered<O = PixelObservation> {
     pub(super) points: Vec<[f64; 3]>,
     /// Point `j`'s observations are `observations[point_offsets[j]..point_offsets[j + 1]]`, in
     /// problem order. Each observation names its lowered camera, or its problem view when
-    /// `view_frames` is not empty.
+    /// `view_poses` is not empty.
     pub(super) observations: Vec<O>,
     pub(super) point_offsets: Vec<usize>,
     /// The problem index of each observation, for tests.
@@ -49,11 +50,14 @@ pub(super) struct Lowered<O = PixelObservation> {
     pub(super) fixed_points: Vec<bool>,
     pub(super) gauge: ScaleGauge,
     /// Fixed intrinsics: one camera per lowered camera, or one per problem view when
-    /// `view_frames` is not empty.
+    /// `view_poses` is not empty.
     pub(super) cameras: Vec<Camera>,
     /// The lowered camera of each problem view's pose, when the observations name views; empty
     /// when they name lowered cameras.
-    pub(super) view_frames: Vec<usize>,
+    pub(super) view_poses: Vec<usize>,
+    /// Each problem view's sensor in the native frame, the identity for a view without one, when
+    /// some observation is seen through a sensor; empty otherwise.
+    pub(super) view_sensors: Vec<RelativePose>,
     /// Free intrinsics: the problem index of each lowered intrinsic block, the blocks some
     /// observation uses, in problem order. A block no observation uses stays out of the tables
     /// and keeps its input values.
@@ -77,7 +81,7 @@ pub(super) struct Lowered<O = PixelObservation> {
 impl<O> Lowered<O> {
     /// Lower `problem` into the frame and camera order of `plan`. `observation` lowers one
     /// observation, given the index it names: its view's when `by_view`, which also fills
-    /// `view_frames`, else the lowered index of its view's pose. The calibration tables start
+    /// `view_poses`, else the lowered index of its view's pose. The calibration tables start
     /// empty.
     ///
     /// The poses and the fixed points that no observation sees enter as placeholders, which
@@ -143,6 +147,23 @@ impl<O> Lowered<O> {
                 observation(row, camera)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let view_sensors = if by_view && problem.has_observed_sensors() {
+            problem
+                .views()
+                .iter()
+                .map(|view| match view.sensor() {
+                    None => Ok(RelativePose::new(
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        [0.0; 3],
+                    )),
+                    Some(sensor) => {
+                        WorldRebase::sensor_to_native(problem.sensors()[sensor].body_to_sensor())
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut point_offsets = vec![0; problem.points().len() + 1];
         for row in problem.observations() {
             point_offsets[row.point() + 1] += 1;
@@ -177,7 +198,7 @@ impl<O> Lowered<O> {
             },
             camera_source_order,
             cameras: Vec::new(),
-            view_frames: if by_view {
+            view_poses: if by_view {
                 problem
                     .views()
                     .iter()
@@ -186,6 +207,7 @@ impl<O> Lowered<O> {
             } else {
                 Vec::new()
             },
+            view_sensors,
             intrinsic_source_order: Vec::new(),
             intrinsics: Vec::new(),
             camera_to_intrinsic: Vec::new(),

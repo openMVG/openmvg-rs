@@ -72,18 +72,24 @@ pub(super) fn farthest_camera(
 /// center by about `2^-52 L`, so a shorter baseline would know its direction to worse than
 /// `2^-32`, about `2e-10`.
 pub(super) fn scale_margin(problem: &BundleProblem) -> f64 {
+    // Distances run from each view's camera center, through its sensor when it has one. Without
+    // a finite center for every view (the solve refuses it) no length is set.
+    let Ok(view_poses) = problem.input_view_poses() else {
+        return f64::INFINITY;
+    };
     let length = crate::kernel::scene_length(problem.observations().iter().map(|row| {
-        let pose = problem.poses()[problem.view_of(row).pose()].pose();
-        (problem.points()[row.point()].position() - pose.center()).norm_squared()
+        let center = view_poses[row.view()].center();
+        (problem.points()[row.point()].position() - center).norm_squared()
     }));
     let margin = length * 2.0_f64.powi(-20);
     margin * margin
 }
 
 /// What else sets the scale, measured from `center`, the camera center the gauge holds, with the
-/// scale `margin`: an observed pose that holds its center away from it, or an observed control
-/// point away from it (one at it sets no scale). `Some` names it, as the reason a fixed baseline
-/// on top of it is refused; the calibrated plan then holds no baseline.
+/// scale `margin`: an observed pose that holds its center away from it, an observed control point
+/// away from it (one at it sets no scale), or fixed sensors ([`rig_sets_scale`]). `Some` names it,
+/// as the reason a fixed baseline on top of it is refused; the calibrated plan then holds no
+/// baseline.
 fn scale_source(
     problem: &BundleProblem,
     center: &Point3<f64>,
@@ -104,10 +110,43 @@ fn scale_source(
     }) {
         return Some("a fixed baseline cannot also take a scale that control points already set");
     }
-    None
+    rig_sets_scale(problem, margin).then_some(
+        "a fixed baseline cannot also scale a rig whose cameras on one pose have different lever \
+         arms: use the free gauge, or hold one pose and another pose's center where the cameras \
+         share no point and the rig does not turn",
+    )
 }
 
-/// Reject a fixed-world frame that the camera-zero kernel cannot optimize without an explicit anchor.
+/// Whether fixed sensors are taken to set the scale: some observed pose is seen through two views
+/// whose camera centers on the body, the sensors' lever arms (the body origin for a view without
+/// a sensor), lie farther apart than the scale `margin`. A pose seen through one sensor only
+/// absorbs any scale, since its own pose is free.
+///
+/// The test is structural: different lever arms are necessary, not sufficient. Their known
+/// distance fixes the scale only through points both cameras see, or through a body that turns
+/// while the lever arms are not parallel; otherwise the scale stays free and the rank certificate
+/// reports it.
+pub(super) fn rig_sets_scale(problem: &BundleProblem, margin: f64) -> bool {
+    if !problem.has_observed_sensors() {
+        return false;
+    }
+    let mut lever_arms: Vec<Option<Point3<f64>>> = vec![None; problem.poses().len()];
+    problem.observed_views().any(|view| {
+        let lever_arm = view.sensor().map_or_else(Point3::origin, |sensor| {
+            *problem.sensors()[sensor].body_to_sensor().center()
+        });
+        match lever_arms[view.pose()] {
+            Some(first) => (lever_arm - first).norm_squared() > margin,
+            None => {
+                lever_arms[view.pose()] = Some(lever_arm);
+                false
+            }
+        }
+    })
+}
+
+/// Refuse observed control points under the free gauge without an observed fixed pose, a frame the
+/// self-calibrating solve does not support.
 pub(super) fn validate_anchor_policy(problem: &BundleProblem) -> Result<(), SolveError> {
     if !matches!(problem.gauge(), Gauge::Free)
         || !problem
@@ -254,7 +293,17 @@ pub(super) fn calibrated_gauge_plan(
             margin,
         )
         .ok_or_else(|| {
-            SolveError::Unsupported("free-scale BA has no usable active baseline".to_owned())
+            // On a rig, every free pose starting at the anchor's body origin is a body turning in
+            // place: its camera centers move, but holding their distance needs a gauge on
+            // composed centers, which the kernel does not have.
+            SolveError::Unsupported(if problem.has_observed_sensors() {
+                "free-scale BA has no usable active baseline: every free rig pose starts at the \
+                 anchor's body origin, as a body turning in place does; give its cameras poses of \
+                 their own"
+                    .to_owned()
+            } else {
+                "free-scale BA has no usable active baseline".to_owned()
+            })
         })?;
         ScaleGauge::FixedBaseline { camera }
     };
@@ -330,7 +379,13 @@ fn fixed_baseline_plan(
             .iter()
             .enumerate()
             .any(|(index, camera)| index != first && !camera.variables().translation())
-            || problem.points().iter().any(|point| point.is_fixed()))
+            || problem.points().iter().any(|point| point.is_fixed())
+            || problem
+                .observed_views()
+                .filter_map(|view| view.sensor())
+                .any(|sensor| {
+                    *problem.sensors()[sensor].body_to_sensor().center() != Point3::origin()
+                }))
     {
         return Err(SolveError::Unsupported(
             "fixed-baseline scaling would move fixed state".to_owned(),

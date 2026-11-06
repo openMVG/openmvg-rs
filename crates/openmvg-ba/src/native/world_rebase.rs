@@ -55,6 +55,23 @@ impl WorldRebase {
         .map_err(|error| SolveError::Internal(error.to_string()))
     }
 
+    /// A body-to-sensor transform in the native frame: the body moves with the world, so the
+    /// transform stays as it is. A rescale would also have to scale the lever arm, which the
+    /// solution returns unchanged, so the gauge plan refuses a rescale with an observed lever arm
+    /// and none is scaled here.
+    pub(super) fn sensor_to_native(
+        body_to_sensor: &WorldToCameraPose,
+    ) -> Result<RelativePose, SolveError> {
+        let translation = body_to_sensor.translation();
+        NativePose3::try_new(
+            NativeRotation3::try_from_matrix(rows_from_matrix(body_to_sensor.rotation().matrix()))
+                .map_err(|error| SolveError::Internal(error.to_string()))?,
+            [translation.x, translation.y, translation.z],
+        )
+        .map(RelativePose::from)
+        .map_err(|error| SolveError::Internal(error.to_string()))
+    }
+
     /// A world point in the native frame; refuse a non-finite one.
     pub(super) fn point_to_native(&self, point: &Point3<f64>) -> Result<[f64; 3], SolveError> {
         if !point.coords.iter().all(|coordinate| coordinate.is_finite()) {

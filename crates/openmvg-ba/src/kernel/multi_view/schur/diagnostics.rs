@@ -33,8 +33,8 @@ pub(in crate::kernel::multi_view) fn metrics(
     for (point_index, point) in points.iter().enumerate() {
         let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
         for observation in track {
-            let camera = model.camera(observation);
-            let camera_point = transform(&poses[camera], point);
+            let camera_point =
+                model.with_observation_pose(observation, poses, |pose| transform(pose, point));
             let Some(projection) = model.project(observation, &camera_point) else {
                 return (f64::INFINITY, f64::INFINITY);
             };
@@ -66,7 +66,8 @@ pub(in crate::kernel::multi_view) fn observation_cost<'a>(
             continue;
         };
         for observation in track[0]..track[1] {
-            let camera_point = transform(&poses[model.camera(observation)], point);
+            let camera_point =
+                model.with_observation_pose(observation, poses, |pose| transform(pose, point));
             let Some(projection) = model.project(observation, &camera_point) else {
                 return f64::INFINITY;
             };

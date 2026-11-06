@@ -116,7 +116,7 @@ impl SparseWorkspace {
                     &candidate_lenses,
                     camera_to_group,
                 )
-                .with_view_frames(measurements.view_poses()),
+                .with_view_poses(measurements.view_poses()),
                 pose_charts,
             ),
         };

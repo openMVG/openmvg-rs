@@ -85,7 +85,7 @@ pub(super) fn probe_lowered(
             (-rotation.transpose() * translation).into()
         })
         .collect::<Vec<[f64; 3]>>();
-    if !lowered.view_frames.is_empty() {
+    if !lowered.view_poses.is_empty() {
         return Err(SolveError::Unsupported(
             "fixed-rotation observability needs one camera model per pose".to_owned(),
         ));

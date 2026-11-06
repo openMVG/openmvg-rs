@@ -11,7 +11,8 @@
 //! enter the digests; one of them adds weak points that block the steps of a calibrated solve,
 //! which takes them out of its objective. One self-calibration configuration holds one group at a
 //! calibration with unequal focal lengths, `k3` and tangential distortion next to three refined
-//! groups. One calibrated configuration sees the scene through a fixed fisheye camera.
+//! groups. One calibrated configuration sees the scene through a fixed fisheye camera. Two rig
+//! configurations add a second camera mounted on every body by a fixed sensor.
 //! `digests_are_thread_identical` prints one line per solve,
 //! `<config>/<linear solver> <threads> <fnv64>`, hashing the bits of the poses, points and
 //! intrinsics and the report's status, iteration count, final objective, observability, weak
@@ -35,9 +36,9 @@
 use nalgebra::{Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    BundleView, ConvergenceReason, Gauge, IntrinsicCertification, IntrinsicVariables, LinearSolver,
-    NativeBundleAdjuster, Observability, PoseVariables, ResidualScale, ResidualSpace, RobustLoss,
-    Solution, SolveConfig, SolveError, SolveStatus,
+    BundleSensor, BundleView, ConvergenceReason, Gauge, IntrinsicCertification, IntrinsicVariables,
+    LinearSolver, NativeBundleAdjuster, Observability, PoseVariables, ResidualScale, ResidualSpace,
+    RobustLoss, Solution, SolveConfig, SolveError, SolveStatus,
 };
 use openmvg_core::PixelThreshold;
 use openmvg_core::camera::{
@@ -139,6 +140,29 @@ struct Setup {
     /// the next one 5 px off: weak points that block the steps of a calibrated solve, which takes
     /// them out of its objective.
     far_points: usize,
+    /// Every pose a rig body with a second camera mounted 0.3 to its right by a fixed sensor,
+    /// through the same group; every other observation of a track is the second camera's, so the
+    /// points both cameras see carry the metric scale of the mounting.
+    rig: bool,
+}
+
+/// The second camera of a rig body: 0.3 to the right, turned 0.01 rad about each axis.
+fn rig_mounting() -> WorldToCameraPose {
+    WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.01, -0.01, 0.01),
+        Point3::new(0.3, 0.0, 0.0),
+    )
+    .unwrap()
+}
+
+/// The world-to-camera pose of the second camera of a rig body at `body`.
+fn rig_camera(body: &WorldToCameraPose) -> WorldToCameraPose {
+    let mounting = rig_mounting();
+    WorldToCameraPose::from_rotation_center(
+        mounting.rotation() * body.rotation(),
+        body.center() + body.rotation().inverse() * mounting.center().coords,
+    )
+    .unwrap()
 }
 
 impl Setup {
@@ -189,7 +213,12 @@ impl Setup {
             .filter(|&(index, _)| !dropped(index))
             .map(|(index, &(pose, point))| {
                 let group = (self.group_of_pose)(pose);
-                let seen = self.scene.poses[pose].project_to_camera(&self.scene.points[point]);
+                let mounted = self.rig && index % 2 == 1;
+                let seen = if mounted {
+                    rig_camera(&self.scene.poses[pose]).project_to_camera(&self.scene.points[point])
+                } else {
+                    self.scene.poses[pose].project_to_camera(&self.scene.points[point])
+                };
                 let pixel = self.groups[group].0.project(&seen.coords).unwrap();
                 let noise = offset(0.5);
                 let outlier = if self.rough && index.is_multiple_of(25) {
@@ -198,7 +227,12 @@ impl Setup {
                     0.0
                 };
                 let pixel = pixel + Vector2::new(noise.x + outlier, noise.y);
-                BundleObservation::try_new(pose, point, pixel).unwrap()
+                let view = if self.rig {
+                    2 * pose + usize::from(mounted)
+                } else {
+                    pose
+                };
+                BundleObservation::try_new(view, point, pixel).unwrap()
             })
             .collect();
         for far in 0..self.far_points {
@@ -212,7 +246,8 @@ impl Setup {
                 let pixel = self.groups[group].0.project(&seen.coords).unwrap();
                 let pixel = pixel + Vector2::new(shift, 0.0);
                 let point = points.len() - 1;
-                observations.push(BundleObservation::try_new(pose, point, pixel).unwrap());
+                let view = if self.rig { 2 * pose } else { pose };
+                observations.push(BundleObservation::try_new(view, point, pixel).unwrap());
             }
         }
         let loss = if self.rough {
@@ -220,11 +255,22 @@ impl Setup {
         } else {
             RobustLoss::Squared
         };
-        // One view per pose: view `pose` sees through group `group_of_pose(pose)`.
+        // One view per pose: view `pose` sees through group `group_of_pose(pose)`; a rig body has
+        // its own camera as view `2 pose` and the mounted one as view `2 pose + 1`.
         let views = (0..self.scene.poses.len())
-            .map(|pose| BundleView::new(pose, (self.group_of_pose)(pose)))
+            .flat_map(|pose| {
+                let view = BundleView::new(pose, (self.group_of_pose)(pose));
+                let mounted = self.rig.then(|| view.with_sensor(0));
+                std::iter::once(view).chain(mounted)
+            })
             .collect();
+        let sensors = if self.rig {
+            vec![BundleSensor::new(rig_mounting(), PoseVariables::FIXED)]
+        } else {
+            Vec::new()
+        };
         BundleProblem::builder(poses, intrinsics, views, points, observations)
+            .with_sensors(sensors)
             .with_residual_space(self.residual_space)
             .with_robust_loss(loss)
             .with_gauge(self.gauge)
@@ -253,6 +299,7 @@ fn calibrated(scene: Scene, masks: Vec<PoseVariables>, gauge: Gauge) -> Setup {
         gauge,
         rough: false,
         far_points: 0,
+        rig: false,
     }
 }
 
@@ -415,6 +462,24 @@ fn configurations() -> Vec<(&'static str, Setup)> {
         ),
         ("self-cal-mixed-lenses", self_calibrating_mixed_lenses()),
         ("fixed-fisheye", fixed_fisheye()),
+        (
+            "rig-calibrated",
+            Setup {
+                rig: true,
+                ..calibrated(
+                    scene(CAMERAS, POINTS, TRACK),
+                    vec![PoseVariables::FREE; CAMERAS],
+                    Gauge::Free,
+                )
+            },
+        ),
+        (
+            "rig-self-cal-required",
+            Setup {
+                rig: true,
+                ..self_calibrating(IntrinsicCertification::Required)
+            },
+        ),
     ]
 }
 

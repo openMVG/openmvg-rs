@@ -424,7 +424,7 @@ fn a_point_without_depth_information_is_quarantined_instead_of_vetoing_the_camer
     assert_eq!(diagnostics.weak_point_count(), Some(0));
     assert_eq!(diagnostics.quarantined_point_count(), 1);
     assert_eq!(solution.points()[lone_index], lone);
-    assert_eq!(solution.weak_points(&problem), [lone_index]);
+    assert_eq!(solution.weak_points(&problem).unwrap(), [lone_index]);
     assert!(
         diagnostics
             .stationarity()
@@ -1642,7 +1642,7 @@ fn self_calibration_refines_the_groups_of_views_that_share_a_pose() {
     .unwrap();
     // The views of a pose see through different groups, so the kernel cameras are the views.
     let lowered = Lowered::try_self_calibrating(&problem).unwrap();
-    assert_eq!(lowered.view_frames.len(), problem.views().len());
+    assert_eq!(lowered.view_poses.len(), problem.views().len());
     let solve = |linear_solver| {
         let config = SolveConfig::default()
             .with_function_tolerance(1e-14)
@@ -2432,7 +2432,10 @@ fn a_weak_point_does_not_enter_the_certificate() {
     let Ok(Round::Certified(first, ..)) = solve_round(&problem, config, &[], None) else {
         panic!("the first round certifies every group");
     };
-    assert_eq!(first.weak_points(&problem), [problem.points().len() - 1]);
+    assert_eq!(
+        first.weak_points(&problem).unwrap(),
+        [problem.points().len() - 1]
+    );
 
     let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
 

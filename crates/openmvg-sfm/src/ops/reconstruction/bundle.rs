@@ -200,6 +200,7 @@ pub fn bundle_adjust(
         if solution.report().diagnostics().quarantined_point_count() > 0 {
             solution
                 .weak_points(&prepared.problem)
+                .map_err(|error| SfmError::InvariantViolation(error.to_string()))?
                 .into_iter()
                 .map(|point| prepared.point_ids[point])
                 .collect()

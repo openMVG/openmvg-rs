@@ -22,7 +22,9 @@ pub struct PoseVariables {
 config_accessors!(PoseVariables {
     /// Whether the rotation is optimized.
     copy rotation, with_rotation: bool;
-    /// Whether the world camera center is optimized; a held center stays fixed when rotation changes.
+    /// Whether the world camera center is optimized; a held center stays put when the rotation
+    /// changes. For a rig pose the center is the body origin; for a [`BundleSensor`], the lever
+    /// arm in body axes.
     copy translation, with_translation: bool;
 });
 
@@ -229,13 +231,16 @@ impl BundlePoint {
 /// One camera exposure: the pose it is taken from and the intrinsic block it is seen through.
 ///
 /// Observations select a view, and through it a pose and an intrinsic block, by index. Several
-/// views can share one pose: two cameras mounted together with the same center and orientation,
-/// or two exposures of one camera through different lenses. Each view still sees its pose
-/// directly, so the pose is that camera's world-to-camera pose.
+/// views can share one pose. A view without a sensor sees its pose directly, so the pose is that
+/// camera's world-to-camera pose: views that share it are cameras with one center and
+/// orientation, or exposures of one camera through different lenses. A view with a sensor
+/// ([`Self::with_sensor`]) is taken by a camera mounted on a rig: its pose is the world-to-body
+/// pose of the rig at that instant, and the sensor places the camera on the body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BundleView {
     pose: usize,
     intrinsic: usize,
+    sensor: Option<usize>,
 }
 
 impl BundleView {
@@ -243,7 +248,19 @@ impl BundleView {
     /// [`BundleProblemBuilder::build`] checks both indices.
     #[must_use]
     pub const fn new(pose: usize, intrinsic: usize) -> Self {
-        Self { pose, intrinsic }
+        Self {
+            pose,
+            intrinsic,
+            sensor: None,
+        }
+    }
+
+    /// Take the view through sensor `sensor` of [`BundleProblem::sensors`]: the view's pose
+    /// becomes the rig body's pose, and the sensor mounts the camera on that body.
+    #[must_use]
+    pub const fn with_sensor(mut self, sensor: usize) -> Self {
+        self.sensor = Some(sensor);
+        self
     }
 
     /// Index of the pose in [`BundleProblem::poses`].
@@ -257,6 +274,73 @@ impl BundleView {
     pub const fn intrinsic(&self) -> usize {
         self.intrinsic
     }
+
+    /// Index of the sensor in [`BundleProblem::sensors`], or `None` for a view that sees its pose
+    /// directly.
+    #[must_use]
+    pub const fn sensor(&self) -> Option<usize> {
+        self.sensor
+    }
+}
+
+/// How a camera is mounted on a rig: the transform from the rig body's frame to the camera's.
+///
+/// The body-to-sensor transform is a [`WorldToCameraPose`] read with the body in place of the
+/// world: its rotation turns body axes into camera axes, and its center is the camera's center in
+/// body coordinates, the lever arm. A view seen through the sensor has the world-to-camera pose
+/// `sensor ∘ pose`. Its [`PoseVariables`] say which part of the mounting a solve may refine.
+/// The native adjuster accepts only [`PoseVariables::FIXED`] for a sensor an observed view is seen
+/// through, and refuses any other choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleSensor {
+    body_to_sensor: WorldToCameraPose,
+    variables: PoseVariables,
+}
+
+impl BundleSensor {
+    /// A sensor mounted by `body_to_sensor`, whose coordinates `variables` exposes to
+    /// optimization.
+    #[must_use]
+    pub const fn new(body_to_sensor: WorldToCameraPose, variables: PoseVariables) -> Self {
+        Self {
+            body_to_sensor,
+            variables,
+        }
+    }
+
+    /// Initial body-to-sensor transform; its center is the lever arm in body coordinates.
+    #[must_use]
+    pub const fn body_to_sensor(&self) -> &WorldToCameraPose {
+        &self.body_to_sensor
+    }
+
+    /// Mounting coordinates exposed to optimization; the native adjuster accepts only
+    /// [`PoseVariables::FIXED`].
+    #[must_use]
+    pub const fn variables(&self) -> PoseVariables {
+        self.variables
+    }
+}
+
+/// The world-to-camera pose of a view whose rig body has the world-to-body pose `body` and whose
+/// camera is mounted by `body_to_sensor`: rotation `R_s R_b`, center `c_b + R_bᵀ c_s`.
+///
+/// Each rotation passed the 1e-8 orthonormality check, but their product can fall just outside
+/// it; such a product is brought back onto the rotations. `None` only when the center is not
+/// finite.
+fn compose_sensor(
+    body_to_sensor: &WorldToCameraPose,
+    body: &WorldToCameraPose,
+) -> Option<WorldToCameraPose> {
+    let rotation = body_to_sensor.rotation() * body.rotation();
+    let center = body.center() + body.rotation().inverse() * body_to_sensor.center().coords;
+    WorldToCameraPose::from_rotation_center(rotation, center)
+        .or_else(|_| {
+            let mut rotation = rotation;
+            rotation.renormalize();
+            WorldToCameraPose::from_rotation_center(rotation, center)
+        })
+        .ok()
 }
 
 /// One independent pixel measurement of a point in a view.
@@ -361,11 +445,17 @@ impl ResidualScale {
 /// and small model errors still count as inliers.
 ///
 /// The scale also decides which observations count as good at the start. Under Cauchy, the
-/// native adjuster first runs a few least-squares iterations (a quarter of the iteration limit,
-/// at most five) to move toward the minimum, then switches to the robust loss; Huber applies
-/// from the first iteration. If good observations still sit several scales away after that, as
-/// when the start is far off, the loss treats them as wrong matches: solve once with a wider
-/// scale, then again from that result with the noise scale.
+/// native adjuster first runs a least-squares *warm-up* (a quarter of the iteration limit, at
+/// most five iterations) to move toward the minimum, then switches to the robust loss; Huber
+/// applies from the first iteration. If good observations still sit several scales away after
+/// that, as when the start is far off, the loss treats them as wrong matches: solve once with a
+/// wider scale, then again from that result with the noise scale.
+///
+/// To solve again from a result, build a new problem with the same blocks, starting each pose,
+/// intrinsic, point and sensor from [`Solution::poses`](crate::Solution::poses),
+/// [`Solution::intrinsics`](crate::Solution::intrinsics),
+/// [`Solution::points`](crate::Solution::points) and
+/// [`Solution::sensors`](crate::Solution::sensors).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum RobustLoss {
@@ -424,17 +514,31 @@ impl RobustLoss {
 ///   can hold, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported);
 ///   hold a rotation, or a center off the line. Observed fixed world points (control points) set
 ///   the frame themselves: with fixed intrinsics and no fixed pose, no pose is held; with free
-///   intrinsics, the solve returns `Unsupported` unless an observed pose is fixed.
+///   intrinsics, the solve returns `Unsupported` unless an observed pose is fixed. Fixed sensors
+///   are taken to set the scale when one pose is seen by two cameras whose lever arms differ (a
+///   view without a sensor has its camera at the body origin), so no baseline is held. The known
+///   distance between the two cameras reaches the scale only through the observations: points
+///   seen by both cameras, or a body that turns while their lever arms are not parallel. Cameras
+///   that see no common point, on a body that only translates or turns about a point in line
+///   with their lever arms, leave the scale free; the report then reads
+///   [`Observability::RankDeficient`](crate::Observability::RankDeficient), which the audit
+///   rejects. Fix the scale of such a rig by holding one pose and the center of another, or with
+///   control points. The baseline the adjuster holds otherwise runs between body origins: a rig
+///   whose free poses all start at the anchor's body origin, a body turning in place, has none,
+///   and the solve returns `Unsupported`; give its cameras poses of their own.
 /// - [`Gauge::FixedBaseline`] holds pose `first` at its input value, whatever its
 ///   [`PoseVariables`] say, and sets the distance between the centers of `first` and `second` to
-///   `distance`, which gives the result a known scale. When something else already sets the
-///   scale, a held camera center away from `first`'s or an observed control point, and
-///   `second`'s center is free, the requested distance would be a second scale that biases the
-///   result, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported),
-///   even at the starting distance; use [`Gauge::Free`] there. When `distance` differs from the
-///   starting distance, the adjuster first rescales the whole start; that is unsupported when a
-///   pose other than `first` holds its center or a world point is fixed, since rescaling would
-///   move them, and when the two cameras share one center. Pose `first` does not count: the
+///   `distance`, which gives the result a known scale. The two are poses: on a rig, the distance
+///   is between body origins, not camera centers. When something else already sets the scale, a
+///   held camera center away from `first`'s, an observed control point or fixed sensors with
+///   different lever arms on one pose (see [`Gauge::Free`]; they count even where the
+///   observations leave their scale free), and `second`'s center is free, the requested distance
+///   would be a second scale that biases the result, and the solve returns
+///   [`SolveError::Unsupported`](crate::SolveError::Unsupported), even at the starting distance;
+///   use [`Gauge::Free`] there. When `distance` differs from the starting distance, the adjuster
+///   first rescales the whole start; that is unsupported when a pose other than `first` holds its
+///   center, a world point is fixed or an observed view's sensor has a lever arm, since rescaling
+///   would move them, and when the two cameras share one center. Pose `first` does not count: the
 ///   gauge holds it anyway. The native adjuster also returns `Unsupported` for a rescale when it
 ///   quarantines any point, since it cannot move a point it leaves at its input position. Far
 ///   from the world origin, rounding can keep the solved distance from matching `distance`
@@ -450,8 +554,8 @@ pub enum Gauge {
     /// native adjuster holds the rest at its starting value (see [free gauge](#free-gauge)).
     #[default]
     Free,
-    /// Pose `first` anchors the gauge and the distance between the centers of `first`
-    /// and `second` is held at `distance`.
+    /// Pose `first` anchors the gauge, and the distance between the centers of `first` and
+    /// `second` is held at `distance` (see [fixed baseline](#fixed-baseline)).
     FixedBaseline {
         /// Index of the anchor pose in [`BundleProblem::poses`].
         first: usize,
@@ -478,6 +582,8 @@ pub struct BundleState {
     pub intrinsics: Vec<CameraIntrinsics>,
     /// World-frame points, one per [`BundleProblem::points`] entry.
     pub points: Vec<Point3<f64>>,
+    /// Body-to-sensor transforms, one per [`BundleProblem::sensors`] entry.
+    pub sensors: Vec<WorldToCameraPose>,
 }
 
 /// A checked bundle adjustment problem: the initial state, the views and observations that link
@@ -499,6 +605,7 @@ pub struct BundleProblem {
     views: Vec<BundleView>,
     points: Vec<BundlePoint>,
     observations: Vec<BundleObservation>,
+    sensors: Vec<BundleSensor>,
     residual_space: ResidualSpace,
     robust_loss: RobustLoss,
     gauge: Gauge,
@@ -516,6 +623,7 @@ pub struct BundleProblemBuilder {
     views: Vec<BundleView>,
     points: Vec<BundlePoint>,
     observations: Vec<BundleObservation>,
+    sensors: Vec<BundleSensor>,
     residual_space: ResidualSpace,
     robust_loss: RobustLoss,
     gauge: Gauge,
@@ -540,6 +648,12 @@ impl BundleProblemBuilder {
         self
     }
 
+    /// The sensors views can be seen through ([`BundleView::with_sensor`]); none by default.
+    pub fn with_sensors(mut self, sensors: Vec<BundleSensor>) -> Self {
+        self.sensors = sensors;
+        self
+    }
+
     /// Validate and take ownership of one complete bundle adjustment problem.
     ///
     /// Every check runs here, so the order of the `with_*` calls does not matter.
@@ -550,6 +664,7 @@ impl BundleProblemBuilder {
             views,
             points,
             observations,
+            sensors,
             residual_space,
             robust_loss,
             gauge,
@@ -569,13 +684,16 @@ impl BundleProblemBuilder {
         if observations.is_empty() {
             return Err(ProblemError::EmptyObservations);
         }
-        for (pose, block) in poses.iter().enumerate() {
-            block
-                .pose
-                .validate()
-                .map_err(|_| ProblemError::InvalidPose { pose })?;
-        }
         for (index, view) in views.iter().enumerate() {
+            if let Some(sensor) = view.sensor
+                && sensor >= sensors.len()
+            {
+                return Err(ProblemError::ViewSensorOutOfBounds {
+                    view: index,
+                    sensor,
+                    sensor_count: sensors.len(),
+                });
+            }
             if view.pose >= poses.len() {
                 return Err(ProblemError::ViewPoseOutOfBounds {
                     view: index,
@@ -639,6 +757,7 @@ impl BundleProblemBuilder {
             views,
             points,
             observations,
+            sensors,
             residual_space,
             robust_loss,
             gauge,
@@ -650,8 +769,8 @@ impl BundleProblemBuilder {
 impl BundleProblem {
     /// Start a problem from its required blocks.
     ///
-    /// The residual space, robust loss and gauge keep their defaults unless set on the returned
-    /// builder. Nothing is checked until [`BundleProblemBuilder::build`].
+    /// The residual space, robust loss, gauge and sensors keep their defaults unless set on the
+    /// returned builder. Nothing is checked until [`BundleProblemBuilder::build`].
     pub fn builder(
         poses: Vec<BundlePose>,
         intrinsics: Vec<BundleIntrinsic>,
@@ -665,6 +784,7 @@ impl BundleProblem {
             views,
             points,
             observations,
+            sensors: Vec::new(),
             residual_space: ResidualSpace::Pixels,
             robust_loss: RobustLoss::default(),
             gauge: Gauge::default(),
@@ -689,12 +809,66 @@ impl BundleProblem {
         &self.views
     }
 
+    /// Sensors, indexed by [`BundleView::sensor`]; empty without rigs.
+    #[must_use]
+    pub fn sensors(&self) -> &[BundleSensor] {
+        &self.sensors
+    }
+
     /// The view `observation` is measured in; [`BundleProblemBuilder::build`] checked its index.
     pub(crate) fn view_of(&self, observation: &BundleObservation) -> BundleView {
         self.views[observation.view]
     }
 
+    /// The world-to-camera pose of every view, in view order, when the poses are `poses` and the
+    /// sensors `sensors`, a state of this problem: its pose, or, through a sensor, the sensor
+    /// composed with it. Formed once per evaluation, so an observation reads its view's pose
+    /// without composing it. `Err` names the first view that has no such pose: its pose or sensor
+    /// is missing from the state, or its composed center is not finite.
+    pub(crate) fn view_poses(
+        &self,
+        poses: &[WorldToCameraPose],
+        sensors: &[WorldToCameraPose],
+    ) -> Result<Vec<WorldToCameraPose>, usize> {
+        self.compose_views(|pose| poses.get(pose), |sensor| sensors.get(sensor))
+    }
+
+    /// The input world-to-camera pose of every view, as [`Self::view_poses`] forms them.
+    pub(crate) fn input_view_poses(&self) -> Result<Vec<WorldToCameraPose>, usize> {
+        self.compose_views(
+            |pose| self.poses.get(pose).map(BundlePose::pose),
+            |sensor| self.sensors.get(sensor).map(BundleSensor::body_to_sensor),
+        )
+    }
+
+    fn compose_views<'p, 's>(
+        &self,
+        pose: impl Fn(usize) -> Option<&'p WorldToCameraPose>,
+        sensor: impl Fn(usize) -> Option<&'s WorldToCameraPose>,
+    ) -> Result<Vec<WorldToCameraPose>, usize> {
+        self.views
+            .iter()
+            .enumerate()
+            .map(|(index, view)| {
+                let body = pose(view.pose).ok_or(index)?;
+                match view.sensor {
+                    None => Ok(body.clone()),
+                    Some(mount) => sensor(mount)
+                        .and_then(|mount| compose_sensor(mount, body))
+                        .ok_or(index),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether some observation is seen through a sensor.
+    #[cfg(feature = "faer")]
+    pub(crate) fn has_observed_sensors(&self) -> bool {
+        self.observed_views().any(|view| view.sensor.is_some())
+    }
+
     /// The views some observation is measured in.
+    #[cfg(feature = "faer")]
     pub(crate) fn observed_views(&self) -> impl Iterator<Item = BundleView> + '_ {
         self.views
             .iter()
@@ -703,6 +877,7 @@ impl BundleProblem {
     }
 
     /// Whether some observation sees through each pose.
+    #[cfg(feature = "faer")]
     pub(crate) fn observed_poses(&self) -> Vec<bool> {
         let mut observed = vec![false; self.poses.len()];
         for view in self.observed_views() {
@@ -712,6 +887,7 @@ impl BundleProblem {
     }
 
     /// Whether some observation sees through each intrinsic block.
+    #[cfg(feature = "faer")]
     pub(crate) fn observed_intrinsics(&self) -> Vec<bool> {
         let mut observed = vec![false; self.intrinsics.len()];
         for view in self.observed_views() {
@@ -723,6 +899,7 @@ impl BundleProblem {
     /// The intrinsic block each observed pose is seen through, `None` for an unobserved pose,
     /// when the observed views of every pose share one; `None` when some observed pose is seen
     /// through two or more intrinsic blocks.
+    #[cfg(feature = "faer")]
     pub(crate) fn pose_intrinsics(&self) -> Option<Vec<Option<usize>>> {
         let mut intrinsics = vec![None; self.poses.len()];
         for view in self.observed_views() {
@@ -777,6 +954,11 @@ impl BundleProblem {
                 .map(|block| block.intrinsics.clone())
                 .collect(),
             points: self.points.iter().map(|block| block.position).collect(),
+            sensors: self
+                .sensors
+                .iter()
+                .map(|block| block.body_to_sensor.clone())
+                .collect(),
         }
     }
 
@@ -835,7 +1017,19 @@ impl BundleProblem {
                 ..*observation
             })
             .collect();
+        let sensors = self
+            .sensors
+            .iter()
+            .enumerate()
+            .map(|(index, block)| BundleSensor {
+                body_to_sensor: warm_start
+                    .map_or(&block.body_to_sensor, |solution| &solution.sensors()[index])
+                    .clone(),
+                ..block.clone()
+            })
+            .collect();
         let restricted = Self::builder(poses, intrinsics, self.views.clone(), points, observations)
+            .with_sensors(sensors)
             .with_residual_space(self.residual_space)
             .with_robust_loss(self.robust_loss)
             .with_gauge(self.gauge)
@@ -863,12 +1057,6 @@ pub enum ProblemError {
     /// The observation list is empty.
     #[error("bundle adjustment requires at least one observation")]
     EmptyObservations,
-    /// A pose is not a valid rigid transform.
-    #[error("pose {pose} is not a valid rigid transform")]
-    InvalidPose {
-        /// Index of the pose.
-        pose: usize,
-    },
     /// A point has a non-finite coordinate.
     #[error("point coordinates must be finite")]
     NonFinitePoint,
@@ -887,6 +1075,16 @@ pub enum ProblemError {
         pose: usize,
         /// Number of poses in the problem.
         pose_count: usize,
+    },
+    /// A view references a missing sensor.
+    #[error("view {view} references sensor {sensor}, but only {sensor_count} exist")]
+    ViewSensorOutOfBounds {
+        /// Index of the view.
+        view: usize,
+        /// Referenced sensor index.
+        sensor: usize,
+        /// Number of sensors in the problem.
+        sensor_count: usize,
     },
     /// A view references a missing intrinsic block.
     #[error("view {view} references intrinsic {intrinsic}, but only {intrinsic_count} exist")]

@@ -222,18 +222,24 @@ fn wide_angle_projection(
 
 /// The view table of a model whose observations name cameras.
 const NO_VIEWS: &[usize] = &[];
+/// The sensor table of a model whose views have no sensor.
+const NO_SENSORS: &[RelativePose] = &[];
 
 /// What every observation of a solve measures, grouped by point, and through which lens.
 ///
-/// An observation names its camera, or, when `view_frames` is not empty, its view: the view
-/// selects the lens, and `view_frames` the camera whose pose it is taken from.
+/// An observation names its camera, or, when `view_poses` is not empty, its view: the view
+/// selects the lens, and `view_poses` the camera whose pose it is taken from. A view can also be
+/// seen through a fixed sensor (`view_sensors`), a rig mounting composed with its camera's pose.
 #[derive(Clone, Copy)]
 pub(super) struct ObservationModel<'a> {
     /// Point `j`'s observations are `point_offsets[j]..point_offsets[j + 1]`.
     point_offsets: &'a [usize],
     space: Space<'a>,
     /// The camera of each view; empty when observations name cameras.
-    view_frames: &'a [usize],
+    view_poses: &'a [usize],
+    /// The fixed body-to-sensor transform of each view, the identity for a view without a sensor;
+    /// empty when no view has one.
+    view_sensors: &'a [RelativePose],
 }
 
 /// The residual space of a model: angles between bearings, or pixels through a lens table.
@@ -269,11 +275,27 @@ impl<'a> From<MultiViewMeasurements<'a>> for ObservationModel<'a> {
 
 impl<'a> ObservationModel<'a> {
     pub const fn calibrated(measurements: MultiViewMeasurements<'a>) -> Self {
-        let (point_offsets, space, view_frames) = match measurements {
+        let (point_offsets, space, view_poses, view_sensors) = match measurements {
             MultiViewMeasurements::Angular {
                 observations,
                 point_offsets,
-            } => (point_offsets, Space::Angular(observations), NO_VIEWS),
+            } => (
+                point_offsets,
+                Space::Angular(observations),
+                NO_VIEWS,
+                NO_SENSORS,
+            ),
+            MultiViewMeasurements::AngularViews {
+                observations,
+                point_offsets,
+                view_poses,
+                view_sensors,
+            } => (
+                point_offsets,
+                Space::Angular(observations),
+                view_poses,
+                view_sensors,
+            ),
             MultiViewMeasurements::FixedPerspective {
                 observations,
                 point_offsets,
@@ -285,12 +307,14 @@ impl<'a> ObservationModel<'a> {
                     lenses: Lenses::Fixed { cameras },
                 },
                 NO_VIEWS,
+                NO_SENSORS,
             ),
             MultiViewMeasurements::FixedPerspectiveViews {
                 observations,
                 point_offsets,
                 cameras,
                 view_poses,
+                view_sensors,
             } => (
                 point_offsets,
                 Space::Pixel {
@@ -298,12 +322,14 @@ impl<'a> ObservationModel<'a> {
                     lenses: Lenses::Fixed { cameras },
                 },
                 view_poses,
+                view_sensors,
             ),
         };
         Self {
             point_offsets,
             space,
-            view_frames,
+            view_poses,
+            view_sensors,
         }
     }
 
@@ -322,7 +348,8 @@ impl<'a> ObservationModel<'a> {
                     fixed: &[],
                 },
             },
-            view_frames: &[],
+            view_poses: &[],
+            view_sensors: &[],
         }
     }
 
@@ -342,15 +369,62 @@ impl<'a> ObservationModel<'a> {
                     fixed: &[],
                 },
             },
-            view_frames: &[],
+            view_poses: &[],
+            view_sensors: &[],
         }
     }
 
-    /// This model with observations that name views, each taken from camera `view_frames[view]`
+    /// This model with observations that name views, each taken from camera `view_poses[view]`
     /// and seen through the lens or group of its view; empty when they name cameras.
-    pub const fn with_view_frames(mut self, view_frames: &'a [usize]) -> Self {
-        self.view_frames = view_frames;
+    pub const fn with_view_poses(mut self, view_poses: &'a [usize]) -> Self {
+        self.view_poses = view_poses;
         self
+    }
+
+    /// This model with each view seen through the fixed sensor `view_sensors[view]`, one per view
+    /// of [`Self::with_view_poses`]; empty when no view has a sensor.
+    pub const fn with_view_sensors(mut self, view_sensors: &'a [RelativePose]) -> Self {
+        self.view_sensors = view_sensors;
+        self
+    }
+
+    /// Whether views are seen through sensors.
+    #[inline(always)]
+    pub fn has_sensors(self) -> bool {
+        !self.view_sensors.is_empty()
+    }
+
+    /// The fixed sensor `observation`'s view is seen through, or `None` without sensors.
+    #[inline(always)]
+    pub fn sensor(self, observation: usize) -> Option<&'a RelativePose> {
+        if self.view_sensors.is_empty() {
+            None
+        } else {
+            self.view_sensors.get(self.named(observation))
+        }
+    }
+
+    /// The fixed sensor `observation`'s view is seen through, in a model with sensors
+    /// ([`Self::has_sensors`]); validation checked the table has one per view.
+    #[inline(always)]
+    pub fn view_sensor(self, observation: usize) -> &'a RelativePose {
+        &self.view_sensors[self.named(observation)]
+    }
+
+    /// Call `f` with the world-to-camera pose `observation` is seen from at `poses`: its camera's
+    /// pose, composed with its view's sensor when it has one.
+    #[inline(always)]
+    pub fn with_observation_pose<R>(
+        self,
+        observation: usize,
+        poses: &[RelativePose],
+        f: impl FnOnce(&RelativePose) -> R,
+    ) -> R {
+        let pose = &poses[self.camera(observation)];
+        match self.sensor(observation) {
+            None => f(pose),
+            Some(sensor) => f(&compose(sensor, pose)),
+        }
     }
 
     /// The radial model with the lenses that `fixed` names seen through their fixed camera:
@@ -436,13 +510,29 @@ impl<'a> ObservationModel<'a> {
         depths: &mut [f64],
         counts: &mut [usize],
     ) {
+        if self.has_sensors() {
+            self.camera_depths_with::<true>(poses, points, depths, counts);
+        } else {
+            self.camera_depths_with::<false>(poses, points, depths, counts);
+        }
+    }
+
+    /// [`Self::camera_depths`] for a model with view sensors (`SENSORS`) or without.
+    #[cfg(feature = "faer")]
+    fn camera_depths_with<const SENSORS: bool>(
+        self,
+        poses: &[RelativePose],
+        points: &[[f64; 3]],
+        depths: &mut [f64],
+        counts: &mut [usize],
+    ) {
         depths.fill(0.0);
         counts.fill(0);
         let offsets = self.offsets();
         for (point_index, point) in points.iter().enumerate() {
             for observation in offsets[point_index]..offsets[point_index + 1] {
                 let camera = self.camera(observation);
-                let camera_point = transform(&poses[camera], point);
+                let camera_point = self.camera_point::<SENSORS>(observation, poses, point);
                 let squared = camera_point.iter().map(|value| value * value).sum::<f64>();
                 if squared.is_finite() && squared > 0.0 {
                     depths[camera] += squared.ln();
@@ -462,13 +552,45 @@ impl<'a> ObservationModel<'a> {
     /// [`scene_length`](crate::kernel::scene_length) of every observation at `poses` and `points`.
     #[cfg(feature = "faer")]
     pub fn scene_length(self, poses: &[RelativePose], points: &[[f64; 3]]) -> f64 {
+        if self.has_sensors() {
+            self.scene_length_with::<true>(poses, points)
+        } else {
+            self.scene_length_with::<false>(poses, points)
+        }
+    }
+
+    /// [`Self::scene_length`] for a model with view sensors (`SENSORS`) or without.
+    #[cfg(feature = "faer")]
+    fn scene_length_with<const SENSORS: bool>(
+        self,
+        poses: &[RelativePose],
+        points: &[[f64; 3]],
+    ) -> f64 {
         let offsets = self.offsets();
         crate::kernel::scene_length(points.iter().enumerate().flat_map(|(point_index, point)| {
             (offsets[point_index]..offsets[point_index + 1]).map(move |observation| {
-                let camera_point = transform(&poses[self.camera(observation)], point);
+                let camera_point = self.camera_point::<SENSORS>(observation, poses, point);
                 camera_point.iter().map(|value| value * value).sum::<f64>()
             })
         }))
+    }
+
+    /// The camera point of `point` seen by `observation` at `poses`: in its camera's frame, then,
+    /// in a model with sensors (`SENSORS`), in its view's mounting.
+    #[cfg(feature = "faer")]
+    #[inline(always)]
+    pub fn camera_point<const SENSORS: bool>(
+        self,
+        observation: usize,
+        poses: &[RelativePose],
+        point: &[f64; 3],
+    ) -> [f64; 3] {
+        let body_point = transform(&poses[self.camera(observation)], point);
+        if SENSORS {
+            transform(self.view_sensor(observation), &body_point)
+        } else {
+            body_point
+        }
     }
 
     /// The largest absolute coordinate of a measurement, in the units of its residual: pixels,
@@ -498,10 +620,10 @@ impl<'a> ObservationModel<'a> {
     #[inline(always)]
     pub fn camera(self, observation: usize) -> usize {
         let named = self.named(observation);
-        if self.view_frames.is_empty() {
+        if self.view_poses.is_empty() {
             named
         } else {
-            self.view_frames.get(named).copied().unwrap_or(usize::MAX)
+            self.view_poses.get(named).copied().unwrap_or(usize::MAX)
         }
     }
 
@@ -678,11 +800,27 @@ impl<'a> ObservationModel<'a> {
             return Err(MultiViewBundleAdjustmentError::InvalidTrackOffsets);
         }
         // Lenses and groups belong to the cameras observations name, or to their views.
-        let named_count = if self.view_frames.is_empty() {
+        let named_count = if self.view_poses.is_empty() {
             camera_count
         } else {
-            self.view_frames.len()
+            self.view_poses.len()
         };
+        // Sensors belong to views: one rigid transform per view, its rotation checked as a camera
+        // pose's is.
+        if !self.view_sensors.is_empty() {
+            if self.view_sensors.len() != self.view_poses.len() {
+                return Err(MultiViewBundleAdjustmentError::ViewSensorCountMismatch {
+                    expected: self.view_poses.len(),
+                    actual: self.view_sensors.len(),
+                });
+            }
+            if let Some(view) = self.view_sensors.iter().position(|sensor| {
+                crate::numerics::manifold::Rotation3::try_from_matrix(sensor.rotation).is_err()
+                    || !sensor.translation.iter().all(|value| value.is_finite())
+            }) {
+                return Err(MultiViewBundleAdjustmentError::InvalidViewSensor { view });
+            }
+        }
         if let Space::Pixel { lenses, .. } = self.space {
             match lenses {
                 Lenses::Fixed { cameras } => {
@@ -724,7 +862,7 @@ impl<'a> ObservationModel<'a> {
         }
         for observation in 0..self.observation_count() {
             let named = self.named(observation);
-            if !self.view_frames.is_empty() && named >= self.view_frames.len() {
+            if !self.view_poses.is_empty() && named >= self.view_poses.len() {
                 return Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
                     observation,
                     camera: named,
@@ -877,6 +1015,20 @@ pub(super) fn rotate(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
         rotation[1][0] * point[0] + rotation[1][1] * point[1] + rotation[1][2] * point[2],
         rotation[2][0] * point[0] + rotation[2][1] * point[1] + rotation[2][2] * point[2],
     ]
+}
+
+/// The world-to-camera pose of a camera mounted by `sensor` on a body at `body`: `R_s R_b`,
+/// `R_s t_b + t_s`.
+#[inline]
+pub(super) fn compose(sensor: &RelativePose, body: &RelativePose) -> RelativePose {
+    let rotation = std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            sensor.rotation[row][0] * body.rotation[0][column]
+                + sensor.rotation[row][1] * body.rotation[1][column]
+                + sensor.rotation[row][2] * body.rotation[2][column]
+        })
+    });
+    RelativePose::new(rotation, transform(sensor, &body.translation))
 }
 
 #[inline]
@@ -1399,6 +1551,7 @@ mod tests {
             point_offsets: &[0, 2],
             cameras: &cameras,
             view_poses: &[0, 0],
+            view_sensors: &[],
         });
         assert_eq!(model.identity(), ObservationModelIdentity::FixedPerspective);
         assert!(model.validate_with_fixed_points(1, 1, &[true]).is_ok());
@@ -1413,6 +1566,7 @@ mod tests {
             point_offsets: &[0, 2],
             cameras: &cameras[..1],
             view_poses: &[0, 0],
+            view_sensors: &[],
         });
         assert!(matches!(
             missing_lens.validate_with_fixed_points(1, 1, &[true]),
@@ -1427,6 +1581,7 @@ mod tests {
             point_offsets: &[0, 2],
             cameras: &cameras,
             view_poses: &[0, 0],
+            view_sensors: &[],
         });
         assert!(matches!(
             missing_view.validate_with_fixed_points(1, 1, &[true]),
@@ -1440,6 +1595,7 @@ mod tests {
             point_offsets: &[0, 2],
             cameras: &cameras,
             view_poses: &[0, 1],
+            view_sensors: &[],
         });
         assert!(matches!(
             missing_pose.validate_with_fixed_points(1, 1, &[true]),
@@ -1448,6 +1604,32 @@ mod tests {
                 camera: 1
             })
         ));
+        // A sensor is checked as a camera pose is: finite, and its rotation in SO(3).
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let sheared = [[1.0, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (sensor, valid) in [
+            (RelativePose::new(identity, [0.1, 0.0, 0.0]), true),
+            (RelativePose::new(sheared, [0.1, 0.0, 0.0]), false),
+            (RelativePose::new(identity, [f64::NAN, 0.0, 0.0]), false),
+        ] {
+            let sensors = [RelativePose::new(identity, [0.0; 3]), sensor];
+            let mounted = ObservationModel::from(MultiViewMeasurements::FixedPerspectiveViews {
+                observations: &observations,
+                point_offsets: &[0, 2],
+                cameras: &cameras,
+                view_poses: &[0, 0],
+                view_sensors: &sensors,
+            });
+            let result = mounted.validate_with_fixed_points(1, 1, &[true]);
+            if valid {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MultiViewBundleAdjustmentError::InvalidViewSensor { view: 1 })
+                ));
+            }
+        }
     }
 
     fn assert_close(actual: f64, expected: f64, tolerance: f64) {

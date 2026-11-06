@@ -136,6 +136,7 @@ use self_calibration::solve_self_calibrating;
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
 /// | Pose masks | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture, with fixed or refined intrinsics; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
+/// | Rigs with fixed sensors | Views seen through fixed sensors, with pixel residuals through fixed or refined lenses or angular residuals through fixed ones, and any pose masks; a pose seen by two cameras with different lever arms is taken to set the scale, which the observations fix only through points both cameras see or a turning body (else the certificate reports the free scale), and [`Gauge::FixedBaseline`](crate::Gauge::FixedBaseline) is then refused, as is a baseline rescale with a lever arm; a rig whose free poses all start at the anchor's body origin is refused, as are sensors that refine the mounting of an observed view |
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeBundleAdjuster;
 
@@ -237,7 +238,7 @@ const _: () =
 fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, SolveError> {
     let lowered = Lowered::try_calibrated(problem)?;
     if matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
-        || !lowered.view_frames.is_empty()
+        || !lowered.view_poses.is_empty()
         || has_wide_angle_camera(&lowered.cameras)
         || !can_probe_scale_representative(problem)
     {
@@ -373,9 +374,16 @@ fn solve_with_quarantine(
     solve_round: &SolveRound<'_>,
 ) -> Result<Solution, SolveError> {
     config.validate()?;
-    let input_degenerate: BTreeSet<usize> = quarantine::degenerate_input_points(problem)
-        .into_iter()
-        .collect();
+    validate_sensors(problem)?;
+    let input_view_poses = problem.input_view_poses().map_err(|view| {
+        SolveError::Unsupported(format!(
+            "view {view}'s composed camera center is not finite"
+        ))
+    })?;
+    let input_degenerate: BTreeSet<usize> =
+        quarantine::degenerate_input_points(problem, &input_view_poses)
+            .into_iter()
+            .collect();
     if input_degenerate.len() == problem.points().len() {
         return Err(SolveError::Unsupported(
             "no point can be adjusted: every point is seen fewer than twice or without parallax"
@@ -470,6 +478,7 @@ fn solve_with_quarantine(
         }
         let weak: BTreeSet<usize> = solution
             .weak_points(current)
+            .map_err(reporting::map_solution_error)?
             .into_iter()
             .filter(|&point| !current.points()[point].is_fixed())
             .collect();
@@ -552,6 +561,23 @@ fn needs_resolve(solution: &Solution) -> bool {
         || matches!(solution.report().status(), SolveStatus::Degenerate)
 }
 
+/// Refuse an observed view seen through a sensor that refines its mounting: the native adjuster
+/// holds every mounting fixed. A sensor no observation sees through enters no residual and is
+/// returned unchanged.
+fn validate_sensors(problem: &BundleProblem) -> Result<(), SolveError> {
+    if problem
+        .observed_views()
+        .filter_map(|view| view.sensor())
+        .any(|sensor| !problem.sensors()[sensor].variables().is_fixed())
+    {
+        return Err(SolveError::Unsupported(
+            "native BA holds every sensor fixed: an observed view's sensor refines its mounting"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// One round of [`solve_with_quarantine`]: the solve of `problem`, with the `held` intrinsic groups
 /// fixed at their values in it under self-calibration, its report counting the `earlier` work.
 fn solve_round(
@@ -590,7 +616,7 @@ fn solve_calibrated(
     config: &SolveConfig,
 ) -> Result<(Solution, Option<Deactivated>, bool), SolveError> {
     let mut lowered = Lowered::try_calibrated(problem)?;
-    let measurements = if lowered.view_frames.is_empty() {
+    let measurements = if lowered.view_poses.is_empty() {
         MultiViewMeasurements::FixedPerspective {
             observations: &lowered.observations,
             point_offsets: &lowered.point_offsets,
@@ -601,7 +627,8 @@ fn solve_calibrated(
             observations: &lowered.observations,
             point_offsets: &lowered.point_offsets,
             cameras: &lowered.cameras,
-            view_poses: &lowered.view_frames,
+            view_poses: &lowered.view_poses,
+            view_sensors: &lowered.view_sensors,
         }
     };
     let fixed = FixedVariableBlocks {
@@ -627,7 +654,7 @@ fn solve_calibrated(
     // a solve keeps every point in its objective, as does a solve that changes the physical scale.
     let probes_observability = lowered.pose_variables() == CameraPoseVariables::TranslationOnly
         && !lowered.fixed_points.iter().any(|fixed| *fixed)
-        && lowered.view_frames.is_empty()
+        && lowered.view_poses.is_empty()
         && !lowered.cameras.iter().any(
             |camera| matches!(camera, Camera::BrownConrady(camera) if camera.has_distortion()),
         )

@@ -8,10 +8,10 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 
 ## [Unreleased]
 
-Bundle adjustment changes after 0.1.0: problems gain a view table, self-calibration accepts more
-problems, the linear solver choice no longer depends on the thread count, and multi-view solves
-no longer depend on the units of the scene. A rank-deficient solve names the poses its deficiency
-lies on.
+Bundle adjustment changes after 0.1.0: problems gain a view table and camera rigs,
+self-calibration accepts more problems, the linear solver choice no longer depends on the thread
+count, and multi-view solves no longer depend on the units of the scene. A rank-deficient solve
+names the poses its deficiency lies on.
 
 ### Added
 
@@ -29,6 +29,14 @@ lies on.
 
 #### `openmvg-ba`
 
+- Camera rigs: `BundleSensor::new(body_to_sensor, variables)` mounts a camera on a moving body,
+  `BundleView::with_sensor` sees a view through it, `BundleProblemBuilder::with_sensors` adds the
+  sensors and `BundleProblem::sensors` reads them back, and `Solution::sensors` and
+  `Solution::view_poses` return the mountings and each view's composed pose.
+  `ProblemError::ViewSensorOutOfBounds` and `SolutionError::FixedSensorChanged` report a bad
+  sensor index and a moved fixed mounting.
+- The native adjuster solves rigs whose mountings are fixed, and returns
+  `SolveError::Unsupported` for a sensor that refines the mounting of an observed view.
 - `SolveReport::rank_deficient_poses` names the poses that the weakest direction of a
   rank-deficient multi-view solve with fixed intrinsics moves. When the list is short, remove
   those cameras with the points only they see and solve again.
@@ -64,15 +72,17 @@ lies on.
   `Solution::try_new_with_quarantined_points` take a `BundleState` instead of the pose,
   intrinsic and point vectors. Start it from `BundleProblem::initial_state` and overwrite the
   blocks the adjuster refined.
+- Breaking: `Solution::weak_points` returns `Result<Vec<usize>, SolutionError>`, with
+  `SolutionError::ShapeMismatch` for a problem of another shape, where it panicked.
 - Breaking: `StepRejections` is `#[non_exhaustive]`: read its fields, and build one with
   `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
-  every sparse workspace. `MultiViewMeasurements::FixedPerspectiveViews` (replacing
-  `FixedPerspectiveIndexed`) and `SelfCalibratingMeasurements::with_view_poses` describe views that
-  share poses.
+  every sparse workspace. `MultiViewMeasurements::FixedPerspectiveViews` and `AngularViews`
+  (replacing `FixedPerspectiveIndexed`) and `SelfCalibratingMeasurements::with_view_poses` and
+  `with_view_sensors` describe views that share poses or see through sensors.
 - `Gauge::FixedBaseline` with a free second center returns `SolveError::Unsupported` when
-  something else already sets the scale: a held camera center away from the first pose's, or an
-  observed control point. Use `Gauge::Free` there.
+  something else already sets the scale: a held camera center away from the first pose's, an
+  observed control point, or fixed rig sensors with different lever arms. Use `Gauge::Free` there.
 - A fixed camera center or control point closer to the anchor's center than 2⁻²⁰ times the scene
   depth no longer sets the scale, and a free camera that close no longer holds the baseline.
 - `LinearSolver::Auto` chooses between the exact and the iterative camera solver from the
@@ -125,6 +135,9 @@ lies on.
 
 #### `openmvg-ba`
 
+- Breaking: `ProblemError::InvalidPose`, since every `WorldToCameraPose` constructor and its
+  `Deserialize` check the transform. `SolutionError::InvalidPose` reports only a view of
+  `Solution::view_poses` whose composed camera center is not finite.
 - Breaking, with `unstable-internals`: `kernel::two_view` and `kernel::PinholeCamera` (solve a
   two-view problem with `NativeBundleAdjuster` or the multi-view kernel), the dense drivers
   (`refine_ba_multi_view_dense`, `refine_ba_multi_view_self_calibrating_dense` and

@@ -242,7 +242,10 @@ impl Problem<'_> {
         for (point, world) in state.points.iter().enumerate() {
             for observation in model.offsets()[point]..model.offsets()[point + 1] {
                 let camera = model.camera(observation);
-                let camera_point = transform(&state.poses[camera], world);
+                let body = transform(&state.poses[camera], world);
+                let camera_point = model
+                    .sensor(observation)
+                    .map_or(body, |sensor| mount(sensor, &body));
                 logarithms[camera].0 += dot(&camera_point, &camera_point).ln();
                 logarithms[camera].1 += 1.0;
             }
@@ -360,7 +363,10 @@ fn evaluate_without(
         for observation in model.offsets()[point]..model.offsets()[point + 1] {
             let camera = model.camera(observation);
             let pose = state.poses[camera];
-            let camera_point = transform(&pose, world);
+            let body = transform(&pose, world);
+            // A view through a sensor sees the body point from its mounting: X = R_s B + t_s.
+            let sensor = model.sensor(observation);
+            let camera_point = sensor.map_or(body, |sensor| mount(sensor, &body));
             let projection = model
                 .project(observation, &camera_point)
                 .expect("oracle states stay in the projection domain");
@@ -387,7 +393,7 @@ fn evaluate_without(
                     // exp(ω) R X ≈ R X + ω × R X; a held center rotates t as well.
                     let lever = match mask.translation() {
                         true => rotate(&pose.rotation, world),
-                        false => camera_point,
+                        false => body,
                     };
                     motions.extend((0..3).map(|axis| (column + axis, cross(&unit(axis), &lever))));
                     column += 3;
@@ -398,6 +404,8 @@ fn evaluate_without(
                 }
             }
             for (column, motion) in motions {
+                // The motions above are of the body point; the mounting turns them.
+                let motion = sensor.map_or(motion, |sensor| rotate(&sensor.rotation, &motion));
                 for axis in 0..2 {
                     jacobian[(row + axis, column)] =
                         sqrt_weight * dot(&projection.jacobian[axis], &motion);
@@ -722,6 +730,12 @@ fn s2_frame(pose: &RelativePose) -> (f64, [f64; 3], [[f64; 3]; 2]) {
     (baseline, direction, manifold::s2_tangent_basis(&direction))
 }
 
+/// A body point seen from a camera mounted by `sensor`: `R_s B + t_s`.
+fn mount(sensor: &RelativePose, body: &[f64; 3]) -> [f64; 3] {
+    let turned = rotate(&sensor.rotation, body);
+    std::array::from_fn(|axis| turned[axis] + sensor.translation[axis])
+}
+
 fn relative(value: f64, reference: f64) -> f64 {
     (value - reference).abs() / reference.abs()
 }
@@ -763,6 +777,22 @@ const CAMERA_TO_GROUP: [usize; 8] = [0, 1, 2, 0, 1, 2, 0, 1];
 const VIEW_POSES: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 3];
 /// The group of each view of [`Scene::view_rows`].
 const VIEW_GROUPS: [usize; 10] = [0, 1, 2, 0, 1, 2, 0, 1, 0, 2];
+
+/// The fixed sensor each view of [`Scene::sensor_rows`] is seen through: views 1, 4, 5, 8 and 9
+/// are mounted with a small turn and a lever arm of up to 0.2 on their body, the others see it
+/// directly. View 5 is camera 5, which the pose masks let only rotate: its chart moves the body
+/// point, which the mounting then turns.
+fn view_sensor(view: usize) -> RelativePose {
+    let (turn, lever) = match view {
+        1 => ([0.02, -0.01, 0.015], [0.12, 0.0, 0.01]),
+        4 => ([-0.01, 0.02, 0.0], [-0.05, 0.08, 0.0]),
+        5 => ([0.01, 0.015, -0.02], [0.09, -0.06, 0.04]),
+        8 => ([0.0, 0.03, -0.01], [0.2, 0.05, -0.02]),
+        9 => ([0.015, 0.0, 0.02], [-0.1, -0.1, 0.03]),
+        _ => return RelativePose::new(manifold::exp_so3(&[0.0; 3]), [0.0; 3]),
+    };
+    RelativePose::new(manifold::exp_so3(&turn), lever)
+}
 /// Agreement every first step must reach.
 const TOLERANCE: f64 = 1e-9;
 
@@ -783,6 +813,14 @@ struct Scene {
     /// and every third row of cameras 1 and 3 is seen through another group instead, by the views
     /// [`VIEW_POSES`] adds on them.
     view_rows: Vec<PixelObservation>,
+    /// The views of `view_rows` seen through [`view_sensor`]: pixels through the fixture camera
+    /// and centered pixels through each view's group, at the mounted camera point.
+    sensor_pixels: Vec<PixelObservation>,
+    /// The bearings of `sensor_pixels` through the fixture camera.
+    sensor_bearings: Vec<AngularObservation>,
+    sensor_rows: Vec<PixelObservation>,
+    view_sensors: Vec<RelativePose>,
+    view_cameras: Vec<openmvg_core::camera::Camera>,
     offsets: Vec<usize>,
     cameras: Vec<openmvg_core::camera::Camera>,
     /// The truth seen through `wide_cameras`, the pinhole fixture camera, a fisheye or a spherical
@@ -844,6 +882,8 @@ fn scene() -> Scene {
         .collect();
     let (mut pixels, mut bearings, mut centered) = (Vec::new(), Vec::new(), Vec::new());
     let (mut mixed, mut wide_pixels, mut view_rows) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut sensor_pixels, mut sensor_bearings, mut sensor_rows) =
+        (Vec::new(), Vec::new(), Vec::new());
     for (observation, measured) in truth.observations.iter().enumerate() {
         let camera = measured.camera;
         let point = truth
@@ -885,6 +925,30 @@ fn scene() -> Scene {
         view_rows.push(PixelObservation::new(
             view,
             std::array::from_fn(|axis| lens.focal * distortion * normalized[axis] + noise[axis]),
+        ));
+        let mounted = transform(&view_sensor(view), &seen);
+        let mounted_normalized = [mounted[0] / mounted[2], mounted[1] / mounted[2]];
+        let sensor_pixel = std::array::from_fn(|axis| {
+            FOCAL[axis] * mounted_normalized[axis] + PRINCIPAL[axis] + noise[axis]
+        });
+        sensor_pixels.push(PixelObservation::new(view, sensor_pixel));
+        sensor_bearings.push(AngularObservation::new(
+            view,
+            [
+                (sensor_pixel[0] - PRINCIPAL[0]) / FOCAL[0],
+                (sensor_pixel[1] - PRINCIPAL[1]) / FOCAL[1],
+                1.0,
+            ],
+        ));
+        let mounted_squared = mounted_normalized[0] * mounted_normalized[0]
+            + mounted_normalized[1] * mounted_normalized[1];
+        let mounted_distortion =
+            1.0 + lens.k1 * mounted_squared + lens.k2 * mounted_squared * mounted_squared;
+        sensor_rows.push(PixelObservation::new(
+            view,
+            std::array::from_fn(|axis| {
+                lens.focal * mounted_distortion * mounted_normalized[axis] + noise[axis]
+            }),
         ));
         let seen_through_lens = if CAMERA_TO_GROUP[camera] == 0 {
             let raw = openmvg_core::camera::CameraModel::project(
@@ -952,6 +1016,14 @@ fn scene() -> Scene {
         mixed,
         lenses: vec![Some(fixed_lens), None, None],
         view_rows,
+        sensor_pixels,
+        sensor_bearings,
+        sensor_rows,
+        view_sensors: (0..VIEW_POSES.len()).map(view_sensor).collect(),
+        view_cameras: VIEW_POSES
+            .iter()
+            .map(|&camera| truth.cameras[camera].clone())
+            .collect(),
         offsets: truth.offsets,
         cameras: truth.cameras,
         wide_pixels,
@@ -1081,6 +1153,28 @@ impl Scene {
         };
         let baseline = ScaleGauge::FixedBaseline { camera: 2 };
         let translation_only = Poses::Uniform(CameraPoseVariables::TranslationOnly);
+        let mounted = Self::problem(
+            "pixel, views through fixed sensors",
+            Measurements::Calibrated(MultiViewMeasurements::FixedPerspectiveViews {
+                observations: &self.sensor_pixels,
+                point_offsets: &self.offsets,
+                cameras: &self.view_cameras,
+                view_poses: &VIEW_POSES,
+                view_sensors: &self.view_sensors,
+            }),
+        );
+        let mounted_angular = Problem {
+            noise: NoiseModel::isotropic(2e-3),
+            ..Self::problem(
+                "angular, views through fixed sensors",
+                Measurements::Calibrated(MultiViewMeasurements::AngularViews {
+                    observations: &self.sensor_bearings,
+                    point_offsets: &self.offsets,
+                    view_poses: &VIEW_POSES,
+                    view_sensors: &self.view_sensors,
+                }),
+            )
+        };
         with_losses(&[
             pixel,
             Problem {
@@ -1161,6 +1255,28 @@ impl Scene {
                 },
                 ..wide
             },
+            mounted,
+            Problem {
+                name: "pixel, views through fixed sensors, pose masks, fixed baseline",
+                poses: Poses::Masks(&self.masks),
+                gauge: baseline,
+                ..mounted
+            },
+            Problem {
+                name: "pixel, views through fixed sensors, translation only, fixed baseline",
+                poses: translation_only,
+                gauge: baseline,
+                ..mounted
+            },
+            mounted_angular,
+            Problem {
+                name: "angular, views through fixed sensors, translation masks, fixed blocks, \
+                       fixed baseline",
+                poses: Poses::Masks(&self.translation_masks),
+                gauge: ScaleGauge::FixedBaseline { camera: 1 },
+                fixed,
+                ..mounted_angular
+            },
         ])
     }
 
@@ -1177,6 +1293,9 @@ impl Scene {
         );
         let views = SelfCalibratingMeasurements::new(&self.view_rows, &self.offsets)
             .with_view_poses(&VIEW_POSES);
+        let mounted = SelfCalibratingMeasurements::new(&self.sensor_rows, &self.offsets)
+            .with_view_poses(&VIEW_POSES)
+            .with_view_sensors(&self.view_sensors);
         let baseline = ScaleGauge::FixedBaseline { camera: 2 };
         with_losses(&[
             grouped,
@@ -1271,6 +1390,13 @@ impl Scene {
                     intrinsic_dimensions: &[1, 2, 3],
                     ..FixedVariableBlocks::NONE
                 },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, views through fixed sensors, pose masks, fixed baseline",
+                measurements: Measurements::Radial(mounted, &VIEW_GROUPS),
+                poses: Poses::Masks(&self.masks),
+                gauge: baseline,
                 ..grouped
             },
             Problem {
@@ -2707,7 +2833,7 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
             }
         }
     }
-    assert_eq!(compared, 4 * 2 * 2 * 3);
+    assert_eq!(compared, 5 * 2 * 2 * 3);
 }
 
 /// Selected covariance on explicit pose masks: the six-coordinate marginal of a camera whose mask
@@ -2730,14 +2856,15 @@ fn masked_selected_covariance_matches_the_dense_information() {
             matches!(problem.poses, Poses::Masks(masks) if masks[1] == PoseVariables::FREE)
         })
         .collect::<Vec<_>>();
-    assert_eq!(masked.len(), 6);
+    assert_eq!(masked.len(), 8);
     let free_cameras = [6, 1, 4];
     let points = [7, 13, 2];
     for problem in masked {
         let Poses::Masks(masks) = problem.poses else {
             unreachable!("filtered")
         };
-        // Each problem's own pixels: the scene's pinhole pixels, or its fisheye and spherical ones.
+        // Each problem's own pixels: the scene's pinhole pixels, its fisheye and spherical ones,
+        // or those of its views through fixed sensors.
         let Measurements::Calibrated(measurements) = problem.measurements else {
             unreachable!("masked problems are calibrated")
         };

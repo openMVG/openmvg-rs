@@ -250,7 +250,8 @@ pub(super) fn projection_domain(
         let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
         for observation in track {
             let camera = model.camera(observation);
-            let camera_point = transform(&poses[camera], point);
+            let camera_point =
+                model.with_observation_pose(observation, poses, |pose| transform(pose, point));
             if model.project(observation, &camera_point).is_none() {
                 return Err(MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,

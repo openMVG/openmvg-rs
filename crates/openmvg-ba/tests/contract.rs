@@ -454,5 +454,5 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
     state.points = points;
     let solution = Solution::try_new(&problem, state, report).unwrap();
 
-    assert_eq!(solution.weak_points(&problem), vec![1, 2]);
+    assert_eq!(solution.weak_points(&problem).unwrap(), vec![1, 2]);
 }

@@ -653,7 +653,7 @@ mod fixed_contract_regressions {
             solution.report()
         );
         assert!(
-            solution.weak_points(&problem).contains(&index),
+            solution.weak_points(&problem).unwrap().contains(&index),
             "point held out of the solve lost its identity when cameras improved"
         );
     }
@@ -1163,5 +1163,5 @@ fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
         Solution::try_new_with_quarantined_points(&problem, state, report, vec![far_index])
             .unwrap();
 
-    assert_eq!(solution.weak_points(&problem), [far_index]);
+    assert_eq!(solution.weak_points(&problem).unwrap(), [far_index]);
 }

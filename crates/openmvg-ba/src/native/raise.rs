@@ -95,6 +95,12 @@ pub(super) fn raise<O>(
             poses,
             intrinsics,
             points,
+            // Native solves hold every sensor fixed.
+            sensors: problem
+                .sensors()
+                .iter()
+                .map(|sensor| sensor.body_to_sensor().clone())
+                .collect(),
         },
         report.with_unconstrained_intrinsics(unconstrained_intrinsics),
     )

@@ -61,6 +61,10 @@ name = "native_capabilities"
 required-features = ["faer"]
 
 [[test]]
+name = "rigs"
+required-features = ["faer"]
+
+[[test]]
 name = "multi_view_bundle_adjustment"
 required-features = ["unstable-internals"]
 

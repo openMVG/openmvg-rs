@@ -13,9 +13,7 @@ use super::{MAX_CAMERA_BLOCK_DIMENSION, MAX_POSE_DIMENSION, POINT_DIMENSION, nor
 use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::PointPrior;
-#[cfg(feature = "faer")]
-use crate::kernel::multi_view::model::transform;
-use crate::kernel::multi_view::model::{ObservationModel, rotate};
+use crate::kernel::multi_view::model::{ObservationModel, rotate, transform};
 #[cfg(feature = "faer")]
 use crate::kernel::point_block::PointBlockFactor;
 #[cfg(feature = "faer")]
@@ -181,9 +179,64 @@ pub(super) fn linearize_point_with_hessian<
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(super) fn linearize_point_with_hessian_and_active<
     const POINT_TERMS: bool,
     const TRANSLATION_ONLY: bool,
+    H: HessianAccumulator,
+>(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    gauge: GaugeState,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    layout: VariableLayout<'_>,
+    cross: &mut [f64],
+    reduced: Option<ReducedBuffers<'_, H>>,
+    active: Option<ActiveParameterTracker<'_>>,
+) -> Option<(PointLinearization, usize)> {
+    // One branch per point, so the per-observation loop of a problem without sensors does no
+    // sensor work.
+    if model.has_sensors() {
+        linearize_track::<POINT_TERMS, TRANSLATION_ONLY, true, H>(
+            model,
+            poses,
+            point,
+            point_index,
+            gauge,
+            loss,
+            noise,
+            layout,
+            cross,
+            reduced,
+            active,
+        )
+    } else {
+        linearize_track::<POINT_TERMS, TRANSLATION_ONLY, false, H>(
+            model,
+            poses,
+            point,
+            point_index,
+            gauge,
+            loss,
+            noise,
+            layout,
+            cross,
+            reduced,
+            active,
+        )
+    }
+}
+
+/// [`linearize_point_with_hessian_and_active`] for a model with view sensors (`SENSORS`) or
+/// without.
+#[allow(clippy::too_many_arguments)]
+fn linearize_track<
+    const POINT_TERMS: bool,
+    const TRANSLATION_ONLY: bool,
+    const SENSORS: bool,
     H: HessianAccumulator,
 >(
     model: ObservationModel<'_>,
@@ -208,19 +261,31 @@ pub(super) fn linearize_point_with_hessian_and_active<
     for observation in track {
         let camera = model.camera(observation);
         let rotated = rotate(&poses[camera], point);
-        let camera_point = [
+        let body_point = [
             rotated[0] + poses[camera].translation[0],
             rotated[1] + poses[camera].translation[1],
             rotated[2] + poses[camera].translation[2],
         ];
-        let (projection, intrinsic_jacobian) = model.linearize(observation, &camera_point)?;
+        let (projection, intrinsic_jacobian) = if SENSORS {
+            // Through a sensor, the camera sees the body point from its mounting. The chain rule
+            // through the fixed mounting: the residual moves with the body point as `J R_s`, so
+            // the pose and point Jacobians below are those of a camera at the body pose seeing
+            // the body point through that derivative.
+            let sensor = model.view_sensor(observation);
+            let (mut projection, intrinsic_jacobian) =
+                model.linearize(observation, &transform(sensor, &body_point))?;
+            projection.jacobian = multiply_2x3_3x3(&projection.jacobian, &sensor.rotation);
+            (projection, intrinsic_jacobian)
+        } else {
+            model.linearize(observation, &body_point)?
+        };
         accumulate_observation::<POINT_TERMS, TRANSLATION_ONLY, H>(
             model,
             poses,
             observation,
             camera,
             rotated,
-            camera_point,
+            body_point,
             projection,
             intrinsic_jacobian,
             gauge,
@@ -237,7 +302,10 @@ pub(super) fn linearize_point_with_hessian_and_active<
     Some((local, active_count))
 }
 
+// Inlined into each `linearize_track` instance, so the instance without sensors carries no
+// sensor code.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn accumulate_observation<
     const POINT_TERMS: bool,
     const TRANSLATION_ONLY: bool,
@@ -897,14 +965,62 @@ fn admitted_point_cost(
     scene_length: f64,
     admission: Admission,
 ) -> Option<f64> {
+    if model.has_sensors() {
+        track_cost::<true>(
+            model,
+            poses,
+            point,
+            point_index,
+            loss,
+            noise,
+            scene_length,
+            admission,
+        )
+    } else {
+        track_cost::<false>(
+            model,
+            poses,
+            point,
+            point_index,
+            loss,
+            noise,
+            scene_length,
+            admission,
+        )
+    }
+}
+
+/// [`admitted_point_cost`] for a model with view sensors (`SENSORS`) or without.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
+fn track_cost<const SENSORS: bool>(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    scene_length: f64,
+    admission: Admission,
+) -> Option<f64> {
     let mut total = 0.0;
     let mut geometry = TrackGeometry::with_scene_length(scene_length);
     let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
     for observation in track {
-        let camera = model.camera(observation);
-        let camera_point = transform(&poses[camera], point);
+        let pose = &poses[model.camera(observation)];
+        let body_point = transform(pose, point);
+        // The camera point and its ray from the camera center in world axes, `R_vᵀ X` with
+        // `R_v = R_s R_b` through a sensor.
+        let (camera_point, ray) = if SENSORS {
+            let sensor = model.view_sensor(observation);
+            let camera_point = transform(sensor, &body_point);
+            let body_ray = rotate_transposed(&sensor.rotation, &camera_point);
+            (camera_point, rotate_transposed(&pose.rotation, &body_ray))
+        } else {
+            (body_point, rotate_transposed(&pose.rotation, &body_point))
+        };
         let projection = model.project(observation, &camera_point)?;
-        geometry.push(rotate_transposed(&poses[camera].rotation, &camera_point));
+        geometry.push(ray);
         total +=
             loss.cost(norm(&projection.residual) * noise.inverse_standard_deviation(observation));
     }

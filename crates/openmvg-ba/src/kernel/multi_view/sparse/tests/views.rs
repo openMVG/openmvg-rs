@@ -147,6 +147,7 @@ fn calibrated_rows_that_name_views_solve_to_the_bits_of_their_cameras() {
                 point_offsets: &fixture.offsets,
                 cameras: &view_cameras,
                 view_poses: &VIEW_CAMERAS,
+                view_sensors: &[],
             }
         } else {
             MultiViewMeasurements::FixedPerspective {

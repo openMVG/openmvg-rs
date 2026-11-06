@@ -25,11 +25,12 @@ impl Lowered<AngularObservation> {
                 "angular BA requires fixed intrinsics".to_owned(),
             ));
         }
-        // A bearing carries its lens, so the kernel cameras stay the poses.
+        // A bearing carries its lens, so the kernel cameras stay the poses, unless a view is seen
+        // through a sensor.
         Self::try_new(
             problem,
             calibrated_gauge_plan(problem)?,
-            false,
+            problem.has_observed_sensors(),
             |row, camera| {
                 let model = problem.intrinsics()[problem.view_of(row).intrinsic()]
                     .intrinsics()
@@ -53,9 +54,18 @@ pub(super) fn solve_angular(
     config: &SolveConfig,
 ) -> Result<Solution, SolveError> {
     let mut lowered = Lowered::try_angular(problem)?;
-    let measurements = MultiViewMeasurements::Angular {
-        observations: &lowered.observations,
-        point_offsets: &lowered.point_offsets,
+    let measurements = if lowered.view_poses.is_empty() {
+        MultiViewMeasurements::Angular {
+            observations: &lowered.observations,
+            point_offsets: &lowered.point_offsets,
+        }
+    } else {
+        MultiViewMeasurements::AngularViews {
+            observations: &lowered.observations,
+            point_offsets: &lowered.point_offsets,
+            view_poses: &lowered.view_poses,
+            view_sensors: &lowered.view_sensors,
+        }
     };
     let fixed = FixedVariableBlocks {
         camera_poses: &lowered.fixed_poses,
@@ -118,7 +128,11 @@ impl Lowered {
                     .to_owned(),
             ));
         }
-        let pose_intrinsics = problem.pose_intrinsics();
+        // The kernel cameras are the views when a pose is seen through several lenses or a view
+        // through a sensor.
+        let pose_intrinsics = problem
+            .pose_intrinsics()
+            .filter(|_| !problem.has_observed_sensors());
         let mut lowered = Self::try_new(
             problem,
             calibrated_gauge_plan(problem)?,

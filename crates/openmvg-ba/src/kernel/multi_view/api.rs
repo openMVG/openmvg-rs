@@ -111,6 +111,20 @@ pub enum MultiViewMeasurements<'a> {
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
     },
+    /// Bearings of views that share camera poses, with the residual of
+    /// [`Angular`](Self::Angular): `AngularObservation.camera` names a view, and `view_poses` the
+    /// camera pose each view is taken from.
+    AngularViews {
+        /// Point-major bearing observations, indexed by view.
+        observations: &'a [AngularObservation],
+        /// Compressed point-row offsets into `observations`.
+        point_offsets: &'a [usize],
+        /// The camera pose of each view.
+        view_poses: &'a [usize],
+        /// The fixed body-to-sensor transform each view is seen through, composed with its pose
+        /// (the identity for a view without a sensor); empty when no view has a sensor.
+        view_sensors: &'a [crate::kernel::RelativePose],
+    },
     /// Residuals in pixels through fixed Core cameras, pinhole, Brown-Conrady, fisheye or
     /// spherical, which every camera projects with Core's pixel model in its own domain; a
     /// spherical residual takes the shorter way around the image.
@@ -135,6 +149,9 @@ pub enum MultiViewMeasurements<'a> {
         cameras: &'a [openmvg_core::camera::Camera],
         /// The camera pose of each view.
         view_poses: &'a [usize],
+        /// The fixed body-to-sensor transform each view is seen through, composed with its pose
+        /// (the identity for a view without a sensor); empty when no view has a sensor.
+        view_sensors: &'a [crate::kernel::RelativePose],
     },
 }
 
@@ -142,7 +159,9 @@ impl<'a> MultiViewMeasurements<'a> {
     /// Number of camera observations across all tracks.
     pub const fn observation_count(self) -> usize {
         match self {
-            Self::Angular { observations, .. } => observations.len(),
+            Self::Angular { observations, .. } | Self::AngularViews { observations, .. } => {
+                observations.len()
+            }
             Self::FixedPerspective { observations, .. }
             | Self::FixedPerspectiveViews { observations, .. } => observations.len(),
         }
@@ -160,6 +179,7 @@ impl<'a> MultiViewMeasurements<'a> {
     pub(super) const fn point_offsets(self) -> &'a [usize] {
         match self {
             Self::Angular { point_offsets, .. }
+            | Self::AngularViews { point_offsets, .. }
             | Self::FixedPerspective { point_offsets, .. }
             | Self::FixedPerspectiveViews { point_offsets, .. } => point_offsets,
         }
@@ -571,6 +591,19 @@ pub enum MultiViewBundleAdjustmentError {
         /// Supplied number of camera models, or of fixed-lens entries.
         actual: usize,
     },
+    /// The view sensor table does not have one transform per view.
+    ViewSensorCountMismatch {
+        /// Number of views.
+        expected: usize,
+        /// Number of sensor transforms.
+        actual: usize,
+    },
+    /// A view's sensor transform has a non-finite translation or a rotation that
+    /// [`InvalidRotation`](Self::InvalidRotation) would refuse for a camera pose.
+    InvalidViewSensor {
+        /// Index of the view.
+        view: usize,
+    },
     /// Grouped camera-to-intrinsic map does not match camera count.
     IntrinsicGroupMapCountMismatch {
         /// Required number of map entries.
@@ -787,6 +820,13 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
                 formatter,
                 "expected {expected} camera intrinsics, received {actual}"
             ),
+            Self::ViewSensorCountMismatch { expected, actual } => write!(
+                formatter,
+                "expected {expected} view sensor transforms, received {actual}"
+            ),
+            Self::InvalidViewSensor { view } => {
+                write!(formatter, "view {view} has an invalid sensor transform")
+            }
             Self::IntrinsicGroupMapCountMismatch { expected, actual } => write!(
                 formatter,
                 "expected {expected} camera-to-intrinsic-group entries, received {actual}"

@@ -222,6 +222,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         point_offsets: &offsets,
         cameras: &cameras,
         view_poses: &view_poses,
+        view_sensors: &[],
     };
     let masks = [
         PoseVariables::FIXED,
@@ -363,6 +364,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
                 point_offsets: &offsets,
                 cameras: &cameras,
                 view_poses: &view_poses,
+                view_sensors: &[],
             };
             assert_eq!(
                 refine_ba_multi_view_sparse_with_factors(
