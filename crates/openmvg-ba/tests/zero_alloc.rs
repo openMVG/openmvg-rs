@@ -9,11 +9,10 @@ use openmvg_ba::PoseVariables;
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::multi_view::sparse::{SparsePointBackSubstitution, SparseTopology};
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::CalibratedBundleAdjustmentProblem,
-    multi_view::MultiViewMeasurements, multi_view::MultiViewObservationResidual,
-    multi_view::MultiViewTrackClassification, multi_view::MultiViewTrackDiagnostics,
-    multi_view::MultiViewTriangulationReport, multi_view::PixelObservation, multi_view::ScaleGauge,
-    two_view::TwoViewMeasurements,
+    RelativePose, multi_view::CalibratedBundleAdjustmentProblem, multi_view::MultiViewMeasurements,
+    multi_view::MultiViewObservationResidual, multi_view::MultiViewTrackClassification,
+    multi_view::MultiViewTrackDiagnostics, multi_view::MultiViewTriangulationReport,
+    multi_view::PixelObservation, multi_view::ScaleGauge,
 };
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::{
@@ -26,7 +25,9 @@ use openmvg_ba::kernel::{
     multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
-use openmvg_ba::numerics::refine::{self, NoiseModel, Options};
+#[cfg(feature = "faer")]
+use openmvg_ba::numerics::refine::NoiseModel;
+use openmvg_ba::numerics::refine::{self, Options};
 use openmvg_core::camera::Camera;
 #[cfg(feature = "faer")]
 use openmvg_core::camera::{BrownConradyCamera, RadialDistortion, TangentialDistortion};
@@ -74,53 +75,13 @@ fn main() {
             3.0 + 0.1 * index as f64,
         ]
     });
-    let normalize = |point: [f64; 3]| {
-        let norm = point.iter().map(|value| value * value).sum::<f64>().sqrt();
-        point.map(|value| value / norm)
-    };
-    let ba_bearings1 = ba_truth_points.map(normalize);
-    let ba_bearings2 = ba_truth_points.map(|point| {
-        normalize([
-            ba_truth.rotation[0][0] * point[0]
-                + ba_truth.rotation[0][1] * point[1]
-                + ba_truth.rotation[0][2] * point[2]
-                + ba_truth.translation[0],
-            ba_truth.rotation[1][0] * point[0]
-                + ba_truth.rotation[1][1] * point[1]
-                + ba_truth.rotation[1][2] * point[2]
-                + ba_truth.translation[1],
-            ba_truth.rotation[2][0] * point[0]
-                + ba_truth.rotation[2][1] * point[1]
-                + ba_truth.rotation[2][2] * point[2]
-                + ba_truth.translation[2],
-        ])
-    });
-    let mut ba_points = ba_truth_points.map(|point| [point[0] + 0.01, point[1] - 0.01, point[2]]);
-    let ba_camera = PinholeCamera::new(500.0, 500.0, 320.0, 240.0);
+    let ba_points = ba_truth_points.map(|point| [point[0] + 0.01, point[1] - 0.01, point[2]]);
     let project = |point: [f64; 3]| {
         [
-            ba_camera.fx * point[0] / point[2] + ba_camera.cx,
-            ba_camera.fy * point[1] / point[2] + ba_camera.cy,
+            500.0 * point[0] / point[2] + 320.0,
+            500.0 * point[1] / point[2] + 240.0,
         ]
     };
-    let ba_pixels1 = ba_truth_points.map(project);
-    let ba_pixels2 = ba_truth_points.map(|point| {
-        project([
-            ba_truth.rotation[0][0] * point[0]
-                + ba_truth.rotation[0][1] * point[1]
-                + ba_truth.rotation[0][2] * point[2]
-                + ba_truth.translation[0],
-            ba_truth.rotation[1][0] * point[0]
-                + ba_truth.rotation[1][1] * point[1]
-                + ba_truth.rotation[1][2] * point[2]
-                + ba_truth.translation[1],
-            ba_truth.rotation[2][0] * point[0]
-                + ba_truth.rotation[2][1] * point[1]
-                + ba_truth.rotation[2][2] * point[2]
-                + ba_truth.translation[2],
-        ])
-    });
-    let mut ba_pixel_points = ba_points;
     let identity_pose = RelativePose::new(
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         [0.0; 3],
@@ -855,29 +816,6 @@ fn main() {
         &mut factor_workspace,
         Options::l2(2),
         factor_problem.noise(),
-    )
-    .unwrap();
-    let _ = openmvg_ba::kernel::two_view::refine_ba_2view(
-        &ba_initial,
-        &mut ba_points,
-        TwoViewMeasurements::Angular {
-            bearings1: &ba_bearings1,
-            bearings2: &ba_bearings2,
-        },
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
-    let _ = openmvg_ba::kernel::two_view::refine_ba_2view(
-        &ba_initial,
-        &mut ba_pixel_points,
-        TwoViewMeasurements::Pixel {
-            observations1: &ba_pixels1,
-            observations2: &ba_pixels2,
-            cameras: [ba_camera; 2],
-        },
-        Options::l2(2),
-        NoiseModel::Unit,
     )
     .unwrap();
     #[cfg(feature = "faer")]

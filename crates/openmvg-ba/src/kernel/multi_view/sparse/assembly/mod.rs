@@ -40,6 +40,38 @@ pub(in crate::kernel::multi_view::sparse) fn assemble_sparse(
     priors: BundleAdjustmentPriors<'_>,
     workspace: &mut SparseWorkspace,
 ) -> schur::Assembly {
+    assemble_sparse_without(
+        model,
+        poses,
+        points,
+        gauge,
+        loss,
+        noise,
+        damping,
+        retain_schur,
+        fixed,
+        priors,
+        &[],
+        workspace,
+    )
+}
+
+/// Run [`assemble_sparse`] without the observations of the points set in `inactive_points`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernel::multi_view::sparse) fn assemble_sparse_without(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    points: &[[f64; 3]],
+    gauge: GaugeState,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    damping: f64,
+    retain_schur: bool,
+    fixed: FixedVariableBlocks<'_>,
+    priors: BundleAdjustmentPriors<'_>,
+    inactive_points: &[bool],
+    workspace: &mut SparseWorkspace,
+) -> schur::Assembly {
     assemble_sparse_with_prior_scale(
         model,
         poses,
@@ -52,12 +84,14 @@ pub(in crate::kernel::multi_view::sparse) fn assemble_sparse(
         fixed,
         priors,
         1.0,
+        inactive_points,
         workspace,
     )
 }
 
 /// Assemble the reduced system of `workspace` at one state, with the square roots of the prior
-/// weights scaled by `prior_sqrt_scale`.
+/// weights scaled by `prior_sqrt_scale` and without the observations of the points set in
+/// `inactive_points`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::kernel::multi_view::sparse) fn assemble_sparse_with_prior_scale(
     model: ObservationModel<'_>,
@@ -71,6 +105,7 @@ pub(in crate::kernel::multi_view::sparse) fn assemble_sparse_with_prior_scale(
     fixed: FixedVariableBlocks<'_>,
     priors: BundleAdjustmentPriors<'_>,
     prior_sqrt_scale: f64,
+    inactive_points: &[bool],
     workspace: &mut SparseWorkspace,
 ) -> schur::Assembly {
     let problem = schur::BaProblemView {
@@ -79,6 +114,7 @@ pub(in crate::kernel::multi_view::sparse) fn assemble_sparse_with_prior_scale(
         points,
         fixed,
         priors,
+        inactive_points,
     };
     let policy = schur::LinearizationPolicy {
         gauge,

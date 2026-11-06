@@ -53,20 +53,6 @@ pub(super) fn observed_cameras(problem: &BundleProblem) -> Vec<bool> {
     observed
 }
 
-/// The first fixed observed camera, else the first observed camera.
-pub(super) fn free_scale_anchor(fixed: impl Iterator<Item = bool>, observed: &[bool]) -> usize {
-    let mut first_observed = None;
-    for (camera, (fixed, &observed)) in fixed.zip(observed).enumerate() {
-        if observed && fixed {
-            return camera;
-        }
-        if observed && first_observed.is_none() {
-            first_observed = Some(camera);
-        }
-    }
-    first_observed.unwrap_or(0)
-}
-
 /// The free-scale gauge camera: the candidate farthest from the anchor, ties broken towards the
 /// lower index, if its squared distance exceeds `margin` ([`scale_margin`]).
 pub(super) fn farthest_camera(
@@ -98,6 +84,33 @@ pub(super) fn scale_margin(problem: &BundleProblem) -> f64 {
     margin * margin
 }
 
+/// What else sets the scale, measured from `center`, the camera center the gauge holds, with the
+/// scale `margin`: an observed pose that holds its center away from it, or an observed control
+/// point away from it (one at it sets no scale). `Some` names it, as the reason a fixed baseline
+/// on top of it is refused; the calibrated plan then holds no baseline.
+fn scale_source(
+    problem: &BundleProblem,
+    center: &Point3<f64>,
+    margin: f64,
+) -> Option<&'static str> {
+    let distinct = |other: &Point3<f64>| (other - center).norm_squared() > margin;
+    let observed = observed_cameras(problem);
+    if (problem.poses().iter().zip(&observed)).any(|(pose, &observed)| {
+        observed && !pose.variables().translation() && distinct(pose.pose().center())
+    }) {
+        return Some(
+            "a fixed baseline cannot also take a scale that held camera centers already set",
+        );
+    }
+    if problem.observations().iter().any(|observation| {
+        let point = &problem.points()[observation.point()];
+        point.is_fixed() && distinct(point.position())
+    }) {
+        return Some("a fixed baseline cannot also take a scale that control points already set");
+    }
+    None
+}
+
 /// Reject a fixed-world frame that the camera-zero kernel cannot optimize without an explicit anchor.
 pub(super) fn validate_anchor_policy(problem: &BundleProblem) -> Result<(), SolveError> {
     if !matches!(problem.gauge(), Gauge::Free)
@@ -123,48 +136,31 @@ pub(super) fn validate_anchor_policy(problem: &BundleProblem) -> Result<(), Solv
     ))
 }
 
-pub(super) struct GaugePlan {
+/// What a round's solve holds, and the frame and scale it solves in.
+pub(super) struct CalibratedGaugePlan {
+    /// The pose whose camera frame the kernel solves in.
     pub(super) anchor: usize,
     /// The rescale that brings a fixed baseline to its requested distance; 1 otherwise.
     pub(super) scale: f64,
     /// The kernel's scale gauge, by problem pose index.
     pub(super) native: ScaleGauge,
-}
-
-impl GaugePlan {
-    /// This plan over the problem's pose masks, with the anchor held whole.
-    pub(super) fn holding_anchor(self, problem: &BundleProblem) -> CalibratedGaugePlan {
-        let mut pose_masks = problem
-            .poses()
-            .iter()
-            .map(|pose| pose.variables())
-            .collect::<Vec<_>>();
-        pose_masks[self.anchor] = PoseVariables::FIXED;
-        CalibratedGaugePlan {
-            anchor: self.anchor,
-            scale: self.scale,
-            native: self.native,
-            pose_masks,
-        }
-    }
-}
-
-/// A fixed reference frame and the coordinates left after justified gauge choices.
-pub(super) struct CalibratedGaugePlan {
-    pub(super) anchor: usize,
-    pub(super) scale: f64,
-    pub(super) native: ScaleGauge,
+    /// Each pose's variables in the solve: the input masks, with the anchor held whole when the
+    /// other holds leave the frame free.
     pub(super) pose_masks: Vec<PoseVariables>,
 }
 
-/// The gauge plan of every multi-view solve and its pose masks: the input masks, with the anchor
-/// held whole when nothing else fixes the frame. Under a fixed baseline it is [`gauge_plan`]'s,
-/// its anchor held whole.
+/// The gauge plan of every solve and its pose masks: the input masks, with the anchor held whole
+/// when nothing else fixes the frame. Under a fixed baseline it is [`fixed_baseline_plan`]'s.
 pub(super) fn calibrated_gauge_plan(
     problem: &BundleProblem,
 ) -> Result<CalibratedGaugePlan, SolveError> {
-    if matches!(problem.gauge(), Gauge::FixedBaseline { .. }) {
-        return Ok(gauge_plan(problem)?.holding_anchor(problem));
+    if let Gauge::FixedBaseline {
+        first,
+        second,
+        distance,
+    } = problem.gauge()
+    {
+        return fixed_baseline_plan(problem, first, second, distance);
     }
     let observed = observed_cameras(problem);
     let mut pose_masks = problem
@@ -242,11 +238,7 @@ pub(super) fn calibrated_gauge_plan(
         pose_masks[anchor] = PoseVariables::FIXED;
     }
 
-    let control_sets_scale = problem.observations().iter().any(|observation| {
-        let point = &problem.points()[observation.point()];
-        point.is_fixed() && (point.position() - anchor_center).norm_squared() > margin
-    });
-    let native = if distinct_held_center || control_sets_scale {
+    let native = if scale_source(problem, anchor_center, margin).is_some() {
         ScaleGauge::Free
     } else {
         let camera = farthest_camera(
@@ -303,107 +295,66 @@ fn centers_on_one_line(
     })
 }
 
-/// The gauge plan of a two-view solve, and of every fixed baseline, whose scale also decides
-/// whether points can be held out.
-pub(super) fn gauge_plan(problem: &BundleProblem) -> Result<GaugePlan, SolveError> {
-    validate_anchor_policy(problem)?;
-    match problem.gauge() {
-        Gauge::Free => {
-            let observed = observed_cameras(problem);
-            let anchor = free_scale_anchor(
-                problem
-                    .poses()
-                    .iter()
-                    .map(|camera| camera.variables().is_fixed()),
-                &observed,
-            );
-            let anchor_center = problem.poses()[anchor].pose().center();
-            let margin = scale_margin(problem);
-            let fixed_pose_sets_scale =
-                problem.poses().iter().enumerate().any(|(index, camera)| {
-                    index != anchor
-                        && observed[index]
-                        && camera.variables().is_fixed()
-                        && (camera.pose().center() - anchor_center).norm_squared() > margin
-                });
-            let fixed_point_sets_scale = problem.observations().iter().any(|observation| {
-                let point = &problem.points()[observation.point()];
-                point.is_fixed() && (point.position() - anchor_center).norm_squared() > margin
-            });
-            let native = if fixed_pose_sets_scale || fixed_point_sets_scale {
-                ScaleGauge::Free
-            } else {
-                let camera = farthest_camera(
-                    problem
-                        .poses()
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, camera)| {
-                            *index != anchor && observed[*index] && !camera.variables().is_fixed()
-                        })
-                        .map(|(index, camera)| {
-                            (
-                                index,
-                                (camera.pose().center() - anchor_center).norm_squared(),
-                            )
-                        }),
-                    margin,
-                )
-                .ok_or_else(|| {
-                    SolveError::Unsupported(
-                        "free-scale BA has no usable active baseline".to_owned(),
-                    )
-                })?;
-                ScaleGauge::FixedBaseline { camera }
-            };
-            Ok(GaugePlan {
-                anchor,
-                scale: 1.0,
-                native,
-            })
-        }
-        Gauge::FixedBaseline {
-            first,
-            second,
-            distance,
-        } => {
-            let current = (problem.poses()[second].pose().center()
-                - problem.poses()[first].pose().center())
-            .norm();
-            if !current.is_finite() || current <= 0.0 {
-                return Err(SolveError::Unsupported(
-                    "fixed-baseline cameras have no usable separation".to_owned(),
-                ));
-            }
-            let raw_scale = distance / current;
-            let tolerance = 256.0 * f64::EPSILON * current.abs().max(distance.abs()).max(1.0);
-            let scale = if (current - distance).abs() <= tolerance {
-                1.0
-            } else {
-                raw_scale
-            };
-            if scale != 1.0
-                && (problem
-                    .poses()
-                    .iter()
-                    .enumerate()
-                    .any(|(index, camera)| index != first && !camera.variables().translation())
-                    || problem.points().iter().any(|point| point.is_fixed()))
-            {
-                return Err(SolveError::Unsupported(
-                    "fixed-baseline scaling would move fixed state".to_owned(),
-                ));
-            }
-            let native = if !problem.poses()[second].variables().translation() {
-                ScaleGauge::Free
-            } else {
-                ScaleGauge::FixedBaseline { camera: second }
-            };
-            Ok(GaugePlan {
-                anchor: first,
-                scale,
-                native,
-            })
+/// The gauge plan of a fixed baseline, whose scale also decides whether points can be held out:
+/// the first camera held whole as the anchor, the scale that brings the current baseline to
+/// `distance`, and, when the second camera's center is free, its distance from the anchor held as
+/// the native scale gauge.
+fn fixed_baseline_plan(
+    problem: &BundleProblem,
+    first: usize,
+    second: usize,
+    distance: f64,
+) -> Result<CalibratedGaugePlan, SolveError> {
+    let current =
+        (problem.poses()[second].pose().center() - problem.poses()[first].pose().center()).norm();
+    if !current.is_finite() || current <= 0.0 {
+        return Err(SolveError::Unsupported(
+            "fixed-baseline cameras have no usable separation".to_owned(),
+        ));
+    }
+    // A requested distance to a free center is a hard constraint: where something else already
+    // sets the scale, it would bias the solution, even at the starting distance, so it is
+    // refused. A held second center constrains nothing more.
+    if problem.poses()[second].variables().translation() {
+        let first_center = problem.poses()[first].pose().center();
+        if let Some(source) = scale_source(problem, first_center, scale_margin(problem)) {
+            return Err(SolveError::Unsupported(source.to_owned()));
         }
     }
+    let raw_scale = distance / current;
+    let tolerance = 256.0 * f64::EPSILON * current.abs().max(distance.abs()).max(1.0);
+    let scale = if (current - distance).abs() <= tolerance {
+        1.0
+    } else {
+        raw_scale
+    };
+    if scale != 1.0
+        && (problem
+            .poses()
+            .iter()
+            .enumerate()
+            .any(|(index, camera)| index != first && !camera.variables().translation())
+            || problem.points().iter().any(|point| point.is_fixed()))
+    {
+        return Err(SolveError::Unsupported(
+            "fixed-baseline scaling would move fixed state".to_owned(),
+        ));
+    }
+    let native = if !problem.poses()[second].variables().translation() {
+        ScaleGauge::Free
+    } else {
+        ScaleGauge::FixedBaseline { camera: second }
+    };
+    let mut pose_masks = problem
+        .poses()
+        .iter()
+        .map(|pose| pose.variables())
+        .collect::<Vec<_>>();
+    pose_masks[first] = PoseVariables::FIXED;
+    Ok(CalibratedGaugePlan {
+        anchor: first,
+        scale,
+        native,
+        pose_masks,
+    })
 }

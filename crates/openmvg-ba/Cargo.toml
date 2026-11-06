@@ -61,10 +61,6 @@ name = "native_capabilities"
 required-features = ["faer"]
 
 [[test]]
-name = "bundle_adjustment"
-required-features = ["unstable-internals"]
-
-[[test]]
 name = "multi_view_bundle_adjustment"
 required-features = ["unstable-internals"]
 
@@ -116,12 +112,6 @@ required-features = ["unstable-internals", "faer", "parallel"]
 [[test]]
 name = "digests"
 required-features = ["parallel"]
-
-[[bench]]
-name = "two_view_ba"
-harness = false
-test = false
-required-features = ["unstable-internals"]
 
 [[bench]]
 name = "multi_view_ba"

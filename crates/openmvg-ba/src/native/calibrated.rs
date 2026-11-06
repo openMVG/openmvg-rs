@@ -7,7 +7,6 @@ use super::gauge::calibrated_gauge_plan;
 use super::lower::Lowered;
 use super::raise::raise;
 use super::reporting::map_native_error;
-use super::two_view::{can_use_two_view, solve_two_view};
 use super::{check_workspace_budget, has_free_intrinsics, solver_options, workspace_options};
 use crate::kernel::multi_view::sparse::{
     SparseTopology, SparseWorkspace, refine_ba_multi_view_sparse_with_factors,
@@ -26,21 +25,16 @@ impl Lowered<AngularObservation> {
                 "angular BA requires fixed intrinsics".to_owned(),
             ));
         }
-        Self::try_new(
-            problem,
-            calibrated_gauge_plan(problem)?,
-            true,
-            |row, camera| {
-                let model = problem.intrinsics()[row.intrinsic()].intrinsics().camera();
-                let bearing = model
-                    .bearing(row.pixel())
-                    .map_err(|error| SolveError::Numerical(error.to_string()))?;
-                Ok(AngularObservation::new(
-                    camera,
-                    [bearing.x, bearing.y, bearing.z],
-                ))
-            },
-        )
+        Self::try_new(problem, calibrated_gauge_plan(problem)?, |row, camera| {
+            let model = problem.intrinsics()[row.intrinsic()].intrinsics().camera();
+            let bearing = model
+                .bearing(row.pixel())
+                .map_err(|error| SolveError::Numerical(error.to_string()))?;
+            Ok(AngularObservation::new(
+                camera,
+                [bearing.x, bearing.y, bearing.z],
+            ))
+        })
     }
 }
 
@@ -48,9 +42,6 @@ pub(super) fn solve_angular(
     problem: &BundleProblem,
     config: &SolveConfig,
 ) -> Result<Solution, SolveError> {
-    if can_use_two_view(problem) {
-        return solve_two_view(problem, config);
-    }
     let mut lowered = Lowered::try_angular(problem)?;
     let measurements = MultiViewMeasurements::Angular {
         observations: &lowered.observations,
@@ -72,7 +63,10 @@ pub(super) fn solve_angular(
         .with_fixed_blocks(fixed),
         workspace_options(config),
     )
-    .map_err(map_native_error)?;
+    .map_err(map_native_error)?
+    .resuming(config.resumes());
+    let options = solver_options(problem, config)?;
+    workspace = workspace.with_input_copy_for(options);
     check_workspace_budget(
         "native angular BA",
         workspace.execution_decision().budgeted_workspace_bytes(),
@@ -86,7 +80,7 @@ pub(super) fn solve_angular(
         fixed,
         BundleAdjustmentPriors::NONE,
         &mut workspace,
-        solver_options(problem, config)?,
+        options,
         crate::numerics::refine::NoiseModel::Unit,
     )
     .map_err(map_native_error)?;
@@ -113,17 +107,13 @@ impl Lowered {
                 "direct native lowering does not support self-calibration".to_owned(),
             ));
         }
-        let mut lowered = Self::try_new(
-            problem,
-            calibrated_gauge_plan(problem)?,
-            true,
-            |row, camera| {
+        let mut lowered =
+            Self::try_new(problem, calibrated_gauge_plan(problem)?, |row, camera| {
                 Ok(PixelObservation::new(
                     camera,
                     [row.pixel().x, row.pixel().y],
                 ))
-            },
-        )?;
+            })?;
         lowered.lower_fixed_cameras(problem)?;
         Ok(lowered)
     }

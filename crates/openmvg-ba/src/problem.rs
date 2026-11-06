@@ -407,15 +407,19 @@ impl RobustLoss {
 ///   intrinsics, the solve returns `Unsupported` unless an observed pose is fixed.
 /// - [`Gauge::FixedBaseline`] holds pose `first` at its input value, whatever its
 ///   [`PoseVariables`] say, and sets the distance between the centers of `first` and `second` to
-///   `distance`, which gives the result a known scale. When `distance` differs from the starting
-///   distance, the adjuster first rescales the whole start; that is unsupported when a pose
-///   other than `first` holds its center or a world point is fixed, since rescaling would move
-///   them, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported), as
-///   it does when the two cameras share one center. Pose `first` does not count: the gauge holds
-///   it anyway. The native adjuster also returns `Unsupported` for a rescale when it quarantines
-///   any point, since it cannot move a point it leaves at its input position. Far from the world
-///   origin, rounding can keep the solved distance from matching `distance` closely enough, and
-///   the solve fails with a numerical error; express the scene near the origin.
+///   `distance`, which gives the result a known scale. When something else already sets the
+///   scale, a held camera center away from `first`'s or an observed control point, and
+///   `second`'s center is free, the requested distance would be a second scale that biases the
+///   result, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported),
+///   even at the starting distance; use [`Gauge::Free`] there. When `distance` differs from the
+///   starting distance, the adjuster first rescales the whole start; that is unsupported when a
+///   pose other than `first` holds its center or a world point is fixed, since rescaling would
+///   move them, and when the two cameras share one center. Pose `first` does not count: the
+///   gauge holds it anyway. The native adjuster also returns `Unsupported` for a rescale when it
+///   quarantines any point, since it cannot move a point it leaves at its input position. Far
+///   from the world origin, rounding can keep the solved distance from matching `distance`
+///   closely enough, and the solve fails with a numerical error; express the scene near the
+///   origin.
 ///
 /// The report's [`Observability`](crate::Observability) describes the camera system once the
 /// gauge is fixed.
@@ -659,25 +663,30 @@ impl BundleProblem {
         warm_start: Option<&crate::Solution>,
         dropped: &BTreeSet<usize>,
     ) -> Result<(Self, Vec<usize>), ProblemError> {
+        // Each block keeps every setting and takes only its starting value from the warm start,
+        // so a setting such as an intrinsic's certification is never reset to its default.
         let poses = self
             .poses
             .iter()
             .enumerate()
-            .map(|(index, block)| {
-                let pose = warm_start.map_or(&block.pose, |solution| &solution.poses()[index]);
-                BundlePose::new(pose.clone(), block.variables)
+            .map(|(index, block)| BundlePose {
+                pose: warm_start
+                    .map_or(&block.pose, |solution| &solution.poses()[index])
+                    .clone(),
+                ..block.clone()
             })
             .collect();
         let intrinsics = self
             .intrinsics
             .iter()
             .enumerate()
-            .map(|(index, block)| {
-                let value =
-                    warm_start.map_or(&block.intrinsics, |solution| &solution.intrinsics()[index]);
-                BundleIntrinsic::try_new(value.clone(), block.variables)
+            .map(|(index, block)| BundleIntrinsic {
+                intrinsics: warm_start
+                    .map_or(&block.intrinsics, |solution| &solution.intrinsics()[index])
+                    .clone(),
+                ..block.clone()
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let mut new_index = vec![usize::MAX; self.points.len()];
         let mut kept = Vec::with_capacity(self.points.len().saturating_sub(dropped.len()));
         let mut points = Vec::with_capacity(kept.capacity());
@@ -687,8 +696,8 @@ impl BundleProblem {
             }
             new_index[index] = kept.len();
             kept.push(index);
-            let position = warm_start.map_or(&block.position, |solution| &solution.points()[index]);
-            points.push(BundlePoint::try_new(*position)?.with_fixed(block.fixed));
+            let position = warm_start.map_or(block.position, |solution| solution.points()[index]);
+            points.push(BundlePoint { position, ..*block });
         }
         let observations = self
             .observations

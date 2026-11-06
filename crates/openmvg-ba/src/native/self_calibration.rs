@@ -3,18 +3,20 @@
 
 //! Self-calibrating solves that refine shared intrinsic groups.
 
-use super::gauge::{calibrated_gauge_plan, validate_anchor_policy};
+use std::collections::BTreeSet;
+
+use super::gauge::{calibrated_gauge_plan, observed_cameras, validate_anchor_policy};
 use super::lower::Lowered;
 use super::raise::raise;
 use super::reporting::map_native_error;
 use super::{
-    SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE, Solved, check_workspace_budget,
+    Round, SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE, check_workspace_budget,
     iterative_schur_options, solver_options, sparse_memory_budget,
 };
 use crate::kernel::multi_view::sparse::{
     DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentCovarianceError,
-    SparseBundleAdjustmentReport, SparseIntrinsicMarginalCovariance, SparsePointBackSubstitution,
-    SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
+    SparseBundleAdjustmentReport, SparseCameraRankAssessment, SparseIntrinsicMarginalCovariance,
+    SparsePointBackSubstitution, SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
     intrinsic_marginal_covariances_self_calibrating_grouped_sparse,
     refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
@@ -23,19 +25,22 @@ use crate::kernel::multi_view::{
     self_calibration::SelfCalibratingMeasurements,
 };
 use crate::numerics::refine::{Loss, Options};
-use crate::{BundleProblem, LinearSolver, ResidualSpace, SolveConfig, SolveError};
+use crate::{BundleProblem, LinearSolver, PoseVariables, ResidualSpace, SolveConfig, SolveError};
 use openmvg_core::{
     camera::{BrownConradyCamera, Camera, CameraError, CameraModel, RadialDistortion},
     model::CameraIntrinsics,
 };
 
 impl Lowered {
-    /// Lower a pixel problem that refines intrinsic groups, with their radial table.
-    ///
-    /// Pixels are measured from each group's principal point, which stays fixed. A fixed group the
-    /// radial model cannot represent keeps its camera instead, and its pixels stay raw: a fisheye
-    /// or spherical group, or a pinhole or Brown-Conrady group with unequal focal lengths, `k3` or
-    /// tangential distortion. Every other group takes the radial model.
+    /// Lower a pixel problem that refines intrinsic groups, with their radial table. Pixels are
+    /// measured from each group's principal point, which stays fixed. A fixed group the radial
+    /// model cannot represent keeps its camera instead, and its pixels stay raw: a fisheye or
+    /// spherical group, or a pinhole or Brown-Conrady group with unequal focal lengths, `k3` or
+    /// tangential distortion; any other fixed group takes the radial model, so the solves that
+    /// need no fixed lens are unchanged. A group no observation uses stays out of the table and
+    /// keeps its input values. A pose no observation sees is held at its input, which the direct
+    /// solver needs: the kernel would otherwise carry a free block without information. The other
+    /// poses keep the gauge plan's masks, as with fixed intrinsics.
     pub(super) fn try_self_calibrating(problem: &BundleProblem) -> Result<Self, SolveError> {
         let intrinsic_indices = super::single_pose_intrinsics(problem).ok_or_else(|| {
             SolveError::Unsupported(
@@ -47,7 +52,19 @@ impl Lowered {
                 "self-calibration requires pixel residuals".to_owned(),
             ));
         }
-        for intrinsic in problem.intrinsics() {
+        let mut used = vec![false; problem.intrinsics().len()];
+        for row in problem.observations() {
+            used[row.intrinsic()] = true;
+        }
+        let intrinsic_source_order: Vec<usize> = (0..problem.intrinsics().len())
+            .filter(|&source| used[source])
+            .collect();
+        let blocks = || {
+            intrinsic_source_order
+                .iter()
+                .map(|&source| &problem.intrinsics()[source])
+        };
+        for intrinsic in blocks() {
             let variables = intrinsic.variables();
             if variables.radial()
                 && matches!(
@@ -74,17 +91,25 @@ impl Lowered {
         // free intrinsics, as `Gauge` documents.
         validate_anchor_policy(problem)?;
         let plan = calibrated_gauge_plan(problem)?;
-        let fixed_lenses: Vec<Option<Camera>> = problem
+        // Whether each block of the problem keeps its fixed lens: a fixed lens the radial model
+        // cannot represent, every fisheye and spherical one included.
+        let keeps_lens: Vec<bool> = problem
             .intrinsics()
             .iter()
             .map(|intrinsic| {
-                let camera = intrinsic.intrinsics().camera();
-                (intrinsic.variables().is_fixed() && radial_camera(camera).is_err())
-                    .then(|| camera.clone())
+                intrinsic.variables().is_fixed()
+                    && radial_camera(intrinsic.intrinsics().camera()).is_err()
             })
             .collect();
-        let mut lowered = Self::try_new(problem, plan, false, |row, camera| {
-            if fixed_lenses[row.intrinsic()].is_some() {
+        let fixed_lenses: Vec<Option<Camera>> = intrinsic_source_order
+            .iter()
+            .map(|&source| {
+                keeps_lens[source]
+                    .then(|| problem.intrinsics()[source].intrinsics().camera().clone())
+            })
+            .collect();
+        let mut lowered = Self::try_new(problem, plan, |row, camera| {
+            if keeps_lens[row.intrinsic()] {
                 return Ok(PixelObservation::new(
                     camera,
                     [row.pixel().x, row.pixel().y],
@@ -99,9 +124,7 @@ impl Lowered {
                 [row.pixel().x - principal.x, row.pixel().y - principal.y],
             ))
         })?;
-        lowered.intrinsics = problem
-            .intrinsics()
-            .iter()
+        lowered.intrinsics = blocks()
             .zip(&fixed_lenses)
             .map(|(intrinsic, fixed_lens)| match fixed_lens {
                 // The kernel ignores a fixed lens's radial value.
@@ -112,19 +135,10 @@ impl Lowered {
         if fixed_lenses.iter().any(Option::is_some) {
             lowered.fixed_lenses = fixed_lenses;
         }
-        lowered.camera_to_intrinsic = lowered
-            .camera_source_order
-            .iter()
-            .map(|&source| intrinsic_indices[source])
-            .collect();
-        lowered.fixed_intrinsics = problem
-            .intrinsics()
-            .iter()
+        lowered.fixed_intrinsics = blocks()
             .map(|intrinsic| intrinsic.variables().is_fixed())
             .collect();
-        lowered.intrinsic_dimensions = problem
-            .intrinsics()
-            .iter()
+        lowered.intrinsic_dimensions = blocks()
             .map(|intrinsic| {
                 free_radial_dimension(
                     intrinsic.intrinsics().camera(),
@@ -132,6 +146,27 @@ impl Lowered {
                 )
             })
             .collect();
+        lowered.intrinsic_source_order = intrinsic_source_order;
+        // An unobserved pose's placeholder block may be one no observation uses: it then takes
+        // the first lowered block, which it never projects through either.
+        lowered.camera_to_intrinsic = lowered
+            .camera_source_order
+            .iter()
+            .map(|&source| {
+                lowered
+                    .intrinsic_group(intrinsic_indices[source])
+                    .unwrap_or(0)
+            })
+            .collect();
+        // Nothing determines a pose no observation sees: its placeholder is held, and the raise
+        // leaves the pose at its input.
+        let observed = observed_cameras(problem);
+        for (camera, &source) in lowered.camera_source_order.iter().enumerate() {
+            if !observed[source] {
+                lowered.pose_masks[camera] = PoseVariables::FIXED;
+                lowered.fixed_poses[camera] = true;
+            }
+        }
         Ok(lowered)
     }
 
@@ -149,69 +184,158 @@ impl Lowered {
 /// is not constrained by its observations and keeps its input intrinsics.
 const MAX_INTRINSIC_CORNER_DISPLACEMENT_STD: f64 = 0.01;
 
-/// Solve `problem`, holding the groups that the first pass leaves uncertain or invalid. The veto
-/// flag is the last pass's, whose state the solution returns.
-pub(super) fn solve_self_calibrating(problem: &BundleProblem, config: &SolveConfig) -> Solved {
+/// One round of the self-calibrating solve of `problem`: solve it with the `held` groups fixed at
+/// their values in it, then certify the free groups left at the state it reached. The report adds
+/// the `earlier` work of the rounds whose state was discarded.
+///
+/// A group whose refined camera no longer unprojects its whole image is held, whatever its
+/// certification, instead of failing the solve; the others are certified with it held at its value
+/// in `problem`, as the next round holds it, since a runaway camera is no state to certify them
+/// at. The certificate also leaves out the points [`crate::Solution::weak_points`] finds weak:
+/// eliminating a block of reciprocal condition `rcond` adds rounding of about `eps / rcond` to the
+/// reduced system, far above the certification damping for a weak point, so a verdict that
+/// included one would depend on the last bits of the input. The repair holds them out when the
+/// solve fails its own certificate; a solution that keeps them was certified without them, which
+/// only leaves out observations, so a group certified there is constrained with them too.
+pub(super) fn solve_self_calibrating(
+    problem: &BundleProblem,
+    config: &SolveConfig,
+    held: &[usize],
+    earlier: Option<&SparseBundleAdjustmentReport>,
+) -> Result<Round, SolveError> {
     let mut lowered = Lowered::try_self_calibrating(problem)?;
-    let initial = (
-        lowered.poses.clone(),
-        lowered.points.clone(),
-        lowered.intrinsics.clone(),
-    );
+    lowered.hold_intrinsics(held);
     let options = solver_options(problem, config)?;
-    let (report, mut workspace) = refine_self_calibrating(&mut lowered, config, options)?;
-    let mut unconstrained = unconstrained_intrinsics(problem, &lowered, &mut workspace, options);
-    // A refined camera must still unproject its whole image, waived or certified: a group that ran
-    // away from it is held like an uncertain one, rather than failing the whole solve.
-    unconstrained.extend(invalid_refined_groups(
+    let (mut report, mut workspace) = refine_self_calibrating(&mut lowered, config, options)?;
+    // A free pose no observation sees was held at its input, so nothing determined it: the solve
+    // reports it as the calibrated route reports one, rank deficient and named.
+    let unobserved_poses = unobserved_free_poses(problem);
+    if !unobserved_poses.is_empty() {
+        report.diagnostics.pose_rank = SparseCameraRankAssessment::RankDeficientOrIndefinite;
+    }
+    // This solve's own veto flag, before the earlier work joins its report.
+    let rejected_candidate = report.step_rejections.candidate > 0;
+    let report = match earlier {
+        Some(earlier) => report.with_earlier_work(earlier),
+        None => report,
+    };
+    let invalid = invalid_refined_groups(
         problem,
+        &lowered.intrinsic_source_order,
         &lowered.intrinsics,
         &lowered.fixed_intrinsics,
-    ));
+    );
+    lowered.hold_intrinsics(&invalid);
+    let mut certified_held = held.to_vec();
+    certified_held.extend_from_slice(&invalid);
+    certified_held.sort_unstable();
+    // The free groups no observation uses keep their input values too, and are reported with the
+    // held ones; they never enter a certificate, so no round holds them.
+    let mut reported = certified_held.clone();
+    reported.extend(super::unobserved_free_intrinsics(problem));
+    reported.sort_unstable();
+    reported.dedup();
+    let solution = raise(problem, &lowered, &report, None, reported)?
+        .with_rank_deficient_poses(unobserved_poses);
+    let requires_certificate =
+        lowered
+            .intrinsic_source_order
+            .iter()
+            .enumerate()
+            .any(|(group, &source)| {
+                !lowered.fixed_intrinsics[group]
+                    && matches!(
+                        problem.intrinsics()[source].certification(),
+                        crate::IntrinsicCertification::Required
+                    )
+            });
+    let weak: BTreeSet<usize> = if requires_certificate {
+        solution
+            .weak_points(problem)
+            .into_iter()
+            .filter(|&point| !problem.points()[point].is_fixed())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut unconstrained = if !requires_certificate {
+        Vec::new()
+    } else if invalid.is_empty() && weak.is_empty() {
+        unconstrained_intrinsics(problem, &lowered, &mut workspace, options)
+    } else {
+        drop(workspace);
+        // When removing the weak points would leave no valid problem, the repair keeps them too.
+        let kept = problem
+            .without_points(Some(&solution), &weak)
+            .or_else(|_| problem.without_points(Some(&solution), &BTreeSet::new()))
+            .map_err(|error| SolveError::Internal(error.to_string()))?
+            .0;
+        let mut certified = Lowered::try_self_calibrating(&kept)?;
+        certified.hold_intrinsics(&certified_held);
+        let mut workspace = self_calibration_workspace(&certified, config, None)?;
+        let mut unconstrained =
+            unconstrained_intrinsics(&kept, &certified, &mut workspace, options);
+        unconstrained.extend(groups_left_without_observations(
+            problem, &lowered, &certified,
+        ));
+        unconstrained
+    };
+    unconstrained.extend(invalid);
     unconstrained.sort_unstable();
-    unconstrained.dedup();
-    if unconstrained.is_empty() {
-        let rejected_candidate = report.step_rejections.candidate > 0;
-        return raise(problem, &lowered, &report, None, Vec::new())
-            .map(|solution| (solution, rejected_candidate));
+    if !unconstrained.is_empty() {
+        return Ok(Round::HoldGroups(unconstrained, report));
     }
-    // Re-solve from the input state so the held groups' poses and points do not keep what the
-    // first solve's drift along the weak direction absorbed. Fixing parameters only shrinks the
-    // other groups' marginals, so they stay constrained. Another group can still run away in that
-    // solve; it is held in turn, so every pass holds one more group and the passes end. The report
-    // adds the work of the earlier passes to the last one's.
-    drop(workspace);
-    let mut earlier = report;
-    loop {
-        (lowered.poses, lowered.points, lowered.intrinsics) = initial.clone();
-        for &group in &unconstrained {
-            lowered.fixed_intrinsics[group] = true;
-        }
-        let (report, _) = refine_self_calibrating(&mut lowered, config, options)?;
-        let rejected_candidate = report.step_rejections.candidate > 0;
-        let report = report.with_earlier_work(&earlier);
-        let invalid =
-            invalid_refined_groups(problem, &lowered.intrinsics, &lowered.fixed_intrinsics);
-        if invalid.is_empty() {
-            return raise(problem, &lowered, &report, None, unconstrained)
-                .map(|solution| (solution, rejected_candidate));
-        }
-        earlier = report;
-        unconstrained.extend(invalid);
-        unconstrained.sort_unstable();
-    }
+    Ok(Round::Certified(
+        solution.canonicalize_roundoff_non_descent(problem),
+        None,
+        rejected_candidate,
+    ))
 }
 
-/// Free groups whose `refined` focal and distortion do not give a camera that unprojects every
-/// pixel of the group's image, which [`CameraIntrinsics::try_new`] checks.
+/// The free poses of `problem` that no observation sees, in ascending order.
+fn unobserved_free_poses(problem: &BundleProblem) -> Vec<usize> {
+    let observed = observed_cameras(problem);
+    (0..problem.poses().len())
+        .filter(|&pose| !observed[pose] && !problem.poses()[pose].variables().is_fixed())
+        .collect()
+}
+
+/// The problem indices of the free required groups of `lowered` that `certified`, lowered from the
+/// same problem without some of its points, no longer lowers: every observation they had saw one of
+/// those points, so nothing is left to certify them.
+pub(super) fn groups_left_without_observations(
+    problem: &BundleProblem,
+    lowered: &Lowered,
+    certified: &Lowered,
+) -> Vec<usize> {
+    lowered
+        .intrinsic_source_order
+        .iter()
+        .enumerate()
+        .filter(|&(group, &source)| {
+            !lowered.fixed_intrinsics[group]
+                && matches!(
+                    problem.intrinsics()[source].certification(),
+                    crate::IntrinsicCertification::Required
+                )
+                && certified.intrinsic_group(source).is_none()
+        })
+        .map(|(_, &source)| source)
+        .collect()
+}
+
+/// The problem indices of the free lowered groups whose `refined` focal and distortion do not
+/// give a camera that unprojects every pixel of the group's image, which
+/// [`CameraIntrinsics::try_new`] checks. Lowered group `g` is the problem's block `sources[g]`.
 pub(super) fn invalid_refined_groups(
     problem: &BundleProblem,
+    sources: &[usize],
     refined: &[RadialCamera],
     fixed: &[bool],
 ) -> Vec<usize> {
     (0..refined.len())
         .filter(|&group| {
-            let input = problem.intrinsics()[group].intrinsics();
+            let input = problem.intrinsics()[sources[group]].intrinsics();
             let (width, height) = input.dimensions();
             !fixed[group]
                 && with_radial_parameters(input.camera(), refined[group])
@@ -219,6 +343,7 @@ pub(super) fn invalid_refined_groups(
                     .and_then(|camera| CameraIntrinsics::try_new(camera, width, height).ok())
                     .is_none()
         })
+        .map(|group| sources[group])
         .collect()
 }
 
@@ -230,20 +355,22 @@ thread_local! {
     pub(super) static CERTIFICATE_UNAVAILABLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Free groups with [`IntrinsicCertification::Required`](crate::IntrinsicCertification) whose
-/// marginal uncertainty exceeds [`MAX_INTRINSIC_CORNER_DISPLACEMENT_STD`] or is not finite; every
-/// such group when the final information cannot be factored, or its direct storage does not fit
-/// the workspace budget, because nothing then certifies them. Waived groups are never held, and
-/// when every free group is waived nothing is computed.
+/// The problem indices of the free lowered groups with
+/// [`IntrinsicCertification::Required`](crate::IntrinsicCertification) whose marginal uncertainty
+/// exceeds [`MAX_INTRINSIC_CORNER_DISPLACEMENT_STD`] or is not finite; every such group when the
+/// final information cannot be factored, or its direct storage does not fit the workspace budget,
+/// because nothing then certifies them. Waived groups are never held, and when every free group is
+/// waived nothing is computed.
 fn unconstrained_intrinsics(
     problem: &BundleProblem,
     lowered: &Lowered,
     workspace: &mut SparseWorkspace,
     options: Options,
 ) -> Vec<usize> {
+    let source = |group: usize| lowered.intrinsic_source_order[group];
     let requires_certificate = |group: usize| {
         !lowered.fixed_intrinsics[group]
-            && match problem.intrinsics()[group].certification() {
+            && match problem.intrinsics()[source(group)].certification() {
                 crate::IntrinsicCertification::Required => true,
                 crate::IntrinsicCertification::Waived => false,
             }
@@ -264,12 +391,13 @@ fn unconstrained_intrinsics(
     let Ok(marginals) = marginals else {
         return (0..lowered.intrinsics.len())
             .filter(|&group| requires_certificate(group))
+            .map(source)
             .collect();
     };
     marginals
         .iter()
         .filter(|marginal| {
-            let data = problem.intrinsics()[marginal.group].intrinsics();
+            let data = problem.intrinsics()[source(marginal.group)].intrinsics();
             let (width, height) = data.dimensions();
             let principal = data.camera().principal_point();
             let focal = lowered.intrinsics[marginal.group].focal;
@@ -283,7 +411,7 @@ fn unconstrained_intrinsics(
                 deviation.is_nan() || deviation > MAX_INTRINSIC_CORNER_DISPLACEMENT_STD
             })
         })
-        .map(|marginal| marginal.group)
+        .map(|marginal| source(marginal.group))
         .collect()
 }
 
@@ -344,9 +472,7 @@ pub(super) fn pass_report(problem: &BundleProblem, held: &[usize]) -> SparseBund
     let options = solver_options(problem, &config).expect("the test problem has valid options");
     let mut lowered =
         Lowered::try_self_calibrating(problem).expect("the test problem is supported");
-    for &group in held {
-        lowered.fixed_intrinsics[group] = true;
-    }
+    lowered.hold_intrinsics(held);
     refine_self_calibrating(&mut lowered, &config, options)
         .expect("the test problem solves")
         .0
@@ -357,6 +483,7 @@ fn refine_self_calibrating(
     config: &SolveConfig,
     options: Options,
 ) -> Result<(SparseBundleAdjustmentReport, SparseWorkspace), SolveError> {
+    let mut workspace = self_calibration_workspace(lowered, config, Some(options))?;
     // Field borrows, not the helper methods: the solve mutates poses, points, and intrinsics.
     let measurements =
         SelfCalibratingMeasurements::new(&lowered.observations, &lowered.point_offsets)
@@ -367,36 +494,6 @@ fn refine_self_calibrating(
         intrinsics: &lowered.fixed_intrinsics,
         intrinsic_dimensions: &lowered.intrinsic_dimensions,
     };
-    let topology = SparseTopology::grouped_with_pose_masks(
-        lowered.poses.len(),
-        lowered.intrinsics.len(),
-        &lowered.camera_to_intrinsic,
-        measurements,
-        lowered.gauge,
-        &lowered.pose_masks,
-    )
-    .with_fixed_blocks(fixed);
-    // Under Auto a self-calibrating solve keeps the default PCG tolerance, 1e-2 on `‖r‖/‖b‖`.
-    let workspace_options = match config.linear_solver() {
-        LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
-            sparse_memory_budget(config),
-            IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE,
-        ),
-        LinearSolver::Direct => SparseWorkspaceOptions::direct_with_assembly(
-            SparsePointBackSubstitution::Cached,
-            DirectSchurAssembly::Auto,
-        ),
-        LinearSolver::Iterative => SparseWorkspaceOptions::iterative_schur(
-            iterative_schur_options(SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE),
-        ),
-    };
-    let mut workspace =
-        SparseWorkspace::try_new(topology, workspace_options).map_err(map_native_error)?;
-    check_workspace_budget(
-        "native self-calibration",
-        workspace.execution_decision().budgeted_workspace_bytes(),
-        config,
-    )?;
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut lowered.poses,
         &mut lowered.points,
@@ -412,6 +509,50 @@ fn refine_self_calibrating(
     )
     .map_err(map_native_error)?;
     Ok((report, workspace))
+}
+
+/// The workspace `config` asks for to solve `lowered` with `solve`, or to certify it when `solve`
+/// is `None`, within its budget.
+fn self_calibration_workspace(
+    lowered: &Lowered,
+    config: &SolveConfig,
+    solve: Option<Options>,
+) -> Result<SparseWorkspace, SolveError> {
+    let topology = SparseTopology::grouped_with_pose_masks(
+        lowered.poses.len(),
+        lowered.intrinsics.len(),
+        &lowered.camera_to_intrinsic,
+        lowered.measurements(),
+        lowered.gauge,
+        &lowered.pose_masks,
+    )
+    .with_fixed_blocks(lowered.fixed());
+    // Under Auto a self-calibrating solve keeps the default PCG tolerance, 1e-2 on `‖r‖/‖b‖`.
+    let workspace_options = match config.linear_solver() {
+        LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
+            sparse_memory_budget(config),
+            IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE,
+        ),
+        LinearSolver::Direct => SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Auto,
+        ),
+        LinearSolver::Iterative => SparseWorkspaceOptions::iterative_schur(
+            iterative_schur_options(SELF_CALIBRATING_PCG_RELATIVE_TOLERANCE),
+        ),
+    };
+    let mut workspace = SparseWorkspace::try_new(topology, workspace_options)
+        .map_err(map_native_error)?
+        .resuming(config.resumes());
+    if let Some(options) = solve {
+        workspace = workspace.with_input_copy_for(options);
+    }
+    check_workspace_budget(
+        "native self-calibration",
+        workspace.execution_decision().budgeted_workspace_bytes(),
+        config,
+    )?;
+    Ok(workspace)
 }
 
 /// Free leading `(log focal, k1, k2)` parameters of a refined intrinsic block: exactly the
@@ -489,5 +630,100 @@ pub(super) fn with_radial_parameters(
             .map(Camera::BrownConrady)
         }
         _ => Camera::try_pinhole(radial.focal, radial.focal, principal.x, principal.y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose,
+        IntrinsicCertification, IntrinsicVariables, NativeBundleAdjuster, ResidualScale,
+        RobustLoss,
+    };
+    use nalgebra::{Point3, Rotation3, Vector3};
+    use openmvg_core::{PixelThreshold, model::WorldToCameraPose};
+
+    #[test]
+    fn a_cauchy_solve_stays_within_the_bytes_its_budget_checked() {
+        // Three poses, 24 points and one refined focal length under a Cauchy loss: the L2
+        // warm-up needs a copy of the input to return to, which the checked bytes must count.
+        let camera = Camera::try_pinhole(620.0, 620.0, 320.0, 240.0).unwrap();
+        let truth: Vec<_> = (0..3)
+            .map(|i| {
+                WorldToCameraPose::from_rotation_center(
+                    Rotation3::identity(),
+                    Point3::new(f64::from(i), 0.0, 0.0),
+                )
+                .unwrap()
+            })
+            .collect();
+        let points: Vec<_> = (0..24)
+            .map(|i| {
+                Point3::new(
+                    f64::from(i % 6) * 0.3 - 0.8,
+                    f64::from(i / 6) * 0.3 - 0.5,
+                    4.0 + f64::from(i % 5) * 0.15,
+                )
+            })
+            .collect();
+        let observations = (points.iter().enumerate())
+            .flat_map(|(point, position)| {
+                let camera = &camera;
+                truth.iter().enumerate().map(move |(view, pose)| {
+                    let pixel = camera
+                        .project(&pose.project_to_camera(position).coords)
+                        .unwrap();
+                    BundleObservation::try_new(view, 0, point, pixel).unwrap()
+                })
+            })
+            .collect();
+        let poses = (truth.iter().enumerate())
+            .map(|(i, pose)| {
+                let variables = if i == 0 {
+                    PoseVariables::FIXED
+                } else {
+                    PoseVariables::FREE
+                };
+                BundlePose::new(pose.clone(), variables)
+            })
+            .collect();
+        let intrinsic = BundleIntrinsic::try_new(
+            CameraIntrinsics::try_new(camera, 640, 480).unwrap(),
+            IntrinsicVariables::FIXED.with_focal(true),
+        )
+        .unwrap()
+        .with_certification(IntrinsicCertification::Waived);
+        let initial = points
+            .iter()
+            .map(|point| BundlePoint::try_new(point + Vector3::new(0.01, -0.01, 0.02)).unwrap())
+            .collect();
+        let problem = BundleProblem::builder(poses, vec![intrinsic], initial, observations)
+            .with_robust_loss(RobustLoss::Cauchy(ResidualScale::Pixels(
+                PixelThreshold::try_new(2.0).unwrap(),
+            )))
+            .build()
+            .unwrap();
+        let config = SolveConfig::default().with_linear_solver(LinearSolver::Direct);
+        let options = solver_options(&problem, &config).unwrap();
+        let mut lowered = Lowered::try_self_calibrating(&problem).unwrap();
+        let bytes = |solve| {
+            self_calibration_workspace(&lowered, &config, solve)
+                .unwrap()
+                .execution_decision()
+                .budgeted_workspace_bytes()
+        };
+        let checked = bytes(Some(options));
+        assert!(
+            checked > bytes(None),
+            "the copy of the input is not counted"
+        );
+        let config = config.with_workspace_budget_bytes(checked as u128);
+        let (_, workspace) = refine_self_calibrating(&mut lowered, &config, options).unwrap();
+        assert_eq!(
+            workspace.execution_decision().budgeted_workspace_bytes(),
+            checked
+        );
+        NativeBundleAdjuster::new().solve(&problem, config).unwrap();
     }
 }

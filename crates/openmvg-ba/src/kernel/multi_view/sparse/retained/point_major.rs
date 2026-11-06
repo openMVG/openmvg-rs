@@ -553,6 +553,7 @@ fn assemble_shards(
             points,
             point_start,
             context.problem.fixed.points,
+            context.problem.inactive_points,
             context.problem.priors.points,
             context.policy.prior_sqrt_scale,
             context.policy.gauge,

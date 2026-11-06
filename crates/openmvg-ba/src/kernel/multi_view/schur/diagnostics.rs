@@ -49,6 +49,34 @@ pub(in crate::kernel::multi_view) fn metrics(
     )
 }
 
+/// Robust cost of the observations of the points that `position` places, at `poses`: the sum
+/// [`metrics`] forms, over those points alone, each at the position `position` gives it.
+/// Infinite when an observation does not project.
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn observation_cost<'a>(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    position: impl Fn(usize) -> Option<&'a [f64; 3]>,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+) -> f64 {
+    let mut total = 0.0;
+    for (point_index, track) in model.offsets().windows(2).enumerate() {
+        let Some(point) = position(point_index) else {
+            continue;
+        };
+        for observation in track[0]..track[1] {
+            let camera_point = transform(&poses[model.camera(observation)], point);
+            let Some(projection) = model.project(observation, &camera_point) else {
+                return f64::INFINITY;
+            };
+            let residual_norm = norm(&projection.residual);
+            total += loss.cost(residual_norm * noise.inverse_standard_deviation(observation));
+        }
+    }
+    total
+}
+
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(in crate::kernel::multi_view) fn diagnostics_with_expected_nullity(
     workspace: &mut DenseBundleAdjustmentWorkspace,

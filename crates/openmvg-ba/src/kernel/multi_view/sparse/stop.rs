@@ -78,9 +78,8 @@
 //! of the minimum. Each postponed stop costs at least one iteration, so a solve with a small
 //! budget can end with `MaxIterations` where it would have stopped on the cost test.
 //!
-//! These tests are the multi-view kernel's own: two-view keeps the tests of
-//! `numerics::refine`, and the commit audit checks the gradient against `gradient · (1 + F)`,
-//! which `√(2F)` never exceeds.
+//! Two-view problems use these tests too. The commit audit (`Solution::audit_for_commit`)
+//! checks the gradient against `gradient · (1 + F)`, which `√(2F)` never exceeds.
 
 use super::super::model::ObservationModel;
 use crate::numerics::refine::{ConvergenceCriteria, ConvergenceCriterion, Loss, NoiseModel};
@@ -217,7 +216,27 @@ const FLOOR_RESIDUAL: f64 = 8192.0 * 0.5 * f64::EPSILON;
 
 /// The cost of residuals at the rounding level of the measurements, under `loss` and `noise`.
 pub(super) fn cost_floor(model: ObservationModel<'_>, loss: Loss, noise: NoiseModel<'_>) -> f64 {
-    (0..model.observation_count())
+    observation_cost_floor(model, 0..model.observation_count(), loss, noise)
+}
+
+/// [`cost_floor`] over the observations of point `point`'s track.
+pub(super) fn track_cost_floor(
+    model: ObservationModel<'_>,
+    point: usize,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+) -> f64 {
+    let track = model.offsets()[point]..model.offsets()[point + 1];
+    observation_cost_floor(model, track, loss, noise)
+}
+
+fn observation_cost_floor(
+    model: ObservationModel<'_>,
+    observations: std::ops::Range<usize>,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+) -> f64 {
+    observations
         .map(|observation| {
             loss.cost(
                 FLOOR_RESIDUAL

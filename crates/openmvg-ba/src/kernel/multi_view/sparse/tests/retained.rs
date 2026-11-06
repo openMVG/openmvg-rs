@@ -80,6 +80,7 @@ fn retained_materialization_matches_direct_schur() {
             gauge: gauge_state,
             loss: Loss::L2,
             noise: NoiseModel::Unit,
+            inactive_points: &[],
         };
         assert!(
             materialize_retained_schur(context, &mut retained)
@@ -167,6 +168,7 @@ fn a_retained_retry_takes_the_direct_step_of_its_retained_state() {
             gauge: gauge_state,
             loss: Loss::L2,
             noise: NoiseModel::Unit,
+            inactive_points: &[],
         };
         let outcome = solve_camera_step(context, &mut retained, false, None);
         assert!(
@@ -472,7 +474,8 @@ fn a_solve_holds_no_more_than_the_budget_of_its_materializer() {
 /// direct workspace reserves it at construction. A calibrated retained workspace with the rank
 /// certificate reserves its reduced values and factor at the first solve; one without the
 /// certificate, calibrated or self-calibrating, builds the whole direct system at its first exact
-/// step. Every solve, with exact steps forced or not, holds no more than its budget.
+/// step. Every solve, with exact steps forced or not, and with the point deactivation of native
+/// calibrated solves, holds no more than its budget.
 #[test]
 fn a_solve_holds_no_more_than_the_budget_of_its_direct_storage() {
     use crate::kernel::multi_view::self_calibration::{RadialCamera, SelfCalibratingMeasurements};
@@ -495,7 +498,19 @@ fn a_solve_holds_no_more_than_the_budget_of_its_direct_storage() {
     let iterative = SparseWorkspaceOptions::iterative_schur;
     for (case, options, forced_fallback, self_calibrating) in [
         ("direct", SparseWorkspaceOptions::direct(), false, false),
+        (
+            "direct, deactivating",
+            SparseWorkspaceOptions::direct(),
+            false,
+            false,
+        ),
         ("certified", iterative(certified), false, false),
+        (
+            "certified, deactivating",
+            iterative(certified),
+            false,
+            false,
+        ),
         (
             "certified, forced",
             iterative(forced(certified)),
@@ -534,6 +549,9 @@ fn a_solve_holds_no_more_than_the_budget_of_its_direct_storage() {
         };
         let mut workspace =
             SparseWorkspace::try_new(topology, options).expect("the fixture topology is valid");
+        if case.ends_with("deactivating") {
+            workspace = workspace.with_point_reactivation();
+        }
         let decision = workspace.execution_decision();
         let report = if self_calibrating {
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
@@ -712,6 +730,7 @@ fn sharded_retained_assembly_with_fixed_blocks_and_priors_matches_serial() {
             fixed.canonical_with_camera_zero(),
             priors,
             prior_sqrt_scale,
+            &[],
             &mut workspace,
         );
         assert!(assembly.valid);
@@ -761,6 +780,7 @@ fn sharded_retained_assembly_with_fixed_blocks_and_priors_matches_serial() {
                     points: &fixture.points,
                     fixed: fixed.canonical_with_camera_zero(),
                     priors,
+                    inactive_points: &[],
                 },
                 crate::kernel::multi_view::schur::LinearizationPolicy {
                     gauge: gauge_state,
@@ -813,6 +833,7 @@ fn sharded_retained_assembly_with_fixed_blocks_and_priors_matches_serial() {
             gauge: gauge_state,
             loss,
             noise: NoiseModel::Unit,
+            inactive_points: &[],
         };
         for workspace in [&mut serial, &mut parallel] {
             assert!(

@@ -402,6 +402,7 @@ fn covariance_with_configured_model(
             points,
             fixed,
             priors,
+            inactive_points: &[],
         },
         schur::LinearizationPolicy {
             gauge: gauge_state,

@@ -410,6 +410,7 @@ fn free_scale_direction_is_a_schur_null_vector() {
             points: &points,
             fixed: FixedVariableBlocks::NONE,
             priors: BundleAdjustmentPriors::NONE,
+            inactive_points: &[],
         },
         LinearizationPolicy {
             gauge,
@@ -877,6 +878,7 @@ fn check_assembled_gradient(
             points,
             fixed: FixedVariableBlocks::NONE,
             priors,
+            inactive_points: &[],
         },
         LinearizationPolicy {
             gauge,

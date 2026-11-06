@@ -100,6 +100,7 @@ fn context_with_gauge<'a>(
         gauge: GaugeState::new(gauge, &fixture.poses),
         loss: Loss::L2,
         noise: NoiseModel::Unit,
+        inactive_points: &[],
     }
 }
 

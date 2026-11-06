@@ -34,7 +34,8 @@ use crate::{BundleObservation, BundleProblem, IntrinsicVariables, ResidualScale,
 /// smaller storage that leaves room for the check over a larger one that does not, so a larger
 /// budget never loses a check that a smaller one keeps. The report's observability is then
 /// [`Observability::NotAssessed`](crate::Observability::NotAssessed) and the audit fails. Raise
-/// the budget, or choose `Iterative`, which always keeps the check.
+/// the budget, or choose `Iterative`, which always keeps the check. The budget is not the only
+/// cause: a [`SolveStatus::Skipped`] result whose solve had moved reports `NotAssessed` too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinearSolver {
@@ -90,10 +91,20 @@ pub struct SolveConfig {
     parameter_tolerance: f64,
     linear_solver: LinearSolver,
     workspace_budget_bytes: Option<u128>,
+    /// Whether the solve starts where a solve of the same problem in the same loss ended, as the
+    /// native adjuster's re-solves do; set only inside the crate.
+    #[cfg(feature = "faer")]
+    resumes: bool,
 }
 
 config_accessors!(SolveConfig {
-    /// Maximum number of nonlinear iterations; must be positive.
+    /// Iteration limit of each solve; must be positive.
+    ///
+    /// When a native solve with fixed intrinsics takes weak points out and brings them back at
+    /// the end, it runs one more round with the iterations left, at least eight, so it can run up
+    /// to eight iterations past the limit. The native adjuster can also solve again, to hold
+    /// intrinsic blocks or quarantine points; [`SolveReport::iteration_count`] counts the
+    /// iterations of every solve.
     copy max_iterations, with_max_iterations: usize;
     /// Relative cost tolerance: how small the relative decrease of the objective over an
     /// accepted step must be to stop; must be finite and positive.
@@ -108,6 +119,19 @@ config_accessors!(SolveConfig {
 });
 
 impl SolveConfig {
+    /// This configuration for a re-solve that starts where a solve in the same loss ended.
+    #[cfg(feature = "faer")]
+    pub(crate) const fn resuming(mut self) -> Self {
+        self.resumes = true;
+        self
+    }
+
+    /// Whether the solve starts where a solve in the same loss ended ([`Self::resuming`]).
+    #[cfg(feature = "faer")]
+    pub(crate) const fn resumes(&self) -> bool {
+        self.resumes
+    }
+
     /// Bound the linear-solver workspace, in bytes; must be positive.
     ///
     /// The native adjuster selects its linear-solver strategy against this budget and
@@ -169,6 +193,8 @@ impl Default for SolveConfig {
             parameter_tolerance: 1.0e-8,
             linear_solver: LinearSolver::Auto,
             workspace_budget_bytes: None,
+            #[cfg(feature = "faer")]
+            resumes: false,
         }
     }
 }
@@ -191,14 +217,20 @@ pub enum ConvergenceReason {
 pub enum SolveStatus {
     /// A [`SolveConfig`] tolerance was satisfied.
     Converged(ConvergenceReason),
-    /// [`SolveConfig::max_iterations`] ran out before any tolerance was satisfied.
+    /// No tolerance was satisfied at the returned state within [`SolveConfig::max_iterations`]:
+    /// the iterations ran out, or the native adjuster returned its input or an earlier iterate
+    /// that fitted better than the state the iterations ended at. A returned input fails
+    /// [`Solution::audit_for_commit`], since the objective did not drop.
     MaxIterations,
     /// No acceptable finite step could be found.
     Stalled,
     /// The final local information is rank deficient.
     Degenerate,
     /// The input state is returned unchanged, for example when a converged solve only raised the
-    /// objective by round-off. The iteration and step counts still count the work done.
+    /// objective by round-off. The iteration and step counts still count the work done. When the
+    /// solve had moved, its checks described the discarded result, so they are dropped and
+    /// [`Solution::audit_for_commit`] refuses the result
+    /// ([`AuditError::ObservabilityNotAssessed`]); a solve that never moved keeps them.
     Skipped,
 }
 
@@ -274,8 +306,9 @@ impl ObservabilityDiagnostics {
         self.pose_dimension
     }
 
-    /// Weak points left in the solved system; the crate documentation's
-    /// [weak and quarantined points](crate#weak-and-quarantined-points) section defines them.
+    /// Points left in the solved system whose 3 × 3 block the solver could not eliminate: the
+    /// weakest of the points the crate documentation's
+    /// [weak and quarantined points](crate#weak-and-quarantined-points) section defines.
     #[must_use]
     pub const fn weak_point_count(self) -> usize {
         self.weak_point_count
@@ -394,9 +427,9 @@ impl SolveDiagnostics {
     }
 
     /// The linear solver that solved the camera system: [`LinearSolver::Direct`] or
-    /// [`LinearSolver::Iterative`], so with [`LinearSolver::Auto`] this is the one it chose from
-    /// the problem's structure and the workspace budget. The native adjuster reports `Direct` for
-    /// two-view problems, which it solves exactly. `None` when the adjuster does not report it.
+    /// [`LinearSolver::Iterative`], so with [`LinearSolver::Auto`] this is the one it chose
+    /// from the problem's structure and the workspace budget. `None` when the adjuster does not
+    /// report it.
     #[must_use]
     pub const fn linear_solver(self) -> Option<LinearSolver> {
         self.linear_solver
@@ -435,10 +468,12 @@ impl SolveDiagnostics {
         self.observability
     }
 
-    /// Weak points left in the final solved system, when assessed:
-    /// [`Solution::audit_for_commit`] rejects a missing or nonzero count. The crate
-    /// documentation's [weak and quarantined points](crate#weak-and-quarantined-points) section
-    /// defines them.
+    /// Points left in the final solved system whose 3 × 3 block the solver could not eliminate,
+    /// when assessed: [`Solution::audit_for_commit`] rejects a missing or nonzero count. These
+    /// are the weakest of the points the crate documentation's
+    /// [weak and quarantined points](crate#weak-and-quarantined-points) section defines; the
+    /// native adjuster quarantines the others while its re-solves last, and
+    /// [`Solution::weak_points`] lists them all.
     #[must_use]
     pub const fn weak_point_count(self) -> Option<usize> {
         self.weak_point_count
@@ -539,10 +574,8 @@ impl SolveReport {
         })
     }
 
-    /// Record the free intrinsic blocks the solve held at their input values, because their
-    /// observations did not constrain them or because their refined values no longer unprojected
-    /// every pixel of the image. The list describes the solve attempt, so it stays when the
-    /// adjuster returns the input state instead of its result.
+    /// For adjuster implementers: record the free intrinsic blocks the solve held at their input
+    /// values ([`Self::unconstrained_intrinsics`]).
     #[must_use]
     pub fn with_unconstrained_intrinsics(mut self, intrinsics: Vec<usize>) -> Self {
         self.unconstrained_intrinsics = intrinsics;
@@ -607,8 +640,9 @@ impl SolveReport {
 
     /// Observations contributing to both initial and final metrics.
     ///
-    /// A standalone report is unbound (`None`). [`Solution`] binds the count to its
-    /// problem and excludes observations of explicitly quarantined points.
+    /// A standalone report is unbound (`None`). [`Solution`] binds the count to its problem and
+    /// excludes observations of explicitly quarantined points; always `Some` in the report of a
+    /// returned solution.
     #[must_use]
     pub const fn observation_count(&self) -> Option<usize> {
         self.observation_count
@@ -616,14 +650,16 @@ impl SolveReport {
 
     /// Retained observations whose final residual is within the robust-loss scale: every
     /// retained observation under [`RobustLoss::Squared`](crate::RobustLoss::Squared). `None`
-    /// until a [`Solution`] is built against its problem.
+    /// until a [`Solution`] is built against its problem; also `None` when some counted
+    /// observation cannot be evaluated at the returned state, such as a point behind its camera.
     #[must_use]
     pub const fn inlier_count(&self) -> Option<usize> {
         self.inlier_count
     }
 
     /// Root mean square of the final residuals within the robust-loss scale, in pixels or
-    /// radians; `None` before a [`Solution`] is built or when no observation is within the scale.
+    /// radians; `None` before a [`Solution`] is built, when no observation is within the scale,
+    /// or when some counted observation cannot be evaluated at the returned state.
     ///
     /// [`Self::final_rmse`] counts every retained observation, so a few wrong matches dominate it
     /// even when a robust loss kept them from pulling the solution. This figure keeps only the
@@ -642,9 +678,10 @@ impl SolveReport {
         self.diagnostics
     }
 
-    /// Free intrinsic groups held by the solve attempt, in ascending order: their observations did
-    /// not constrain them, or their refined values no longer unprojected every pixel of the image.
-    /// The list stays when the adjuster returns the input state instead of its result.
+    /// Free intrinsic groups held by the solve attempt, in ascending order: no observation uses
+    /// them, their observations did not constrain them, or their refined values no longer
+    /// unprojected every pixel of the image. The list stays when the adjuster returns the input
+    /// state instead of its result.
     #[must_use]
     pub fn unconstrained_intrinsics(&self) -> &[usize] {
         &self.unconstrained_intrinsics
@@ -663,16 +700,17 @@ impl SolveReport {
     /// its participation ratio 1 / Σ eᵢ², the effective number of poses it moves, rounded to the
     /// nearest integer, largest share eᵢ of its energy first. This selection rule may change.
     ///
-    /// The list names where the weakest direction lies, not every weak pose: other weak
-    /// directions may remain. A short list means the rest of the scene is better determined:
-    /// remove these poses, with the points only they see, and solve again, which locates the next
-    /// weak direction if one remains. A list that covers most poses means the weak spot is the
-    /// anchor or the gauge: the direction moves nearly every camera together against what the
-    /// solve holds, and removing them does not help.
+    /// The list names where the weakest direction lies, not every weak pose: other weak directions
+    /// may remain. A short list means the rest of the scene is better determined: remove these
+    /// poses, with the points only they see, and solve again ([`RobustLoss`](crate::RobustLoss)
+    /// says how to start from a result), which locates the next weak direction if one remains. A
+    /// list that covers most poses means the weak spot is the anchor or the gauge: the direction
+    /// moves nearly every camera together against what the solve holds, and removing them does not
+    /// help.
     ///
     /// The list is empty when the observability is not [`Observability::RankDeficient`], and for
-    /// the solves that do not locate the direction: self-calibration, angular residuals and the
-    /// two-view solve.
+    /// the solves that do not locate the direction: angular residuals and self-calibration, which
+    /// lists only the free poses no observation sees.
     #[must_use]
     pub fn rank_deficient_poses(&self) -> &[usize] {
         &self.rank_deficient_poses
@@ -890,12 +928,17 @@ impl Solution {
     /// For adjuster implementers: build the solution of a solve that held some points out
     /// (quarantined them).
     ///
-    /// The IDs are indices in `problem.points()`; they must be distinct, in bounds, and as many
-    /// as the report's quarantine count, and are stored in ascending order. A quarantined point
-    /// keeps its exact input position. With quarantined points, the initial and final objective
-    /// and RMSE are recomputed on the remaining observations, so the improvement compares the
-    /// same observations; without any, the adjuster's own metrics are kept. The final rank and
-    /// stationarity must describe the system without the quarantined points.
+    /// `quarantined_points` are indices into [`BundleProblem::points`]: distinct, in range, as many
+    /// as the report's quarantine count, and each at its exact input position in `state`. With
+    /// quarantined points, the initial and final objective and RMSE are recomputed over the
+    /// other observations, so that both compare the same observations; without any, the
+    /// adjuster's own metrics are kept. The report's rank and stationarity must describe the
+    /// system without the quarantined points.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::try_new`], and [`SolutionError::InvalidQuarantine`] when the indices
+    /// break a rule above.
     pub fn try_new_with_quarantined_points(
         problem: &BundleProblem,
         poses: Vec<WorldToCameraPose>,
@@ -1004,7 +1047,39 @@ impl Solution {
         )
     }
 
-    /// Returned world-to-camera poses, one per problem camera, in problem order.
+    /// This solution without the points its solve took out of the objective, as a solution of
+    /// `restricted`, the problem without them: `kept[i]` is the index here of `restricted`'s point
+    /// `i`, which keeps its input position from the problem this solution answers. The initial and
+    /// final objective and RMSE are recomputed on `restricted`'s observations, at its input and at
+    /// this state, so that they compare the same observations; the rank and stationarity, which
+    /// the solve certified without those points, stay.
+    #[cfg(feature = "faer")]
+    pub(crate) fn restricted(
+        mut self,
+        restricted: &BundleProblem,
+        kept: &[usize],
+    ) -> Result<Self, SolutionError> {
+        if !self.quarantined_points.is_empty()
+            || kept.len() != restricted.points().len()
+            || kept.iter().any(|&point| point >= self.points.len())
+        {
+            return Err(SolutionError::InvalidQuarantine);
+        }
+        self.points = kept.iter().map(|&point| self.points[point]).collect();
+        validate_solution_blocks(restricted, &self.poses, &self.intrinsics, &self.points)?;
+        let active = vec![true; self.points.len()];
+        let initial = active_objective_metrics(restricted, &active, None)?;
+        let final_metrics = active_objective_metrics(restricted, &active, Some(&self))?;
+        self.report.observation_count = Some(restricted.observations().len());
+        self.report.initial_objective = initial.0;
+        self.report.initial_rmse = initial.1;
+        self.report.final_objective = final_metrics.0;
+        self.report.final_rmse = final_metrics.1;
+        self.refresh_inlier_metrics(restricted, &active);
+        Ok(self)
+    }
+
+    /// Returned world-to-camera poses, one per problem pose, in problem order.
     #[must_use]
     pub fn poses(&self) -> &[WorldToCameraPose] {
         &self.poses
@@ -1022,23 +1097,22 @@ impl Solution {
         &self.points
     }
 
-    /// Indices of points held out of the solved and certified system, in ascending order.
+    /// Indices of the points held out of the solve (quarantined), in ascending order.
     ///
-    /// They retain their input coordinates and remain untrusted even if the returned cameras
-    /// make their geometric conditioning appear healthy. Their observations are excluded from
-    /// both initial and final metrics in [`Self::report`].
+    /// They keep their input positions. Do not trust them, even when the returned cameras would
+    /// place them well. The metrics of [`Self::report`] leave out their observations.
     #[must_use]
     pub fn quarantined_points(&self) -> &[usize] {
         &self.quarantined_points
     }
 
-    /// Residual space of the problem this proposal solves.
+    /// Residual space of the problem this solution answers.
     #[must_use]
     pub const fn residual_space(&self) -> ResidualSpace {
         self.residual_space
     }
 
-    /// Numerical evidence for the solve.
+    /// Report of the solve that returned this solution.
     #[must_use]
     pub const fn report(&self) -> &SolveReport {
         &self.report
@@ -1273,7 +1347,12 @@ impl Solution {
         for &point in &self.quarantined_points {
             degenerate[point] = true;
         }
-        for point in crate::quarantine::degenerate_points(problem, &self.poses, &self.points) {
+        for point in crate::quarantine::degenerate_points(
+            problem,
+            &self.poses,
+            &self.points,
+            &self.quarantined_points,
+        ) {
             if !problem.points()[point].is_fixed() {
                 degenerate[point] = true;
             }
@@ -1297,13 +1376,19 @@ impl Solution {
             .collect()
     }
 
-    /// Apply the backend-independent numerical and gauge checks required before commit.
+    /// Check that this solution of `problem` is safe to use.
     ///
     /// The audit checks that the result is safe to use, not that it is good: the blocks match
     /// the problem, the objective did not increase, every point and camera is observable, the
     /// gauge matches, and the solve neither stalled nor degenerated. A solve that hit
     /// [`SolveConfig::max_iterations`] after lowering the objective passes. Judge quality from
     /// [`SolveReport::status`], [`SolveReport::final_inlier_rmse`] and the poses themselves.
+    /// Pass the `config` of the solve: a convergence on the gradient is checked against its
+    /// [`SolveConfig::gradient_tolerance`].
+    ///
+    /// # Errors
+    ///
+    /// The [`AuditError`] of the first failed check.
     pub fn audit_for_commit(
         &self,
         problem: &BundleProblem,
@@ -1405,8 +1490,9 @@ fn active_objective_metrics(
     let mut scaled_squared_residual = 1.0;
     let mut count = 0usize;
     visit_residual_norms(problem, active, solution, |norm| {
-        // BundleProblem declares no observation-noise model; native whitening is Unit.
+        // The problem has no noise model: every residual has unit weight before the loss.
         cost += loss.cost(norm);
+        // A running sum of squares scaled by the largest norm so far, which cannot overflow.
         if norm > 0.0 {
             if residual_scale < norm {
                 scaled_squared_residual =

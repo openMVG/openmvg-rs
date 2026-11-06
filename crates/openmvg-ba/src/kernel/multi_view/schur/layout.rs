@@ -212,6 +212,13 @@ pub(super) const fn is_fixed(mask: &[bool], index: usize) -> bool {
     !mask.is_empty() && mask[index]
 }
 
+/// Whether point `point` is out of the objective under the `inactive` mask, which is empty when
+/// every point is in it.
+#[inline]
+pub(super) const fn is_inactive(inactive: &[bool], point: usize) -> bool {
+    !inactive.is_empty() && inactive[point]
+}
+
 pub(super) struct ActiveParameterTracker<'a> {
     active_parameters: &'a mut [usize],
     parameter_marks: &'a mut [bool],

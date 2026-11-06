@@ -585,6 +585,138 @@ pub(in crate::kernel::multi_view) fn held_point_terms(
     .map(|point_step| (point_step.held_energy, point_step.gradient_step))
 }
 
+/// The ratio of the smallest to the largest eigenvalue of point `point_index`'s 3×3 normal
+/// block at the current state, linearized as the assembly linearizes it, without priors: the
+/// measure the public weak-point rule compares with `1e-5`. Zero when the point does not
+/// project or its block has no positive eigenvalue.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn point_block_eigenvalue_ratio(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    gauge: GaugeState,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    layout: VariableLayout<'_>,
+    cross: &mut [f64],
+    active_parameters: &mut [usize],
+    parameter_marks: &mut [bool],
+) -> f64 {
+    let linearize = match layout.pose_variables {
+        super::super::CameraPoseVariables::RotationAndTranslation => {
+            linearize_point_with_hessian_and_active::<true, false, IgnoredHessian>
+        }
+        super::super::CameraPoseVariables::TranslationOnly => {
+            linearize_point_with_hessian_and_active::<true, true, IgnoredHessian>
+        }
+    };
+    let Some((local, _)) = linearize(
+        model,
+        poses,
+        point,
+        point_index,
+        gauge,
+        loss,
+        noise,
+        layout,
+        cross,
+        None,
+        Some(ActiveParameterTracker::new(
+            active_parameters,
+            parameter_marks,
+        )),
+    ) else {
+        return 0.0;
+    };
+    let eigenvalues = nalgebra::Matrix3::from_fn(|row, column| local.hessian[row][column])
+        .symmetric_eigenvalues();
+    let (smallest, largest) = (eigenvalues.min(), eigenvalues.max());
+    if largest.is_finite() && largest > 0.0 && smallest.is_finite() {
+        (smallest / largest).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The Gauss-Newton step of free point `point_index` alone, its cameras held: `δp = -(V + μD)⁻¹ g`
+/// with `V` and `g` its normal block and gradient linearized as the assembly linearizes them,
+/// without priors, and `μ = 1e-6` of Marquardt damping, which only keeps a nearly singular block
+/// factorable; and the cost reduction its model predicts, `-½ gᵀ δp`. `None` when an observing
+/// camera does not project the point or its block does not factor.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn point_gauss_newton_step(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    gauge: GaugeState,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    layout: VariableLayout<'_>,
+    cross: &mut [f64],
+    active_parameters: &mut [usize],
+    parameter_marks: &mut [bool],
+) -> Option<([f64; 3], f64)> {
+    const POINT_ONLY_DAMPING: f64 = 1e-6;
+    let linearize = match layout.pose_variables {
+        super::super::CameraPoseVariables::RotationAndTranslation => {
+            linearize_point_with_hessian_and_active::<true, false, IgnoredHessian>
+        }
+        super::super::CameraPoseVariables::TranslationOnly => {
+            linearize_point_with_hessian_and_active::<true, true, IgnoredHessian>
+        }
+    };
+    let (local, _) = linearize(
+        model,
+        poses,
+        point,
+        point_index,
+        gauge,
+        loss,
+        noise,
+        layout,
+        cross,
+        None,
+        Some(ActiveParameterTracker::new(
+            active_parameters,
+            parameter_marks,
+        )),
+    )?;
+    let factor = PointBlockFactor::new(&local.hessian, POINT_ONLY_DAMPING)?;
+    let step = factor.solve(&local.gradient).map(|value| -value);
+    let reduction = -0.5 * dot3(&local.gradient, &step);
+    (step.iter().all(|value| value.is_finite()) && reduction.is_finite())
+        .then_some((step, reduction))
+}
+
+/// Robust cost of free point `point_index`'s track at `point`, or `None` when an observing camera
+/// does not project it, sits on it against `scene_length`, or sees it without parallax: the test
+/// a stepped point must pass to move in a candidate.
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn admissible_point_cost(
+    model: ObservationModel<'_>,
+    poses: &[RelativePose],
+    point: &[f64; 3],
+    point_index: usize,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+    scene_length: f64,
+) -> Option<f64> {
+    admitted_point_cost(
+        model,
+        poses,
+        point,
+        point_index,
+        loss,
+        noise,
+        scene_length,
+        Admission::Geometry,
+    )
+}
+
 /// One free point's conditional step and the terms of the prediction it enters.
 #[derive(Clone, Copy)]
 #[cfg(feature = "faer")]

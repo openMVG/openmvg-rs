@@ -380,6 +380,7 @@ fn run_full_point_assembly(
             points: &fixture.points,
             fixed: FixedVariableBlocks::NONE,
             priors: BundleAdjustmentPriors::NONE,
+            inactive_points: &[],
         },
         schur::LinearizationPolicy {
             gauge: GaugeState::new(ScaleGauge::Free, &fixture.poses),

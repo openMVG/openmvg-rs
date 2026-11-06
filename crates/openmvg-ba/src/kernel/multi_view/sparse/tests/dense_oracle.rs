@@ -86,9 +86,9 @@ struct State {
     intrinsics: Vec<RadialCamera>,
 }
 
-/// Points the applied step leaves in place (`held`), and points whose observations leave the
-/// problem (`inactive`), which no solve here produces, so it stays empty. [`lm_step`] solves the
-/// whole problem, then zeroes the steps of the held points.
+/// Points the applied step leaves in place (`held`) or whose observations leave the problem
+/// (`inactive`). [`lm_step`] solves the problem without the inactive points' observations, whose
+/// columns then carry no curvature and a zero step, and zeroes the steps of the held points.
 #[derive(Clone, Copy, Default)]
 struct PointRoles<'a> {
     held: &'a [usize],
@@ -334,6 +334,16 @@ fn evaluate(
     state: &State,
     with_jacobian: bool,
 ) -> (DVector<f64>, f64, Option<DMatrix<f64>>) {
+    evaluate_without(problem, state, with_jacobian, &[])
+}
+
+/// [`evaluate`] without the observations of the `inactive` points, whose rows stay zero.
+fn evaluate_without(
+    problem: Problem<'_>,
+    state: &State,
+    with_jacobian: bool,
+    inactive: &[usize],
+) -> (DVector<f64>, f64, Option<DMatrix<f64>>) {
     let model = problem.model(&state.intrinsics);
     let columns = problem.columns(state);
     let dimension = columns.blocks.last().map_or(0, |block| block.end);
@@ -344,6 +354,9 @@ fn evaluate(
     let mut jacobian = with_jacobian.then(|| DMatrix::zeros(rows, dimension));
     let mut cost = 0.0;
     for (point, world) in state.points.iter().enumerate() {
+        if inactive.contains(&point) {
+            continue;
+        }
         for observation in model.offsets()[point]..model.offsets()[point + 1] {
             let camera = model.camera(observation);
             let pose = state.poses[camera];
@@ -501,11 +514,7 @@ fn evaluate(
 /// One damped Gauss-Newton step of the whole problem at `state`, applied without moving the
 /// held points.
 fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<'_>) -> OracleStep {
-    assert!(
-        roles.inactive.is_empty(),
-        "the oracle does not model inactive points"
-    );
-    let (residual, cost, jacobian) = evaluate(problem, state, true);
+    let (residual, cost, jacobian) = evaluate_without(problem, state, true, roles.inactive);
     let jacobian = jacobian.expect("requested");
     let hessian = jacobian.transpose() * &jacobian;
     let gradient = jacobian.transpose() * &residual;
@@ -570,7 +579,7 @@ fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<
     }
     let predicted_reduction = model_reduction(&step);
     let candidate = problem.retract(state, step.as_slice());
-    let (_, candidate_cost, _) = evaluate(problem, &candidate, false);
+    let (_, candidate_cost, _) = evaluate_without(problem, &candidate, false, roles.inactive);
     OracleStep {
         cost,
         step_factor,
@@ -632,7 +641,7 @@ fn agreement(
     agreement_with_roles(problem, initial, refined, report, PointRoles::default())
 }
 
-/// [`agreement`] for a step that holds the points in `roles`.
+/// [`agreement`] for a step that holds or deactivates the points in `roles`.
 fn agreement_with_roles(
     problem: Problem<'_>,
     initial: &State,
@@ -1766,6 +1775,769 @@ fn a_held_point_prediction_matches_finite_differences() {
     assert!(
         relative(energy, curvature) < 1e-6,
         "{energy:e} vs {curvature:e}"
+    );
+}
+
+/// The scene with one more point a hair in front of camera 4, on its optical axis, also seen by
+/// camera 6. Correcting camera 4's perturbed translation lowers its depth coordinate by about
+/// 1e-2, so the candidate puts the point behind camera 4 and the candidate rule vetoes every
+/// step while the point is active. Its block is weak: camera 4 sees it from 1e-6.
+fn vetoing_point_scene() -> HeldPointScene {
+    let scene = scene();
+    let mut initial = scene.initial.clone();
+    let (mut pixels, mut centered) = (scene.pixels.clone(), scene.centered.clone());
+    let mut offsets = scene.offsets.clone();
+    let held = initial.points.len();
+    let pose = initial.poses[4];
+    // X = Rᵀ (x − t) for the camera point x = (0, 0, 1e-6).
+    let point: [f64; 3] = std::array::from_fn(|axis| {
+        (0..3)
+            .map(|row| {
+                let camera_point = if row == 2 { 1e-6 } else { 0.0 };
+                pose.rotation[row][axis] * (camera_point - pose.translation[row])
+            })
+            .sum::<f64>()
+    });
+    for camera in [4, 6] {
+        let seen = transform(&initial.poses[camera], &point);
+        assert!(seen[2] > 0.0, "camera {camera} sees the point in front");
+        let normalized = [seen[0] / seen[2], seen[1] / seen[2]];
+        pixels.push(PixelObservation::new(
+            camera,
+            [
+                FOCAL[0] * normalized[0] + PRINCIPAL[0],
+                FOCAL[1] * normalized[1] + PRINCIPAL[1],
+            ],
+        ));
+        centered.push(PixelObservation::new(camera, normalized));
+    }
+    offsets.push(pixels.len());
+    initial.points.push(point);
+    HeldPointScene {
+        initial,
+        pixels,
+        centered,
+        offsets,
+        cameras: scene.cameras,
+        held,
+    }
+}
+
+/// In-solve deactivation, without or with the reactivation at the end of the solve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Deactivation {
+    Off,
+    On,
+    Reactivating,
+}
+
+/// Two iterations of the calibrated driver under `solve`, with in-solve `deactivation`.
+fn two_iterations(
+    problem: Problem<'_>,
+    initial: &State,
+    solve: Solve,
+    deactivation: Deactivation,
+) -> (State, SparseBundleAdjustmentReport, Vec<usize>) {
+    let Measurements::Calibrated(measurements) = problem.measurements else {
+        unreachable!("calibrated only");
+    };
+    let options = match solve {
+        Solve::Direct(assembly) => SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            assembly,
+        ),
+        Solve::DirectRecomputingPoints => SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Recompute,
+            DirectSchurAssembly::Serial,
+        ),
+        Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(matvec)
+                .with_relative_tolerance(1e-13)
+                .with_direct_fallback(false),
+        ),
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_variables(
+            initial.poses.len(),
+            measurements,
+            problem.gauge,
+            CameraPoseVariables::RotationAndTranslation,
+        ),
+        options,
+    )
+    .expect("the scene topology is valid");
+    workspace = match deactivation {
+        Deactivation::Off => workspace,
+        Deactivation::On => workspace.with_point_deactivation(),
+        Deactivation::Reactivating => workspace.with_point_reactivation(),
+    };
+    // PCG reaches its 1e-13 residual within its bound from the larger damping 1e-1.
+    if matches!(solve, Solve::Iterative(_)) {
+        workspace = workspace.with_initial_damping(1e-1);
+    }
+    let mut refined = initial.clone();
+    let report = refine_ba_multi_view_sparse_with_factors(
+        &mut refined.poses,
+        &mut refined.points,
+        measurements,
+        problem.gauge,
+        problem.fixed,
+        problem.priors,
+        &mut workspace,
+        Options::l2(2),
+        problem.noise,
+    )
+    .expect("the scene is a valid problem");
+    let deactivated = workspace.deactivated_points().to_vec();
+    (refined, report, deactivated)
+}
+
+/// A weak point that vetoes the step leaves the objective without a rejection: the next
+/// iteration re-linearizes at the same state and damping, and its step is the oracle's step of
+/// the problem without the point's observations.
+#[test]
+fn a_weak_vetoing_point_leaves_the_objective() {
+    let scene = vetoing_point_scene();
+    let (problem, initial) = scene.calibrated();
+    let solves = [
+        Solve::Direct(DirectSchurAssembly::Serial),
+        Solve::Direct(DirectSchurAssembly::Parallel { threads: 3 }),
+        Solve::DirectRecomputingPoints,
+        ITERATIVE[0],
+        ITERATIVE[1],
+        ITERATIVE[2],
+        ITERATIVE[3],
+    ];
+    let mut largest = 0.0_f64;
+    for solve in solves {
+        let (_, report, _) = two_iterations(problem, &initial, solve, Deactivation::Off);
+        assert!(
+            report.step_rejections.candidate > 0,
+            "{solve:?}: {report:#?}"
+        );
+
+        let (refined, report, deactivated) =
+            two_iterations(problem, &initial, solve, Deactivation::On);
+        assert_eq!(deactivated, [scene.held], "{solve:?}");
+        assert_eq!(
+            report.step_rejections.candidate, 0,
+            "{solve:?}: {report:#?}"
+        );
+        assert_eq!(
+            (report.iteration_count, report.accepted_step_count),
+            (2, 1),
+            "{solve:?}: {report:#?}"
+        );
+        assert_eq!(refined.points[scene.held], initial.points[scene.held]);
+        // The deactivation keeps the damping, so the accepted step is the oracle's at the
+        // initial one.
+        let roles = PointRoles {
+            inactive: &[scene.held],
+            ..PointRoles::default()
+        };
+        let oracle = lm_step(problem, &initial, report.initial_damping, roles);
+        let (camera_error, point_error) = chart_difference(&refined, &oracle.candidate);
+        let (camera_step, point_step) = chart_difference(&oracle.candidate, &initial);
+        let gain = report
+            .last_gain_ratio
+            .expect("an accepted step has a gain ratio");
+        // The step's cost reduction is over the active points, from the oracle's cost without
+        // the deactivated one; the report's initial cost has every point.
+        let predicted = (oracle.cost - report.final_cost) / gain;
+        let differences = [
+            norm(&camera_error) / norm(&camera_step),
+            norm(&point_error) / norm(&point_step),
+            relative(predicted, oracle.predicted_reduction),
+            relative(report.final_cost, oracle.candidate_cost),
+        ];
+        assert!(
+            differences
+                .iter()
+                .all(|&difference| difference <= TOLERANCE),
+            "{solve:?}: {differences:?}"
+        );
+        largest = differences.iter().copied().fold(largest, f64::max);
+    }
+    eprintln!("deactivated point: largest relative difference {largest:e}");
+}
+
+/// `iterations` iterations of the calibrated driver with point deactivation and the `options`
+/// workspace, from a damping of 1e-1; returns the points that left too.
+fn deactivating_solve(
+    problem: Problem<'_>,
+    initial: &State,
+    options: SparseWorkspaceOptions,
+    iterations: usize,
+) -> (State, SparseBundleAdjustmentReport, Vec<usize>) {
+    let Measurements::Calibrated(measurements) = problem.measurements else {
+        unreachable!("calibrated only");
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_variables(
+            initial.poses.len(),
+            measurements,
+            problem.gauge,
+            CameraPoseVariables::RotationAndTranslation,
+        ),
+        options,
+    )
+    .expect("the scene topology is valid")
+    .with_point_deactivation()
+    .with_initial_damping(1e-1);
+    let mut refined = initial.clone();
+    let report = refine_ba_multi_view_sparse_with_factors(
+        &mut refined.poses,
+        &mut refined.points,
+        measurements,
+        problem.gauge,
+        problem.fixed,
+        problem.priors,
+        &mut workspace,
+        Options::l2(iterations),
+        problem.noise,
+    )
+    .expect("the scene is a valid problem");
+    let deactivated = workspace.deactivated_points().to_vec();
+    (refined, report, deactivated)
+}
+
+/// A retained workspace whose PCG attempts all miss their tolerance takes the exact fallback step
+/// in the first iteration; the weak point vetoes it and leaves, and the second iteration, at the
+/// same damping, retries with a direct step from the retained state rather than with another PCG
+/// attempt and its fallback. The solve ends where the direct solve without the point ends.
+#[test]
+fn a_fallback_step_a_weak_point_vetoes_is_retried_from_the_retained_state() {
+    let scene = vetoing_point_scene();
+    let (problem, initial) = scene.calibrated();
+    let (direct, direct_report, deactivated) = deactivating_solve(
+        problem,
+        &initial,
+        SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Serial,
+        ),
+        2,
+    );
+    assert_eq!(deactivated, [scene.held]);
+    assert_eq!(
+        (
+            direct_report.iteration_count,
+            direct_report.accepted_step_count
+        ),
+        (2, 1),
+        "{direct_report:#?}"
+    );
+    let (camera_step, point_step) = chart_difference(&direct, &initial);
+    for solve in ITERATIVE {
+        let Solve::Iterative(matvec) = solve else {
+            unreachable!("iterative solves");
+        };
+        let options = IterativeSchurOptions::new()
+            .with_matvec(matvec)
+            .with_maximum_iterations(1)
+            .with_relative_tolerance(1e-14);
+        let (refined, report, deactivated) = deactivating_solve(
+            problem,
+            &initial,
+            SparseWorkspaceOptions::iterative_schur(options),
+            2,
+        );
+        assert_eq!(deactivated, [scene.held], "{matvec:?}");
+        // One fallback step, vetoed, then the retry, accepted: no second fallback.
+        assert_eq!(
+            (
+                report.iteration_count,
+                report.accepted_step_count,
+                report.direct_fallback_steps,
+                report.retained_camera_steps,
+            ),
+            (2, 1, 1, 0),
+            "{matvec:?}: {report:#?}"
+        );
+        let (camera_error, point_error) = chart_difference(&refined, &direct);
+        let differences = [
+            norm(&camera_error) / norm(&camera_step),
+            norm(&point_error) / norm(&point_step),
+        ];
+        assert!(
+            differences
+                .iter()
+                .all(|&difference| difference <= TOLERANCE),
+            "{matvec:?}: {differences:?}"
+        );
+    }
+}
+
+/// Once a step is accepted, the next iteration attempts PCG again although its damping is below
+/// that of the failed attempt: in the third iteration of the vetoed fallback's solve, the forced
+/// PCG attempt fails and falls back again rather than keeping to direct steps from the retained
+/// state for the rest of the stage. Each step is the direct solve's.
+#[test]
+fn an_accepted_step_lets_the_next_iteration_attempt_pcg_again() {
+    let scene = vetoing_point_scene();
+    let (problem, initial) = scene.calibrated();
+    let (direct, direct_report, _) = deactivating_solve(
+        problem,
+        &initial,
+        SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Serial,
+        ),
+        3,
+    );
+    assert_eq!(
+        (
+            direct_report.iteration_count,
+            direct_report.accepted_step_count
+        ),
+        (3, 2),
+        "{direct_report:#?}"
+    );
+    let (camera_step, point_step) = chart_difference(&direct, &initial);
+    for solve in ITERATIVE {
+        let Solve::Iterative(matvec) = solve else {
+            unreachable!("iterative solves");
+        };
+        let options = IterativeSchurOptions::new()
+            .with_matvec(matvec)
+            .with_maximum_iterations(1)
+            .with_relative_tolerance(1e-14);
+        let (refined, report, _) = deactivating_solve(
+            problem,
+            &initial,
+            SparseWorkspaceOptions::iterative_schur(options),
+            3,
+        );
+        assert_eq!(
+            (
+                report.iteration_count,
+                report.accepted_step_count,
+                report.direct_fallback_steps,
+            ),
+            (3, 2, 2),
+            "{matvec:?}: {report:#?}"
+        );
+        let (camera_error, point_error) = chart_difference(&refined, &direct);
+        let differences = [
+            norm(&camera_error) / norm(&camera_step),
+            norm(&point_error) / norm(&point_step),
+        ];
+        assert!(
+            differences
+                .iter()
+                .all(|&difference| difference <= TOLERANCE),
+            "{matvec:?}: {differences:?}"
+        );
+    }
+}
+
+/// With reactivation, the weak vetoing point that left in the first iteration is re-triangulated
+/// at the final cameras, but it still sits next to camera 4, where point-only Gauss-Newton steps
+/// do not reach its conditional minimum: it is not placed, so it stays out and no warm round runs.
+#[test]
+fn a_deactivated_point_the_final_cameras_cannot_place_stays_out() {
+    let scene = vetoing_point_scene();
+    let (problem, initial) = scene.calibrated();
+    for solve in [
+        Solve::Direct(DirectSchurAssembly::Serial),
+        Solve::DirectRecomputingPoints,
+        ITERATIVE[0],
+    ] {
+        let (deactivating, report, _) = two_iterations(problem, &initial, solve, Deactivation::On);
+        let (refined, reactivating, deactivated) =
+            two_iterations(problem, &initial, solve, Deactivation::Reactivating);
+        assert_eq!(deactivated, [scene.held], "{solve:?}");
+        assert_eq!(
+            reactivating.iteration_count, report.iteration_count,
+            "{solve:?}"
+        );
+        assert_eq!(refined.poses, deactivating.poses, "{solve:?}");
+        assert_eq!(refined.points, deactivating.points, "{solve:?}");
+    }
+}
+
+/// A point out of the objective from the first iteration is re-triangulated at the converged
+/// cameras of exact data and comes back: the warm round then ends at the minimum of the whole
+/// problem, where the solve that kept the point from the start ends. Point-only Gauss-Newton
+/// steps bring it to its conditional minimum from a start 0.3 off, twice as far along camera 0's
+/// ray, or 1000 times as far, which takes the most steps; the point is not weak at its minimum,
+/// so none of these starts may leave it out.
+#[test]
+fn a_deactivated_point_the_final_cameras_place_comes_back() {
+    let fixture = fixture(8, 64, 4);
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    // The fixed baseline leaves no gauge freedom, so the two solves end at the same state.
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let point = 7;
+    let solve = |start: &[[f64; 3]], seeded: &[usize]| {
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::default(),
+        )
+        .expect("the fixture topology is valid")
+        .with_point_reactivation()
+        .with_points_deactivated_for_test(seeded);
+        let (mut poses, mut points) = (fixture.poses.clone(), start.to_vec());
+        let report = refine_ba_multi_view_sparse_with_factors(
+            &mut poses,
+            &mut points,
+            measurements,
+            gauge,
+            FixedVariableBlocks::NONE,
+            BundleAdjustmentPriors::NONE,
+            &mut workspace,
+            Options::l2(100),
+            NoiseModel::Unit,
+        )
+        .expect("the fixture is a valid problem");
+        (points, report, workspace.deactivated_points().to_vec())
+    };
+    let (kept, kept_report, _) = solve(&fixture.points, &[]);
+    // Camera 0 is the world frame, so scaling the point moves it along that camera's ray.
+    let input = fixture.points[point];
+    let starts = [
+        ("0.3 off", [input[0] + 0.3, input[1], input[2]]),
+        ("twice as far", input.map(|value| 2.0 * value)),
+        ("1000 times as far", input.map(|value| 1000.0 * value)),
+    ];
+    for (name, position) in starts {
+        let mut start = fixture.points.clone();
+        start[point] = position;
+        let (points, report, deactivated) = solve(&start, &[point]);
+        assert!(deactivated.is_empty(), "{name}: {deactivated:?}");
+        assert!(
+            matches!(
+                (kept_report.status, report.status),
+                (
+                    crate::numerics::refine::RefinementStatus::Converged(_),
+                    crate::numerics::refine::RefinementStatus::Converged(_)
+                )
+            ),
+            "{name}: {kept_report:#?} {report:#?}"
+        );
+        let error = norm(&std::array::from_fn::<f64, 3, _>(|axis| {
+            points[point][axis] - kept[point][axis]
+        }));
+        assert!(error <= 1e-6 * norm(&kept[point]), "{name}: {error:e}");
+    }
+}
+
+/// A solve never returns a state that costs more than its input in its own loss. The L2 warm-up
+/// before the Cauchy stage pulls the cameras towards the outliers, and descent bounds nothing
+/// across stages: warm-started at the Cauchy minimum (256.00) of a scene with outliers on every
+/// fifth observation, a solve of 8 iterations, 2 of L2 and 6 of Cauchy, ends above its input,
+/// with or without point deactivation, so it returns its input. With one point out from the
+/// start, its end and the state where its final stage started, after the warm-up, cost more than
+/// the input without that point, so it returns its input too, with the point back. From the cold
+/// start the warm-up helps: the solve reaches that minimum. A re-solve that resumes the final
+/// stage runs no warm-up and converges where it starts.
+#[test]
+fn a_solve_that_ends_above_its_input_returns_its_input() {
+    let mut fixture = fixture(8, 64, 4);
+    for (index, observation) in fixture.observations.iter_mut().enumerate() {
+        if index % 5 == 3 {
+            observation.point[0] += 40.0;
+            observation.point[1] -= 30.0;
+        }
+    }
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    // `seeded`: with point deactivation, which first takes these points out.
+    let solve = |poses: &[RelativePose],
+                 points: &[[f64; 3]],
+                 seeded: Option<&[usize]>,
+                 iterations,
+                 resumes| {
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::default(),
+        )
+        .expect("the fixture topology is valid")
+        .resuming(resumes);
+        if let Some(seeded) = seeded {
+            workspace = workspace
+                .with_point_deactivation()
+                .with_points_deactivated_for_test(seeded);
+        }
+        let (mut poses, mut points) = (poses.to_vec(), points.to_vec());
+        let report = refine_ba_multi_view_sparse_with_factors(
+            &mut poses,
+            &mut points,
+            measurements,
+            gauge,
+            FixedVariableBlocks::NONE,
+            BundleAdjustmentPriors::NONE,
+            &mut workspace,
+            Options::cauchy(2.0, iterations),
+            NoiseModel::Unit,
+        )
+        .expect("the fixture is a valid problem");
+        let deactivated = workspace.deactivated_points().to_vec();
+        (poses, points, report, deactivated)
+    };
+    let (start_poses, start_points, minimum, _) =
+        solve(&fixture.poses, &fixture.points, None, 200, false);
+    assert!(
+        matches!(
+            minimum.status,
+            crate::numerics::refine::RefinementStatus::Converged(_)
+        ),
+        "{minimum:#?}"
+    );
+    assert!((minimum.final_cost - 256.00).abs() < 0.01, "{minimum:#?}");
+    for seeded in [None, Some(&[][..]), Some(&[7][..])] {
+        let (poses, points, report, deactivated) =
+            solve(&start_poses, &start_points, seeded, 8, false);
+        assert!(
+            poses == start_poses && points == start_points && deactivated.is_empty(),
+            "{seeded:?}: {report:#?}"
+        );
+        assert!(
+            !matches!(
+                report.status,
+                crate::numerics::refine::RefinementStatus::Converged(_)
+            ),
+            "{report:#?}"
+        );
+    }
+    let (_, _, resumed, _) = solve(&start_poses, &start_points, None, 8, true);
+    assert!(
+        matches!(
+            resumed.status,
+            crate::numerics::refine::RefinementStatus::Converged(_)
+        ) && resumed.final_cost <= resumed.initial_cost,
+        "{resumed:#?}"
+    );
+}
+
+/// The scene with one more point, 1e4 away and seen by cameras 1 and 2, whose camera-2
+/// observation is 5 px off, so that the candidate rule holds it in place. Its block is weak. From
+/// a damping of 1e-6 the first step raises the cost, so the gain test rejects it, while the first
+/// step of the problem without the point lowers it.
+fn far_held_point_scene() -> HeldPointScene {
+    let scene = scene();
+    let mut initial = scene.initial.clone();
+    let (mut pixels, mut centered) = (scene.pixels.clone(), scene.centered.clone());
+    let mut offsets = scene.offsets.clone();
+    let held = initial.points.len();
+    let point = [30.0, -10.0, 1e4];
+    for (camera, shift) in [(1, 0.0), (2, 5.0)] {
+        let seen = transform(&initial.poses[camera], &point);
+        let normalized = [seen[0] / seen[2], seen[1] / seen[2]];
+        pixels.push(PixelObservation::new(
+            camera,
+            [
+                FOCAL[0] * normalized[0] + PRINCIPAL[0] + shift,
+                FOCAL[1] * normalized[1] + PRINCIPAL[1],
+            ],
+        ));
+        centered.push(PixelObservation::new(camera, normalized));
+    }
+    offsets.push(pixels.len());
+    initial.points.push(point);
+    HeldPointScene {
+        initial,
+        pixels,
+        centered,
+        offsets,
+        cameras: scene.cameras,
+        held,
+    }
+}
+
+/// The initial damping from which the far held point makes the first step raise the cost.
+const FAR_HELD_POINT_DAMPING: f64 = 1e-6;
+
+/// `iterations` iterations of the calibrated direct driver from [`FAR_HELD_POINT_DAMPING`], with
+/// point deactivation when `deactivation` is on, which first takes the `seeded` points out.
+fn far_held_point_solve(
+    problem: Problem<'_>,
+    initial: &State,
+    iterations: usize,
+    deactivation: bool,
+    seeded: &[usize],
+) -> (State, SparseBundleAdjustmentReport, Vec<usize>) {
+    let Measurements::Calibrated(measurements) = problem.measurements else {
+        unreachable!("calibrated only");
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_variables(
+            initial.poses.len(),
+            measurements,
+            problem.gauge,
+            CameraPoseVariables::RotationAndTranslation,
+        ),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the scene topology is valid")
+    .with_initial_damping(FAR_HELD_POINT_DAMPING);
+    if deactivation {
+        workspace = workspace
+            .with_point_deactivation()
+            .with_points_deactivated_for_test(seeded);
+    }
+    let mut refined = initial.clone();
+    let report = refine_ba_multi_view_sparse_with_factors(
+        &mut refined.poses,
+        &mut refined.points,
+        measurements,
+        problem.gauge,
+        problem.fixed,
+        problem.priors,
+        &mut workspace,
+        Options::l2(iterations),
+        problem.noise,
+    )
+    .expect("the scene is a valid problem");
+    let deactivated = workspace.deactivated_points().to_vec();
+    (refined, report, deactivated)
+}
+
+/// A weak point that a rejected step held in place leaves the objective instead of the step
+/// counting as a rejection: the next iteration re-linearizes at the same state and damping, and
+/// its step is the oracle's step of the problem without the point.
+#[test]
+fn a_weak_point_a_rejected_step_held_leaves_the_objective() {
+    let scene = far_held_point_scene();
+    let (problem, initial) = scene.calibrated();
+    let (_, report, _) = far_held_point_solve(problem, &initial, 1, false, &[]);
+    assert_eq!(
+        (
+            report.accepted_step_count,
+            report.step_rejections.insufficient_reduction
+        ),
+        (0, 1),
+        "{report:#?}"
+    );
+
+    // The candidate was formed, so the point left as one the rejected step held, not as a veto.
+    let (_, report, deactivated) = far_held_point_solve(problem, &initial, 1, true, &[]);
+    assert_eq!(deactivated, [scene.held]);
+    assert_eq!(report.rejected_step_count, 0, "{report:#?}");
+    assert_eq!(report.accepted_step_count, 0, "{report:#?}");
+
+    // The deactivation kept the damping, so the second iteration takes the oracle's step of the
+    // problem without the point at the initial damping.
+    let (refined, report, deactivated) = far_held_point_solve(problem, &initial, 2, true, &[]);
+    assert_eq!(deactivated, [scene.held]);
+    assert_eq!(
+        (
+            report.iteration_count,
+            report.accepted_step_count,
+            report.rejected_step_count
+        ),
+        (2, 1, 0),
+        "{report:#?}"
+    );
+    let roles = PointRoles {
+        inactive: &[scene.held],
+        ..PointRoles::default()
+    };
+    let oracle = lm_step(problem, &initial, FAR_HELD_POINT_DAMPING, roles);
+    let (camera_error, point_error) = chart_difference(&refined, &oracle.candidate);
+    let (camera_step, point_step) = chart_difference(&oracle.candidate, &initial);
+    let differences = [
+        norm(&camera_error) / norm(&camera_step),
+        norm(&point_error) / norm(&point_step),
+        relative(report.final_cost, oracle.candidate_cost),
+    ];
+    assert!(
+        differences
+            .iter()
+            .all(|&difference| difference <= TOLERANCE),
+        "{differences:?}"
+    );
+}
+
+/// The far held point scene in which camera 2 sees only the far point and the first `kept` other
+/// points it saw, and those points, in index order; every point keeps three observations.
+fn far_held_point_scene_with_camera_2_seeing(kept: usize) -> (HeldPointScene, Vec<usize>) {
+    let mut scene = far_held_point_scene();
+    let (mut pixels, mut centered, mut offsets) = (Vec::new(), Vec::new(), vec![0]);
+    let mut seen = Vec::new();
+    for point in 0..scene.initial.points.len() {
+        for observation in scene.offsets[point]..scene.offsets[point + 1] {
+            if scene.pixels[observation].camera == 2 && point != scene.held {
+                if seen.len() == kept {
+                    continue;
+                }
+                seen.push(point);
+            }
+            pixels.push(scene.pixels[observation]);
+            centered.push(scene.centered[observation]);
+        }
+        offsets.push(pixels.len());
+    }
+    (scene.pixels, scene.centered, scene.offsets) = (pixels, centered, offsets);
+    (scene, seen)
+}
+
+/// A weak offender stays when its removal would leave a free camera it sees with fewer than three
+/// active points. Camera 2 sees the far point and five others: the far point leaves on its own,
+/// but once three of the others are out, a fourth one stays, and so does the far point, so its
+/// rejected step is a rejection again.
+#[test]
+fn a_point_stays_when_a_camera_it_sees_would_keep_fewer_than_three_active_points() {
+    let (scene, seen) = far_held_point_scene_with_camera_2_seeing(5);
+    let (problem, initial) = scene.calibrated();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    let (_, report, deactivated) = far_held_point_solve(problem, &initial, 1, true, &[]);
+    assert_eq!(deactivated, [scene.held]);
+    assert_eq!(report.rejected_step_count, 0, "{report:#?}");
+
+    // Seeded in index order, the first three leave and camera 2 keeps three active points.
+    let (_, report, deactivated) = far_held_point_solve(problem, &initial, 1, true, &seen[..4]);
+    assert_eq!(deactivated, seen[..3]);
+    assert_eq!(
+        (
+            report.accepted_step_count,
+            report.step_rejections.insufficient_reduction
+        ),
+        (0, 1),
+        "{report:#?}"
+    );
+}
+
+/// At most max(16, free points / 1000) points leave per solve: once 16 points of this scene have
+/// left, the far point's rejected step is a rejection again, while after 15 it leaves too.
+#[test]
+fn a_point_stays_once_the_solve_spent_its_deactivation_budget() {
+    let scene = far_held_point_scene();
+    let (problem, initial) = scene.calibrated();
+    // Points that cameras 1 and 2 do not see, so that both keep their support.
+    let elsewhere: Vec<usize> = (0..scene.held)
+        .filter(|&point| {
+            (scene.offsets[point]..scene.offsets[point + 1])
+                .all(|observation| !matches!(scene.pixels[observation].camera, 1 | 2))
+        })
+        .collect();
+    assert!(elsewhere.len() >= 16, "{elsewhere:?}");
+    let (_, report, deactivated) =
+        far_held_point_solve(problem, &initial, 1, true, &elsewhere[..15]);
+    let mut expected = elsewhere[..15].to_vec();
+    expected.push(scene.held);
+    assert_eq!(deactivated, expected);
+    assert_eq!(report.rejected_step_count, 0, "{report:#?}");
+
+    let (_, report, deactivated) =
+        far_held_point_solve(problem, &initial, 1, true, &elsewhere[..16]);
+    assert_eq!(deactivated, elsewhere[..16]);
+    assert_eq!(
+        (
+            report.accepted_step_count,
+            report.step_rejections.insufficient_reduction
+        ),
+        (0, 1),
+        "{report:#?}"
     );
 }
 

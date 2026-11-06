@@ -22,7 +22,9 @@ use super::api::{
     SparseWorkspaceOptions,
 };
 use super::candidate::PointMetrics;
+use super::deactivation::{PointDeactivation, SolveState};
 use super::direct_assembly::DirectSchurAssemblyWorkspace;
+use super::driver::runs_warm_up;
 use super::execution_policy::{AutomaticExecutionPlan, lazy_direct_storage_excluded};
 use super::retained::{BlockRuns, GroupRuns, RetainedSchurWorkspace};
 use crate::kernel::multi_view::model::ObservationModel;
@@ -30,6 +32,7 @@ use crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements;
 use crate::kernel::multi_view::{
     CameraPoseVariables, FixedVariableBlocks, MultiViewMeasurements, ScaleGauge,
 };
+use crate::numerics::refine::Options;
 use crate::numerics::sparse::SparseCholesky;
 
 /// How a direct workspace assembles its reduced system: serially, or column-owned with the point
@@ -443,6 +446,13 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) camera_depth_counts: Vec<usize>,
     pub(super) candidate_points: Vec<[f64; 3]>,
     pub(super) candidate_point_metrics: Vec<PointMetrics>,
+    /// In-solve deactivation of weak blocking points; `None` when the workspace does not enable
+    /// it.
+    pub(super) deactivation: Option<PointDeactivation>,
+    /// A copy of the input of the current solve, which its end must cost no more than and which
+    /// it returns otherwise; reserved with point deactivation, or by the first solve whose loss
+    /// schedule runs a warm-up.
+    pub(super) input: Option<SolveState>,
     /// The reduced camera pattern and its symbolic Cholesky analysis, present once the direct
     /// pattern is built; `values` follows its entries.
     pub(super) cholesky: Option<SparseCholesky>,
@@ -454,6 +464,9 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) initial_damping: f64,
     /// Whether the owner solves once and drops the workspace ([`SparseWorkspace::single_use`]).
     pub(super) single_use: bool,
+    /// Whether each solve resumes the final stage of a solve before it
+    /// ([`SparseWorkspace::resuming`]).
+    pub(super) resumes: bool,
     /// Scratch of the final rank certificate, reserved at construction when it runs.
     pub(super) rank_certificate: Vec<f64>,
     /// The cameras that span the near-null direction of the last failed rank certificate, in
@@ -880,12 +893,159 @@ impl SparseWorkspace {
         self
     }
 
+    /// Declare, when `resumes`, that each solve starts where a solve in the same loss ended, as
+    /// the native adjuster's re-solves do: the solve runs the final stage of its loss schedule
+    /// alone, with the whole iteration budget. The L2 warm-up of a Cauchy loss is there to bring
+    /// a far start near the Cauchy basin; from the end of a Cauchy solve it would only pull the
+    /// cameras towards the outliers again.
+    pub(crate) fn resuming(mut self, resumes: bool) -> Self {
+        self.core.resumes = resumes;
+        self
+    }
+
+    /// Let a solve take out of its objective the weak points that block a step: a point that
+    /// vetoes a candidate, or that a rejected candidate holds, and whose block's eigenvalue ratio
+    /// is at most 1e-5 at the current iterate. The iteration then re-linearizes at the same state
+    /// and damping. Read the deactivated points with [`Self::deactivated_points`] after the solve:
+    /// the report's final cost, RMSE and certificate cover the other points, and the caller
+    /// quarantines these; its initial cost and RMSE, from the first linearization, before any
+    /// point left, cover every point. A solve whose end fits the points still in its objective
+    /// worse than the state its final loss stage started from did, or than the iterate before the
+    /// first deactivation of that stage did, returns that iterate instead, every point back in but
+    /// those that left during an earlier stage. The storage, with two copies of the poses, points
+    /// and lens groups for that comparison, is allocated
+    /// here, so the solves stay allocation-free, and added to the selected and budgeted bytes of
+    /// the execution decision.
+    pub(crate) fn with_point_deactivation(mut self) -> Self {
+        let lens_count = self
+            .lenses
+            .as_ref()
+            .map_or(0, |lenses| lenses.candidates.len());
+        let point_count = self.core.signature.point_count();
+        let deactivation = PointDeactivation::new(
+            point_count,
+            self.core.layout.camera_dimensions(),
+            lens_count,
+        );
+        let previous = self
+            .core
+            .deactivation
+            .as_ref()
+            .map_or(0, PointDeactivation::bytes);
+        let input_bytes = self.reserve_input();
+        let decision = &mut self.core.execution_decision;
+        for bytes in [
+            &mut decision.selected_workspace_bytes,
+            &mut decision.budgeted_workspace_bytes,
+        ] {
+            *bytes = bytes
+                .saturating_sub(previous)
+                .saturating_add(deactivation.bytes())
+                .saturating_add(input_bytes);
+        }
+        self.core.deactivation = Some(deactivation);
+        self
+    }
+
+    /// Reserve, when a solve of `options` runs the L2 warm-up of a Cauchy loss, the copy of its
+    /// input that the solve returns to when its end costs more than the input in the loss it
+    /// minimizes, and add it to the selected and budgeted bytes of the execution decision, so that
+    /// a budget checked afterwards covers it. Call it after [`Self::resuming`]: a resumed solve
+    /// runs no warm-up. Point deactivation shares the copy.
+    pub(crate) fn with_input_copy_for(mut self, options: Options) -> Self {
+        if runs_warm_up(options, self.core.resumes) {
+            let input_bytes = self.reserve_input();
+            let decision = &mut self.core.execution_decision;
+            for bytes in [
+                &mut decision.selected_workspace_bytes,
+                &mut decision.budgeted_workspace_bytes,
+            ] {
+                *bytes = bytes.saturating_add(input_bytes);
+            }
+        }
+        self
+    }
+
+    /// Reserve the copy of a solve's input unless it is reserved, and return the bytes added.
+    fn reserve_input(&mut self) -> usize {
+        if self.core.input.is_some() {
+            return 0;
+        }
+        let lens_count = self
+            .lenses
+            .as_ref()
+            .map_or(0, |lenses| lenses.candidates.len());
+        let input = SolveState::with_capacity(
+            self.core.layout.camera_dimensions().len(),
+            self.core.signature.point_count(),
+            lens_count,
+        );
+        let bytes = input.bytes();
+        self.core.input = Some(input);
+        bytes
+    }
+
+    /// [`Self::with_point_deactivation`], and at the end of the solve re-triangulate every
+    /// deactivated point at the final cameras, with them held, until it reaches its conditional
+    /// minimum, within 50 point-only Gauss-Newton steps: the points not weak there come back, and
+    /// one warm round of the final stage runs, which takes no point out. A point stays out only
+    /// when it is weak at its minimum at the final cameras, or when its re-triangulation reaches
+    /// no minimum within 50 steps.
+    ///
+    /// The warm round runs on the iterations the budget has left, at least 8, so a solve whose
+    /// schedule used its whole budget can report up to `max_iterations + 8` iterations, and it
+    /// decides the status: a solve whose schedule converged ends with `MaxIterations` when its
+    /// warm round does not converge.
+    pub(crate) fn with_point_reactivation(self) -> Self {
+        let mut workspace = if self.core.deactivation.is_some() {
+            self
+        } else {
+            self.with_point_deactivation()
+        };
+        if let Some(deactivation) = workspace.core.deactivation.as_mut() {
+            deactivation.reactivates = true;
+        }
+        workspace
+    }
+
+    /// Let every solve take `points` out of its objective before its first iteration, as if they
+    /// had blocked a step there.
+    #[cfg(test)]
+    pub(in crate::kernel::multi_view::sparse) fn with_points_deactivated_for_test(
+        mut self,
+        points: &[usize],
+    ) -> Self {
+        if let Some(deactivation) = self.core.deactivation.as_mut() {
+            deactivation.seeded = points.to_vec();
+        }
+        self
+    }
+
+    /// The points the last solve took out of its objective, in the order they left; empty unless
+    /// point deactivation (`with_point_deactivation`) enabled it.
+    #[must_use]
+    pub fn deactivated_points(&self) -> &[usize] {
+        self.core
+            .deactivation
+            .as_ref()
+            .map_or(&[], PointDeactivation::deactivated)
+    }
+
+    /// Whether a point that vetoed a candidate left the objective in the last solve: a veto the
+    /// solve absorbed instead of rejecting the step.
+    pub(crate) fn deactivated_a_vetoing_point(&self) -> bool {
+        self.core
+            .deactivation
+            .as_ref()
+            .is_some_and(|deactivation| deactivation.vetoed)
+    }
+
     /// The cameras, in workspace order and ascending, on which the last solve's camera-rank
     /// certificate found its near-null direction: as many as the direction's participation
     /// ratio, largest share of its energy first. Empty when the certificate passed or did not
     /// run. Only a failed certificate searches for the direction, in the certificate's scratch.
     #[must_use]
-    pub fn rank_deficient_cameras(&self) -> &[usize] {
+    pub(crate) fn rank_deficient_cameras(&self) -> &[usize] {
         &self.core.rank_deficient_cameras
     }
 
@@ -1146,7 +1306,8 @@ impl SparseWorkspace {
 
     /// Combined point cache, retained/direct-assembly auxiliary, and direct
     /// numeric bytes currently reserved by the selected solver, with the
-    /// per-point candidate metrics a parallel executor sums in point order.
+    /// per-point candidate metrics a parallel executor sums in point order,
+    /// the point deactivation storage and the copy of a solve's input.
     ///
     /// Common pose/point candidate buffers and symbolic sparsity metadata are
     /// excluded. Unlike [`Self::retained_working_set_bytes`], this quantity
@@ -1157,6 +1318,13 @@ impl SparseWorkspace {
             .saturating_add(self.direct_schur_assembly_bytes())
             .saturating_add(self.direct_numeric_bytes())
             .saturating_add(self.core.candidate_point_metric_bytes())
+            .saturating_add(
+                self.core
+                    .deactivation
+                    .as_ref()
+                    .map_or(0, PointDeactivation::bytes),
+            )
+            .saturating_add(self.core.input.as_ref().map_or(0, SolveState::bytes))
     }
 
     /// Bytes currently reserved for explicit Schur values, LLT values, and

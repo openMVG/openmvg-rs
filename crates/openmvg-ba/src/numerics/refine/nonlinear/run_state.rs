@@ -4,7 +4,7 @@
 //! Allocation-free LM trajectory bookkeeping for bundle adjustment.
 
 use super::{NielsenController, StepRejection, StepRejections};
-use crate::numerics::refine::{ConvergenceCriteria, ConvergenceCriterion, RefinementStatus};
+use crate::numerics::refine::{ConvergenceCriterion, RefinementStatus};
 
 /// Scalar state shared by bundle-adjustment nonlinear drivers.
 ///
@@ -19,7 +19,6 @@ pub struct LmRunState {
     rejections: StepRejections,
     target_accepted_steps: usize,
     step_norm: f64,
-    last_relative_cost_reduction: Option<f64>,
     convergence: Option<ConvergenceCriterion>,
 }
 
@@ -34,7 +33,6 @@ impl LmRunState {
         Self::with_controller(NielsenController::new())
     }
 
-    #[cfg(any(test, feature = "faer"))]
     pub const fn with_initial_damping(damping: f64) -> Self {
         Self::with_controller(NielsenController::with_initial(damping))
     }
@@ -52,7 +50,6 @@ impl LmRunState {
             },
             target_accepted_steps: 0,
             step_norm: 0.0,
-            last_relative_cost_reduction: None,
             convergence: None,
         }
     }
@@ -86,11 +83,6 @@ impl LmRunState {
         self.step_norm
     }
 
-    #[cfg(test)]
-    pub const fn last_relative_cost_reduction(self) -> Option<f64> {
-        self.last_relative_cost_reduction
-    }
-
     pub const fn last_gain_ratio(self) -> Option<f64> {
         self.damping.last_gain_ratio()
     }
@@ -99,6 +91,17 @@ impl LmRunState {
     pub fn reject_failure(&mut self, reason: StepRejection) {
         self.rejections.record(reason);
         self.damping.reject();
+    }
+
+    /// Whether [`Self::accept_gain`] would accept, without applying the decision.
+    #[cfg(feature = "faer")]
+    pub fn would_accept(self, actual_reduction: f64, predicted_reduction: f64) -> bool {
+        let gain = actual_reduction / predicted_reduction;
+        actual_reduction.is_finite()
+            && predicted_reduction.is_finite()
+            && predicted_reduction > 0.0
+            && gain.is_finite()
+            && gain > 0.0
     }
 
     /// Apply the gain-ratio decision and count a nonlinear rejection.
@@ -114,56 +117,12 @@ impl LmRunState {
         }
     }
 
-    pub fn gradient_converged(
-        &mut self,
-        scaled_gradient_inf_norm: f64,
-        cost: f64,
-        criteria: ConvergenceCriteria,
-    ) -> bool {
-        if self.convergence.is_none()
-            && scaled_gradient_inf_norm.is_finite()
-            && scaled_gradient_inf_norm >= 0.0
-            && cost.is_finite()
-            && scaled_gradient_inf_norm <= criteria.gradient * (1.0 + cost.abs())
-        {
-            self.convergence = Some(ConvergenceCriterion::Gradient);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Record a committed step whose stop tests the driver runs itself.
     pub fn record_accepted(&mut self, step_norm: f64, target_stage: bool) {
         self.accepted_steps += 1;
         self.step_norm = step_norm;
         if target_stage {
             self.target_accepted_steps += 1;
-        }
-    }
-
-    /// Record a committed step and return its target-stage stop candidate, from the step and
-    /// cost tests of [`ConvergenceCriteria`]: the two-view driver certifies it at once.
-    pub fn record_accepted_step(
-        &mut self,
-        step_norm: f64,
-        cost_reduction: f64,
-        previous_cost: f64,
-        target_stage: bool,
-        criteria: ConvergenceCriteria,
-    ) -> Option<ConvergenceCriterion> {
-        self.record_accepted(step_norm, target_stage);
-        if !target_stage {
-            return None;
-        }
-        let relative_cost_reduction = cost_reduction / (1.0 + previous_cost.abs());
-        self.last_relative_cost_reduction = Some(relative_cost_reduction);
-        if step_norm <= criteria.step {
-            Some(ConvergenceCriterion::Step)
-        } else if relative_cost_reduction <= criteria.relative_cost {
-            Some(ConvergenceCriterion::Cost)
-        } else {
-            None
         }
     }
 
@@ -212,8 +171,6 @@ mod tests {
         assert_eq!(rejections.plus(rejections).total(), 10);
     }
 
-    const CRITERIA: ConvergenceCriteria = ConvergenceCriteria::new(1e-3, 1e-2, 1e-4);
-
     fn assert_near(actual: f64, expected: f64) {
         assert!((actual - expected).abs() <= 8.0 * f64::EPSILON * expected.abs().max(1.0));
     }
@@ -257,7 +214,7 @@ mod tests {
         let accepted_damping = 2e-4 / 3.0;
         assert_near(run.damping(), accepted_damping);
 
-        run.record_accepted_step(1.0, 1.0, 2.0, false, CRITERIA);
+        run.record_accepted(1.0, false);
         assert_near(run.damping(), accepted_damping);
         run.reject_failure(StepRejection::StepSolve);
         assert_near(run.damping(), 2.0 * accepted_damping);
@@ -275,83 +232,21 @@ mod tests {
         assert!(run.accept_gain(2.0, 2.0));
         assert_near(run.damping(), 1e-1 / 3.0);
         assert_eq!(run.last_gain_ratio(), Some(1.0));
-        assert_eq!(
-            run.record_accepted_step(4.0, 2.0, 10.0, false, CRITERIA),
-            None
-        );
+        run.record_accepted(4.0, false);
         assert_eq!(run.accepted_steps(), 1);
         assert_eq!(run.step_norm(), 4.0);
-        assert_eq!(run.last_relative_cost_reduction(), None);
         assert_eq!(run.status(true), RefinementStatus::Stalled);
 
         run.begin_iteration();
         assert!(run.accept_gain(1.0, 2.0));
-        let candidate = run.record_accepted_step(1e-3, 0.0, 8.0, true, CRITERIA);
-        assert_eq!(run.last_relative_cost_reduction(), Some(0.0));
-        assert_eq!(candidate, Some(ConvergenceCriterion::Step));
-        // An unconfirmed sparse candidate does not terminate the run.
+        run.record_accepted(1e-3, true);
+        // A committed step does not terminate the run until the driver confirms a stop.
         assert_eq!(run.status(true), RefinementStatus::MaxIterations);
-        assert!(run.certify_convergence(candidate));
+        assert!(run.certify_convergence(Some(ConvergenceCriterion::Step)));
         assert_eq!(
             run.status(true),
             RefinementStatus::Converged(ConvergenceCriterion::Step)
         );
         assert_eq!(run.status(false), RefinementStatus::Degenerate);
-    }
-
-    #[test]
-    fn target_stop_table_prefers_step_then_cost() {
-        let mut step = LmRunState::new();
-        assert_eq!(
-            step.record_accepted_step(1e-3, 0.0, 10.0, true, CRITERIA),
-            Some(ConvergenceCriterion::Step)
-        );
-
-        let mut cost = LmRunState::new();
-        assert_eq!(
-            cost.record_accepted_step(1.0, 1e-3, 10.0, true, CRITERIA),
-            Some(ConvergenceCriterion::Cost)
-        );
-
-        let mut running = LmRunState::new();
-        assert_eq!(
-            running.record_accepted_step(1.0, 2e-3, 10.0, true, CRITERIA),
-            None
-        );
-    }
-
-    #[test]
-    fn gradient_stop_changes_no_iteration_outcome_counters_or_damping() {
-        let mut run = LmRunState::new();
-        for (gradient, cost) in [
-            (0.0, f64::INFINITY),
-            (f64::INFINITY, 0.0),
-            (f64::NAN, 0.0),
-            (0.0, f64::NAN),
-            (f64::INFINITY, f64::INFINITY),
-            (-1.0, 0.0),
-        ] {
-            assert!(!run.gradient_converged(gradient, cost, CRITERIA));
-        }
-        run.begin_iteration();
-        assert!(run.gradient_converged(1e-3, 0.0, CRITERIA));
-        assert_eq!(run.accepted_steps(), 0);
-        assert_eq!(run.rejected_steps(), 0);
-        assert_eq!(run.damping(), 1e-4);
-        assert_eq!(
-            run.status(true),
-            RefinementStatus::Converged(ConvergenceCriterion::Gradient)
-        );
-    }
-
-    #[test]
-    fn final_gradient_check_preserves_an_existing_step_or_cost_reason() {
-        let mut run = LmRunState::new();
-        run.certify_convergence(Some(ConvergenceCriterion::Cost));
-        assert!(!run.gradient_converged(0.0, 0.0, CRITERIA));
-        assert_eq!(
-            run.status(true),
-            RefinementStatus::Converged(ConvergenceCriterion::Cost)
-        );
     }
 }

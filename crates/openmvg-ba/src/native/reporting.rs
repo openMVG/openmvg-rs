@@ -8,7 +8,6 @@ use crate::kernel::multi_view::ScaleGauge;
 use crate::kernel::multi_view::sparse::{
     SparseBundleAdjustmentReport, SparseCameraRankAssessment, SparseExecutionBackend,
 };
-use crate::kernel::two_view::BundleAdjustmentReport as TwoViewBundleAdjustmentReport;
 use crate::numerics::refine::RefinementStatus;
 use crate::{
     ConvergenceReason, LinearSolver, Observability, ObservabilityDiagnostics, SolveDiagnostics,
@@ -149,38 +148,6 @@ pub(super) fn map_refinement_status(status: RefinementStatus) -> SolveStatus {
         RefinementStatus::Stalled => SolveStatus::Stalled,
         RefinementStatus::Degenerate => SolveStatus::Degenerate,
     }
-}
-
-pub(super) fn two_view_solve_report(
-    report: &TwoViewBundleAdjustmentReport,
-) -> Result<SolveReport, SolveError> {
-    let status = map_refinement_status(report.status);
-    let observability = if report.diagnostics.camera_is_full_rank() {
-        Observability::FullRank
-    } else {
-        Observability::RankDeficient
-    };
-    let stationarity = StationarityAudit::try_from_fresh_zero_damping(report.gradient_inf_norm)
-        .map_err(|error| SolveError::Numerical(error.to_string()))?;
-    SolveReport::try_new(
-        status,
-        report.iteration_count,
-        report.initial_cost,
-        report.final_cost,
-        report.initial_rmse * 2.0_f64.sqrt(),
-        report.final_rmse * 2.0_f64.sqrt(),
-        SolveDiagnostics::new(
-            report.accepted_step_count,
-            report.rejected_step_count,
-            stationarity,
-            observability,
-            report.diagnostics.weak_point_count,
-            0,
-        )
-        .with_step_rejections(report.step_rejections)
-        .with_linear_solver(LinearSolver::Direct),
-    )
-    .map_err(|error| SolveError::Internal(error.to_string()))
 }
 
 /// The public linear-solver choice that a sparse backend implements.

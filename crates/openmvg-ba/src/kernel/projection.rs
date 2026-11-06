@@ -3,9 +3,6 @@
 
 //! Projection residuals and analytic point Jacobians shared by BA kernels.
 
-#[cfg(any(feature = "faer", feature = "unstable-internals"))]
-use super::camera::PinholeCamera;
-
 /// Reprojection residual and derivative with respect to a camera-frame point.
 #[derive(Clone, Copy)]
 pub struct Projection {
@@ -41,49 +38,6 @@ impl<const CAMERA_DIMENSION: usize, const POINT_DIMENSION: usize>
             point_jacobian,
         }
     }
-}
-
-#[cfg(any(feature = "faer", feature = "unstable-internals"))]
-pub fn pixel_projection(
-    camera: PinholeCamera,
-    observation: &[f64; 2],
-    point: &[f64; 3],
-) -> Option<Projection> {
-    let scale = point.iter().map(|value| value.abs()).fold(0.0, f64::max);
-    if point.iter().any(|value| !value.is_finite()) || point[2] <= 64.0 * f64::EPSILON * scale {
-        return None;
-    }
-    let inverse_depth = point[2].recip();
-    let inverse_depth_squared = inverse_depth * inverse_depth;
-    let x_numerator = camera.fx * point[0] + camera.skew * point[1];
-    let prediction = [
-        x_numerator * inverse_depth + camera.cx,
-        camera.fy * point[1] * inverse_depth + camera.cy,
-    ];
-    let projection = Projection {
-        residual: [
-            prediction[0] - observation[0],
-            prediction[1] - observation[1],
-        ],
-        jacobian: [
-            [
-                camera.fx * inverse_depth,
-                camera.skew * inverse_depth,
-                -x_numerator * inverse_depth_squared,
-            ],
-            [
-                0.0,
-                camera.fy * inverse_depth,
-                -camera.fy * point[1] * inverse_depth_squared,
-            ],
-        ],
-    };
-    projection
-        .residual
-        .iter()
-        .chain(projection.jacobian.as_flattened())
-        .all(|value| value.is_finite())
-        .then_some(projection)
 }
 
 /// Return the pixel residual `predicted - observed` of `camera`.

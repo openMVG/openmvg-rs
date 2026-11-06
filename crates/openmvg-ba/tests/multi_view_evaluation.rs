@@ -375,8 +375,8 @@ fn evaluation_preserves_singular_tracks_as_explicit_quality_evidence() {
 #[test]
 fn lifecycle_conditions_the_retained_subset_after_rejection() {
     let (mut poses, points, mut observations, offsets, cameras) = fixture();
-    // Cameras zero and one provide the same ray geometry. Camera two is the
-    // only source of parallax, but its measurement is deliberately rejected.
+    // Cameras zero and one share one ray geometry. Camera two is the only source of parallax,
+    // and its measurement, 10 px off, is rejected.
     poses[1] = poses[0];
     for (point_index, point) in points.iter().enumerate() {
         let value = transform(&poses[0], point);

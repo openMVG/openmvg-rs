@@ -379,7 +379,7 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
         )
         .unwrap(),
     ];
-    // Well triangulated, effectively at infinity (no parallax), and on the first camera centre.
+    // Well triangulated, effectively at infinity (no parallax), and on the first camera center.
     let points = vec![
         Point3::new(0.5, 0.0, 4.0),
         Point3::new(0.0, 0.0, 1.0e9),

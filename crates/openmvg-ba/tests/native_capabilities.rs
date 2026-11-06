@@ -413,8 +413,8 @@ fn fixed_brown_pixels_recover_metric_geometry_without_changing_calibration() {
         .enumerate()
         .map(|(index, pose)| perturb_pose(pose, masks[index], index))
         .collect();
-    // Keep the already feasible metric baseline; this test requests no redesign
-    // of baseline changes combined with fixed state.
+    // Start pose 1 at its true center, so the start already has the requested baseline distance
+    // and the adjuster does not rescale it.
     initial[1] =
         WorldToCameraPose::from_rotation_center(*initial[1].rotation(), *truth[1].center())
             .unwrap();
@@ -821,8 +821,8 @@ fn inactive_survey_inventory_preserves_extreme_values_and_active_solution() {
     )
     .unwrap();
     let mut poses = plain.poses().to_vec();
-    // Inventory is explicitly fixed. Unobserved free pose axes must still
-    // prevent a full-rank certificate and are covered by the library regression.
+    // The inventory pose is fixed: a free pose that no observation sees would leave the camera
+    // system rank deficient.
     poses.push(BundlePose::new(
         inventory_pose.clone(),
         PoseVariables::FIXED,
@@ -871,7 +871,7 @@ fn inactive_survey_inventory_preserves_extreme_values_and_active_solution() {
 }
 
 #[test]
-fn unused_variable_intrinsics_do_not_disable_two_view() {
+fn unused_variable_intrinsics_do_not_change_a_two_view_solve() {
     let mut truth = truth_poses();
     truth.truncate(2);
     let points = truth_points();
@@ -2072,8 +2072,8 @@ fn observation_residuals_need_the_problem_the_solution_answers() {
 
 #[test]
 fn every_converged_stop_passes_the_audit() {
-    // Each multi-view and two-view route stops for each reason when that tolerance is loose and
-    // the other two are negligible. Whatever the reason and the tolerance, a converged status
+    // Each route, and two-view problems on it, stops for each reason when that tolerance is loose
+    // and the other two are negligible. Whatever the reason and the tolerance, a converged status
     // must pass the audit. One pixel of noise keeps the final objective large enough for the
     // gradient audit's `1 + objective` factor to matter.
     let truth = truth_poses();
@@ -2194,10 +2194,230 @@ fn every_converged_stop_passes_the_audit() {
     }
 }
 
+/// A two-view problem whose least-squares minimum recedes: with 3 px of noise on these 12 points,
+/// moving the points away from the cameras keeps lowering the objective. The solve returns a
+/// state that passes the commit audit at every budget, and over the same kept points its
+/// objective never rises with the budget.
+///
+/// Without a stop rule the pixel solve takes receding points out of its objective as they
+/// recede. At the shorter budgets a point stays out and is quarantined; at the longer ones the
+/// points come back at the end for a warm round on the iterations the budget left, at least 8,
+/// and the solve returns the earlier state when the cameras there fit all 12 points worse than
+/// just before the first point left. The angular objective takes no point out; its cost floor
+/// stops it even with tolerances of 1e-30.
+#[test]
+fn a_receding_two_view_minimum_does_not_fail_the_solve() {
+    let truth = truth_poses()[..2].to_vec();
+    let points = truth_points();
+    let masks = [PoseVariables::FIXED, PoseVariables::FREE];
+    let start: Vec<_> = (truth.iter().enumerate())
+        .map(|(index, pose)| perturb_pose(pose, masks[index], index))
+        .collect();
+    for space in [ResidualSpace::Pixels, ResidualSpace::Angular] {
+        let two_view = problem(
+            Calibration::PINHOLE,
+            false,
+            start.clone(),
+            &masks,
+            perturb_points(&points),
+            false,
+            noisy_observations(Calibration::PINHOLE, &truth, &points, 3.0),
+            Gauge::Free,
+        );
+        let two_view = BundleProblem::builder(
+            two_view.poses().to_vec(),
+            two_view.intrinsics().to_vec(),
+            two_view.points().to_vec(),
+            two_view.observations().to_vec(),
+        )
+        .with_residual_space(space)
+        .build()
+        .unwrap();
+        let mut results: Vec<(Vec<usize>, f64)> = Vec::new();
+        for iterations in [50, 100, 150, 200, 300] {
+            let config = SolveConfig::default()
+                .with_max_iterations(iterations)
+                .with_function_tolerance(1e-30)
+                .with_gradient_tolerance(1e-30)
+                .with_parameter_tolerance(1e-30)
+                .with_linear_solver(LinearSolver::Direct);
+            let output = NativeBundleAdjuster::new()
+                .solve(&two_view, config)
+                .unwrap_or_else(|error| panic!("{space:?}, {iterations} iterations: {error}"));
+            let report = output.report();
+            assert_eq!(output.audit_for_commit(&two_view, &config), Ok(()));
+            assert!(report.final_objective() < report.initial_objective());
+            // The points that come back get at least 8 iterations, past the limit if need be.
+            assert!(
+                report.iteration_count() <= iterations + 8,
+                "{space:?}, {iterations}"
+            );
+            let kept = output.quarantined_points().to_vec();
+            for (earlier, objective) in results.iter().filter(|(points, _)| *points == kept) {
+                assert!(
+                    report.final_objective() <= *objective,
+                    "{space:?}, {iterations} iterations, quarantined {earlier:?}: {} > {objective}",
+                    report.final_objective()
+                );
+            }
+            results.push((kept, report.final_objective()));
+        }
+    }
+}
+
+/// Twelve points between two cameras 11 degrees apart, 1 px of noise and one wrong match, point
+/// 9, under plain least squares and a fixed baseline, from a start like an initial pair's. With
+/// tight tolerances the wrong match pulls the cameras away, and the solve takes points out of its
+/// objective as they recede. At 200 iterations the end fits the points it keeps worse than the
+/// input, so the solve returns its state before the first point left, with every point; at 150
+/// iterations, four points out, the end fits the eight it keeps better than the input and than
+/// that state, and stands. Both results pass the commit audit.
+#[test]
+fn an_end_that_fits_its_kept_points_worse_than_the_input_is_not_returned() {
+    let camera = Camera::try_pinhole(800.0, 800.0, 320.0, 240.0).unwrap();
+    let rotation = Rotation3::from_matrix_unchecked(Matrix3::new(
+        0.9851057394551439,
+        -0.0049064248473123,
+        0.17187963546549612,
+        0.002967981142772791,
+        0.9999290870575531,
+        0.01153308042910816,
+        -0.171924033167182,
+        -0.010851168207423984,
+        0.9850504448849632,
+    ));
+    let center = Point3::new(
+        0.9989105531317437,
+        -0.12826934873114376,
+        -0.03763227021226991,
+    );
+    let poses = vec![
+        BundlePose::new(WorldToCameraPose::identity(), PoseVariables::FIXED),
+        BundlePose::new(
+            WorldToCameraPose::from_rotation_center(rotation, center).unwrap(),
+            PoseVariables::FREE,
+        ),
+    ];
+    let points = [
+        [-0.652872615490312, 0.17184231838094538, 4.5459624941553365],
+        [0.7816666773675374, 0.3649404989911256, 4.633038397354878],
+        [1.8500631327434287, 0.5767869226484809, 4.729779578856263],
+        [1.528559372448635, -0.8277935706978874, 4.934974949888334],
+        [0.7687063974382559, -0.791965839079664, 4.5582835690817465],
+        [0.4264771356315692, 0.4795462521262227, 4.097940987469908],
+        [1.238516989238847, 0.53013991535091, 5.734842397382492],
+        [-0.79223359922603, 0.931307583019632, 5.716781926270565],
+        [0.5222600571152605, -0.8639809071508102, 4.855471889837998],
+        [1.4231162465963916, -0.9209711284922568, 4.966747768909814],
+        [1.9859444723554822, -0.8494482427219073, 6.592652028645078],
+        [1.4291851245369669, -0.544951540434887, 5.852661742551666],
+    ];
+    let pixels = [
+        [
+            [205.02198595973513, 269.5977133644434],
+            [179.81017554059554, 298.67095233017255],
+        ],
+        [
+            [455.1550723317441, 304.4991296701983],
+            [421.10670573896147, 332.8594868100101],
+        ],
+        [
+            [633.2128414119784, 339.3636225862926],
+            [611.1437912772205, 372.4030916752536],
+        ],
+        [
+            [567.9149365576294, 107.58645529671968],
+            [549.0971595894908, 131.75793343012066],
+        ],
+        [
+            [455.0257490888698, 102.25127433719965],
+            [418.9183192871406, 131.84669516758856],
+        ],
+        [
+            [403.27158436478396, 333.7270016042288],
+            [347.63154213148863, 365.44771958935667],
+        ],
+        [
+            [492.86555610287553, 314.64022655552776],
+            [493.7401599651848, 342.265159601182],
+        ],
+        [
+            [209.16261268751433, 370.6056458594703],
+            [215.28982530084295, 390.01793309266264],
+        ],
+        [
+            [406.10078757740337, 98.12902628363265],
+            [381.05008151087924, 128.627325668599],
+        ],
+        [
+            [545.223705385054, 77.62867822918574],
+            [535.2820558571184, 133.4773939999565],
+        ],
+        [
+            [561.1049653034693, 138.4180829307595],
+            [585.5637186716476, 157.8545217208773],
+        ],
+        [
+            [515.4641358289558, 166.61921199627974],
+            [520.5922292744465, 190.38643140430287],
+        ],
+    ];
+    let observations = pixels
+        .iter()
+        .enumerate()
+        .flat_map(|(point, pair)| {
+            pair.iter().enumerate().map(move |(pose, &[x, y])| {
+                BundleObservation::try_new(pose, 0, point, Point2::new(x, y)).unwrap()
+            })
+        })
+        .collect();
+    let problem = BundleProblem::builder(
+        poses,
+        vec![
+            BundleIntrinsic::try_new(
+                CameraIntrinsics::try_new(camera, 640, 480)
+                    .unwrap()
+                    .with_fixed(true),
+                IntrinsicVariables::FIXED,
+            )
+            .unwrap(),
+        ],
+        points
+            .iter()
+            .map(|&[x, y, z]| BundlePoint::try_new(Point3::new(x, y, z)).unwrap())
+            .collect(),
+        observations,
+    )
+    .with_gauge(Gauge::FixedBaseline {
+        first: 0,
+        second: 1,
+        distance: center.coords.norm(),
+    })
+    .build()
+    .unwrap();
+    for (iterations, quarantined) in [(150, 4), (200, 0)] {
+        let config = SolveConfig::default()
+            .with_max_iterations(iterations)
+            .with_function_tolerance(1e-12)
+            .with_gradient_tolerance(1e-11)
+            .with_parameter_tolerance(1e-11);
+        let output = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        assert_eq!(
+            output.quarantined_points().len(),
+            quarantined,
+            "{iterations}"
+        );
+        assert_eq!(
+            output.audit_for_commit(&problem, &config),
+            Ok(()),
+            "{iterations}"
+        );
+    }
+}
+
 /// Self-calibration takes fixed world points as a solve with fixed intrinsics does: a control point
 /// that one view sees and survey inventory that no view sees stay at their values, and the lens is
-/// refined from the other points. A fixed point is not a point to triangulate: it needs no second
-/// view.
+/// refined from the other points.
 #[test]
 fn self_calibration_keeps_single_view_controls_and_unused_inventory() {
     let lens = Calibration {

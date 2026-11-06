@@ -461,6 +461,7 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         fixed,
         priors,
         zero_weight,
+        &[],
         workspace,
     );
     if !information_is_finite(&workspace.core) {

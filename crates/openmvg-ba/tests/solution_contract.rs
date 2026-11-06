@@ -857,72 +857,94 @@ mod fixed_contract_regressions {
     #[test]
     fn metric_fixed_rotation_keeps_all_free_center_coordinates_and_fixed_endpoints() {
         let config = SolveConfig::default();
-        for gauge in [
-            Gauge::Free,
+        let problem = metric_fixed_rotation_problem(Gauge::Free, false);
+        let probe = NativeBundleAdjuster::new()
+            .preflight(&problem, &config)
+            .unwrap();
+        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
+        // Two held centers already fix the scale, so the preflight needs no free-scale proof, as
+        // for a pinhole camera below; the solve still reports the three active coordinates of
+        // the third center.
+        assert_eq!(probe.pose_dimension, None);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        solution.audit_for_commit(&problem, &config).unwrap();
+        for fixed in [0, 1] {
+            assert_eq!(solution.poses()[fixed], *problem.poses()[fixed].pose());
+        }
+        assert!(
+            (solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4,
+            "an observable free coordinate was frozen: {:?}",
+            solution.report()
+        );
+        assert!(solution.report().final_objective() < 1e-5);
+        assert_eq!(
+            solution
+                .report()
+                .diagnostics()
+                .observability_details()
+                .unwrap()
+                .pose_dimension(),
+            3
+        );
+        // Between the two held centers a fixed baseline constrains nothing more. From the first
+        // to the free third camera, it would be a second scale next to theirs: refused, even at
+        // the starting distance.
+        let held = metric_fixed_rotation_problem(
             Gauge::FixedBaseline {
                 first: 0,
                 second: 1,
                 distance: 1.0,
             },
-        ] {
-            let problem = metric_fixed_rotation_problem(gauge, false);
-            let probe = NativeBundleAdjuster::new()
-                .preflight(&problem, &config)
-                .unwrap();
-            assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
-            // Two held centers already fix the scale, so the preflight needs no free-scale
-            // proof, as for a pinhole camera below; the solve still reports the three active
-            // coordinates of the third center.
-            assert_eq!(probe.pose_dimension, None);
-            let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
-            solution.audit_for_commit(&problem, &config).unwrap();
-            for fixed in [0, 1] {
-                assert_eq!(solution.poses()[fixed], *problem.poses()[fixed].pose());
-            }
-            assert!(
-                (solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4,
-                "an observable free coordinate was frozen: {:?}",
-                solution.report()
-            );
-            assert!(solution.report().final_objective() < 1e-5);
-            assert_eq!(
-                solution
-                    .report()
-                    .diagnostics()
-                    .observability_details()
-                    .unwrap()
-                    .pose_dimension(),
-                3
-            );
-        }
-        // An already-feasible endpoint can move on its sphere while another center
-        // stays fixed. This is a metric constraint, so the old scale-gauge probe
-        // cannot certify it; the general solve supplies fresh final information.
-        let mixed = metric_fixed_rotation_problem(
-            Gauge::FixedBaseline {
-                first: 0,
-                second: 2,
-                distance: 1.0,
-            },
             false,
         );
-        let probe = NativeBundleAdjuster::new()
-            .preflight(&mixed, &config)
-            .unwrap();
-        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
-        assert_eq!(probe.pose_dimension, None);
-        let solution = NativeBundleAdjuster::new().solve(&mixed, config).unwrap();
-        solution.audit_for_commit(&mixed, &config).unwrap();
-        for fixed in [0, 1] {
-            assert_eq!(solution.poses()[fixed], *mixed.poses()[fixed].pose());
+        let solution = NativeBundleAdjuster::new().solve(&held, config).unwrap();
+        solution.audit_for_commit(&held, &config).unwrap();
+        assert!((solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4);
+        {
+            let baseline = metric_fixed_rotation_problem(
+                Gauge::FixedBaseline {
+                    first: 0,
+                    second: 2,
+                    distance: 1.0,
+                },
+                false,
+            );
+            for result in [
+                NativeBundleAdjuster::new()
+                    .preflight(&baseline, &config)
+                    .map(|_| ()),
+                NativeBundleAdjuster::new()
+                    .solve(&baseline, config)
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(openmvg_ba::SolveError::Unsupported(message))
+                        if message.contains("held camera centers")),
+                    "{result:?}"
+                );
+            }
         }
-        assert!(
-            ((solution.poses()[2].center() - solution.poses()[0].center()).norm() - 1.0).abs()
-                < 1e-12
+    }
+
+    /// A control point sets the scale too: a fixed baseline next to it is refused, even at the
+    /// starting distance.
+    #[test]
+    fn a_fixed_baseline_next_to_control_points_is_refused() {
+        let problem = exact_scene(
+            Gauge::FixedBaseline {
+                first: 0,
+                second: 1,
+                distance: 1.0,
+            },
+            true,
+            Vector3::zeros(),
+            Rotation3::identity(),
         );
-        assert_eq!(
-            solution.report().diagnostics().observability(),
-            Observability::FullRank
+        let result = NativeBundleAdjuster::new().solve(&problem, SolveConfig::default());
+        assert!(
+            matches!(&result, Err(openmvg_ba::SolveError::Unsupported(message))
+                if message.contains("control points")),
+            "{result:?}"
         );
     }
 
@@ -1078,4 +1100,101 @@ mod fixed_contract_regressions {
             Observability::FullRank
         );
     }
+}
+
+#[test]
+fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
+    // Six cameras see eight points ten units away; two more cameras see one point from a
+    // millimeter, at a right angle, so its block is well conditioned and its cameras stay clear of
+    // it against the scene. A point quarantined at an input position 1e15 away is out of the
+    // solved system: it must not inflate the scene until that near point counts as collapsed
+    // onto its cameras.
+    let camera = Camera::try_pinhole(500.0, 500.0, 1000.0, 1000.0).unwrap();
+    let intrinsic = CameraIntrinsics::try_new(camera.clone(), 2000, 2000).unwrap();
+    let near = Point3::new(100.0, 0.0, 0.0);
+    let mut centers: Vec<Point3<f64>> = (0..6)
+        .map(|i| Point3::new(f64::from(i), 0.0, 0.0))
+        .collect();
+    centers.push(near - nalgebra::Vector3::new(7.0e-4, 0.0, 7.0e-4));
+    centers.push(near - nalgebra::Vector3::new(-7.0e-4, 0.0, 7.0e-4));
+    let mut points: Vec<Point3<f64>> = (0..8)
+        .map(|i| Point3::new(0.5 + f64::from(i % 4), if i < 4 { -1.0 } else { 1.0 }, 10.0))
+        .collect();
+    points.push(near);
+    points.push(Point3::new(2.0, 0.0, 1.0e15));
+    let (near_index, far_index) = (8, 9);
+    let mut tracks: Vec<(usize, usize)> = (0..8)
+        .flat_map(|point| (0..6).map(move |pose| (pose, point)))
+        .collect();
+    tracks.extend([
+        (6, near_index),
+        (7, near_index),
+        (0, far_index),
+        (1, far_index),
+    ]);
+    let observations = tracks
+        .iter()
+        .map(|&(pose, point)| {
+            let seen = points[point] - centers[pose];
+            let pixel = Point2::new(
+                1000.0 + 500.0 * seen.x / seen.z,
+                1000.0 + 500.0 * seen.y / seen.z,
+            );
+            BundleObservation::try_new(pose, 0, point, pixel).unwrap()
+        })
+        .collect();
+    let poses: Vec<BundlePose> = centers
+        .iter()
+        .map(|center| {
+            BundlePose::new(
+                WorldToCameraPose::from_rotation_center(Rotation3::identity(), *center).unwrap(),
+                PoseVariables::FREE,
+            )
+        })
+        .collect();
+    let problem = BundleProblem::builder(
+        poses,
+        vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED).unwrap()],
+        points
+            .iter()
+            .map(|point| BundlePoint::try_new(*point).unwrap())
+            .collect(),
+        observations,
+    )
+    .build()
+    .unwrap();
+    let diagnostics = SolveDiagnostics::new(
+        1,
+        0,
+        StationarityAudit::try_from_fresh_zero_damping(0.0).unwrap(),
+        Observability::OnlyExpectedGauge,
+        0,
+        0,
+    )
+    .with_quarantined_point_count(1);
+    let report = SolveReport::try_new(
+        SolveStatus::Converged(ConvergenceReason::Step),
+        1,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        diagnostics,
+    )
+    .unwrap();
+    let solution = Solution::try_new_with_quarantined_points(
+        &problem,
+        problem
+            .poses()
+            .iter()
+            .map(|pose| pose.pose().clone())
+            .collect(),
+        vec![problem.intrinsics()[0].intrinsics().clone()],
+        points.clone(),
+        report,
+        vec![far_index],
+    )
+    .unwrap();
+
+    assert_eq!(solution.weak_points(&problem), [far_index]);
 }

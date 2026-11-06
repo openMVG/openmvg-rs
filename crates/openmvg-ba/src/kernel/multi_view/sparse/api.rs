@@ -127,7 +127,8 @@ impl SparseExecutionReason {
 ///
 /// Every iteration of every solve uses the selected backend. The exact LLT fallback of an
 /// iterative backend, taken when a PCG solve fails its residual or curvature check, does not
-/// change it.
+/// change it. The byte counts grow when point deactivation or a solve's copy of its input
+/// reserves storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparseExecutionDecision {
     pub(super) automatic: bool,
@@ -780,13 +781,14 @@ pub struct SparseBundleAdjustmentReport {
     pub rejected_step_count: usize,
     /// The rejected steps by reason; their total is `rejected_step_count`.
     pub step_rejections: StepRejections,
-    /// Initial robust objective.
+    /// Initial robust objective. Under point deactivation it counts the points the solve took
+    /// out later, which `final_cost` leaves out.
     pub initial_cost: f64,
-    /// Final robust objective.
+    /// Final robust objective, without the points the solve took out of its objective.
     pub final_cost: f64,
-    /// Initial unweighted residual root-mean-square.
+    /// Initial unweighted residual root-mean-square, over the observations `initial_cost` counts.
     pub initial_rmse: f64,
-    /// Final unweighted residual root-mean-square.
+    /// Final unweighted residual root-mean-square, over the observations `final_cost` counts.
     pub final_rmse: f64,
     /// Maximum diagonal-curvature-scaled camera-or-point gradient from a fresh
     /// final-state linearization with zero LM damping.

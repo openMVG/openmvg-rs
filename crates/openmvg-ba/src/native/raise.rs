@@ -15,10 +15,10 @@ use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 /// The solution of `problem` at the state of `lowered` after the solve `native_report`
 /// describes.
 ///
-/// A fixed pose, a placeholder pose and a fixed point keep their input values, a pose keeps the
-/// components its mask holds, and a refined intrinsic group is written back into its declared
-/// camera model. The report lists `unconstrained_intrinsics` as the free groups nothing
-/// constrained.
+/// A fixed pose, a pose no observation sees and a fixed point keep their input values, a pose
+/// keeps the components its mask holds, and a refined intrinsic group is written back into its
+/// declared camera model; a group outside the lowered tables keeps its input values. The report
+/// lists `unconstrained_intrinsics` as the free groups nothing constrained.
 pub(super) fn raise<O>(
     problem: &BundleProblem,
     lowered: &Lowered<O>,
@@ -39,7 +39,7 @@ pub(super) fn raise<O>(
         .zip(&lowered.camera_source_order)
     {
         let input = &problem.poses()[source];
-        if input.variables().is_fixed() || (lowered.placeholders && !observed[source]) {
+        if input.variables().is_fixed() || !observed[source] {
             continue;
         }
         let candidate = lowered.rebase.pose_from_native(native)?;
@@ -74,11 +74,11 @@ pub(super) fn raise<O>(
         .intrinsics()
         .iter()
         .enumerate()
-        .map(|(group, input)| match lowered.intrinsics.get(group) {
-            Some(&radial) if !lowered.fixed_intrinsics[group] => {
+        .map(|(source, input)| match lowered.intrinsic_group(source) {
+            Some(group) if !lowered.fixed_intrinsics[group] => {
                 let (width, height) = input.intrinsics().dimensions();
                 CameraIntrinsics::try_new(
-                    with_radial_parameters(input.intrinsics().camera(), radial)
+                    with_radial_parameters(input.intrinsics().camera(), lowered.intrinsics[group])
                         .map_err(|error| SolveError::Numerical(error.to_string()))?,
                     width,
                     height,

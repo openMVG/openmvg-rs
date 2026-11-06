@@ -137,7 +137,9 @@ impl RecomputedMatvecWorkspace {
             .take(point_end)
             .skip(point_start)
         {
-            if !fixed_points.is_empty() && fixed_points[point] {
+            if (!fixed_points.is_empty() && fixed_points[point])
+                || (!context.inactive_points.is_empty() && context.inactive_points[point])
+            {
                 continue;
             }
             let Some(active_count) = self.recompute(context, sparse, point) else {
@@ -178,7 +180,9 @@ impl RecomputedMatvecWorkspace {
             .take(point_end)
             .skip(point_start)
         {
-            if !fixed_points.is_empty() && fixed_points[point] {
+            if (!fixed_points.is_empty() && fixed_points[point])
+                || (!context.inactive_points.is_empty() && context.inactive_points[point])
+            {
                 continue;
             }
             if self.recompute(context, sparse, point).is_none() {
@@ -215,7 +219,9 @@ impl RecomputedMatvecWorkspace {
     ) -> bool {
         for (point, inverse) in point_inverses.iter().enumerate() {
             let fixed_points = sparse.signature.fixed_points();
-            if !fixed_points.is_empty() && fixed_points[point] {
+            if (!fixed_points.is_empty() && fixed_points[point])
+                || (!context.inactive_points.is_empty() && context.inactive_points[point])
+            {
                 continue;
             }
             let Some(active_count) = self.recompute(context, sparse, point) else {

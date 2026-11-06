@@ -105,11 +105,11 @@
 //!    objective that rose, a stalled or degenerate solve, a camera or point that the observations
 //!    do not determine, a changed gauge.
 //! 2. [`SolveReport::status`] is [`SolveStatus::Converged`]. [`SolveStatus::MaxIterations`]
-//!    passes the audit when the objective dropped: the result is usable but not settled, so raise
-//!    the iteration limit or start closer. A re-solve after a quarantine (see [Weak and
-//!    quarantined points](#weak-and-quarantined-points)) runs at most eight iterations whatever
-//!    the limit, so there only a closer start helps. [`SolveStatus::Skipped`] means the input
-//!    state came back unchanged.
+//!    passes the audit when the objective dropped: the result is usable but not settled. A
+//!    closer start helps, and so does a higher iteration limit, except for the re-solves after a
+//!    quarantine, which keep their own budget (see
+//!    [Weak and quarantined points](#weak-and-quarantined-points)).
+//!    [`SolveStatus::Skipped`] means the input state came back unchanged.
 //! 3. The observability is [`Observability::FullRank`], or [`Observability::OnlyExpectedGauge`]
 //!    under [`Gauge::Free`]. [`Observability::NotAssessed`] fails the audit; it happens only
 //!    under an explicit workspace budget too small for the check, as [`LinearSolver`] explains.
@@ -142,12 +142,25 @@
 //! cannot project it, or its observations constrain it too poorly to eliminate it from the
 //! camera system. [`Solution::weak_points`] lists the weak points of any solution.
 //!
-//! The native adjuster *quarantines* weak points: it removes those it finds before the solve,
-//! solves again without any that appear after it, and leaves them all at their input position.
-//! [`Solution::quarantined_points`] lists them, the report's error figures leave out their
-//! observations, and [`Solution::audit_for_commit`] accepts them; their landmarks must not be
-//! trusted. A weak point that remains in the solved system, counted by
-//! [`SolveDiagnostics::weak_point_count`], fails the audit.
+//! The native adjuster *quarantines* weak points: it takes them out of the solve and leaves them
+//! at their input position. [`Solution::quarantined_points`] lists them, the report's error
+//! figures leave out their observations, and [`Solution::audit_for_commit`] accepts them; do not
+//! trust their landmarks. A point is quarantined:
+//!
+//! - before the solve, when the input already cannot place it;
+//! - during a solve with fixed intrinsics, when it blocks a step and the final cameras cannot
+//!   place it either;
+//! - after a solve that fails its own certificate: the adjuster then solves again without the
+//!   weak points, warm-started, up to six times. Each re-solve has a budget of eight iterations
+//!   (fewer under a lower limit), or the full limit when the solve before it could not form or
+//!   score a trial state ([`StepRejection::Candidate`]).
+//!
+//! A solve that took points out keeps its end only when the points it kept fit there no worse
+//! than at its input and than right before the first point left in its final loss stage.
+//! Otherwise it returns that earlier state, with every point back except those that left during
+//! the least-squares warm-up of a Cauchy loss, or its input when that state fits worse, and a
+//! status other than [`SolveStatus::Converged`]. A weak point that remains in the solved system,
+//! counted by [`SolveDiagnostics::weak_point_count`], fails the audit.
 //!
 //! When every point is weak before the solve, nothing is left to adjust and the native adjuster
 //! returns [`SolveError::Unsupported`].

@@ -41,14 +41,18 @@ use super::api::{
     SparseBundleAdjustmentDiagnostics, SparseBundleAdjustmentError, SparseBundleAdjustmentReport,
     SparseCameraRankAssessment, SparseCameraSolver,
 };
-use super::assembly::assemble_sparse;
+use super::assembly::assemble_sparse_without;
 use super::camera_step::{CameraSolveStatistics, CameraStep, CameraStepOutcome, solve_camera_step};
-use super::candidate::{CandidateInputs, EvaluatedCandidate, evaluate_candidate};
+use super::candidate::{
+    CandidateInputs, EvaluatedCandidate, PointStepScratch, evaluate_candidate, visit_held_points,
+    visit_vetoing_points,
+};
+use super::deactivation::{Returned, SolveState, StateView, objective};
 use super::direct::certify_camera_rank;
 use super::prediction::model_reduction;
 use super::retained::RecomputedSchurContext;
 use super::stop::{StopTolerances, TrialStep, cost_floor, relative_step};
-use super::workspace::SparseWorkspace;
+use super::workspace::{SparseWorkspace, SparseWorkspaceCore};
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::schur::{self, GaugeState};
@@ -59,13 +63,25 @@ use crate::kernel::multi_view::{
     BundleAdjustmentBlock, BundleAdjustmentPriors, FixedVariableBlocks,
     MultiViewBundleAdjustmentError, MultiViewMeasurements, ScaleGauge, optimizer, validation,
 };
-use crate::numerics::refine::nonlinear::{LmRunState, StepRejection, final_stage_index, stages};
+use crate::numerics::refine::nonlinear::{
+    LmRunState, Stage, StepRejection, final_stage_index, stages,
+};
 use crate::numerics::refine::{ConvergenceCriterion, NoiseModel, Options};
 
 /// Upper bound on the relative PCG residual, in the solve's stop measure, that confirms a
 /// convergence an iterative step met. The solve tightens it to `√relative_cost` when smaller: the
 /// error of the quadratic model is second order in the linear residual.
 const MAXIMUM_ITERATIVE_CONVERGENCE_RELATIVE_TOLERANCE: f64 = 1e-6;
+
+/// Whether a solve of `options` runs a warm-up stage before its final loss stage: the L2 warm-up
+/// of a Cauchy loss, unless the solve resumes, which runs the final stage alone.
+pub(super) fn runs_warm_up(options: Options, resumes: bool) -> bool {
+    let schedule = stages(options);
+    !resumes
+        && schedule[..final_stage_index(&schedule)]
+            .iter()
+            .any(|stage| stage.max_iterations > 0)
+}
 
 /// Where a sparse solve takes its observation model from.
 #[derive(Clone, Copy)]
@@ -81,7 +97,7 @@ pub(super) enum ModelSource<'a> {
 
 impl<'a> ModelSource<'a> {
     /// The observation model at `lenses`, which a calibrated source ignores.
-    fn model<'b>(self, lenses: &'b [RadialCamera]) -> ObservationModel<'b>
+    pub(super) fn model<'b>(self, lenses: &'b [RadialCamera]) -> ObservationModel<'b>
     where
         'a: 'b,
     {
@@ -246,7 +262,15 @@ fn refine_in_place(
         &mut core.camera_depths,
         &mut core.camera_depth_counts,
     );
-    let schedule = stages(options);
+    let mut schedule = stages(options);
+    if workspace.core.resumes {
+        let target = final_stage_index(&schedule);
+        schedule = schedule.map(|stage| Stage {
+            max_iterations: 0,
+            ..stage
+        });
+        schedule[target].max_iterations = options.max_iterations;
+    }
     let reuse_initial_assembly = schedule
         .iter()
         .find(|stage| stage.max_iterations > 0)
@@ -279,249 +303,484 @@ fn refine_in_place(
     let mut run = LmRunState::with_initial_damping(workspace.core.initial_damping);
     let mut convergence_confirmation_relative_residual = None;
     let mut camera_solve_statistics = CameraSolveStatistics::default();
+    // Descent bounds each stage's own loss, and nothing across stages: after the L2 warm-up of a
+    // Cauchy loss, or with points out of the objective, the end can cost more than the input in
+    // the loss the solve minimizes. Such a solve keeps a copy of its input to return to; the
+    // first solve that needs the copy reserves it, unless the workspace reserved it already
+    // (`SparseWorkspace::with_input_copy_for`, `SparseWorkspace::with_point_deactivation`).
+    let warm_up = runs_warm_up(options, workspace.core.resumes);
+    let keeps_input = warm_up || workspace.core.deactivation.is_some();
+    // The final stage's cost at the current iterate, as its last linearization or accepted
+    // candidate scored it: the end's cost, once the loop is done.
+    let mut final_stage_cost = None;
+    if keeps_input {
+        let state = StateView {
+            poses,
+            points,
+            lenses,
+        };
+        let core = &mut workspace.core;
+        if core.input.is_none() {
+            let input = SolveState::try_for(state)
+                .ok_or(SparseBundleAdjustmentError::NumericalWorkspaceAllocation)?;
+            let decision = &mut core.execution_decision;
+            for bytes in [
+                &mut decision.selected_workspace_bytes,
+                &mut decision.budgeted_workspace_bytes,
+            ] {
+                *bytes = bytes.saturating_add(input.bytes());
+            }
+            core.input = Some(input);
+        }
+        if let Some(input) = core.input.as_mut() {
+            input.copy_from(state);
+        }
+    }
+    // In-solve deactivation, when the workspace enables it, runs on storage that leaves the
+    // workspace for the solve and comes back before the report.
+    let mut deactivation = workspace.core.deactivation.take();
+    let mut inactive = Vec::new();
+    if let Some(deactivation) = deactivation.as_mut() {
+        deactivation.reset(model, fixed, workspace.core.layout.camera_dimensions());
+        inactive = std::mem::take(&mut deactivation.inactive);
+    }
 
-    'optimization: for (stage_index, stage) in schedule.into_iter().enumerate() {
-        let mut failed_retained_lambda: Option<f64> = None;
-        let mut confirm_iterative_convergence = false;
-        for _ in 0..stage.max_iterations {
-            run.begin_iteration();
-            let gauge_state = GaugeState::new(gauge, poses)
-                .with_scene_length(scene_length)
-                .with_baseline(rho0);
-            let model = source.model(lenses);
-            let context = RecomputedSchurContext {
-                model,
-                poses,
-                points,
-                gauge: gauge_state,
-                loss: stage.loss,
-                noise,
-            };
-            let retain_schur = workspace.camera_solver() == SparseCameraSolver::IterativeSchur;
-            // At or below the damping of a retained attempt that failed since the last
-            // accepted step, a retained workspace retries with a direct step from its retained
-            // state.
-            let attempt_retained =
-                retain_schur && failed_retained_lambda.is_none_or(|failed| run.damping() > failed);
-            let assembly = assemble_sparse(
-                model,
-                poses,
-                points,
-                gauge_state,
-                stage.loss,
-                noise,
-                run.damping(),
-                retain_schur,
-                fixed,
-                priors,
-                workspace,
-            );
-            if initial_metrics.is_none() {
-                initial_metrics = assembly.objective_metrics(model.observation_count());
-            }
-            if !assembly.valid {
-                run.reject_failure(StepRejection::Linearization);
-                continue;
-            }
-            let current_cost = assembly.cost;
+    // The rounds: the schedule, then at most one warm round after a reactivation.
+    let mut round_schedule = schedule;
+    let mut reactivated = false;
+    'rounds: loop {
+        'optimization: for (stage_index, stage) in round_schedule.into_iter().enumerate() {
             if stage_index == target_stage
-                && tolerances.gradient_converged(
-                    assembly.scaled_gradient_inf_norm,
-                    current_cost,
-                    cost_floor,
-                )
+                && !reactivated
+                && let Some(deactivation) = deactivation.as_mut()
             {
-                run.certify_convergence(Some(ConvergenceCriterion::Gradient));
-                break 'optimization;
+                let state = StateView {
+                    poses,
+                    points,
+                    lenses,
+                };
+                deactivation.begin_final_stage(state);
             }
-            // A cost at the rounding level of the measurements is a minimum no step can
-            // lower: the gradient test, relative to that cost, cannot pass there, and the cost
-            // test reads only accepted steps, so a solve that starts there would reject every
-            // step and stall.
-            if stage_index == target_stage && current_cost <= cost_floor {
-                run.certify_convergence(Some(ConvergenceCriterion::Cost));
-                break 'optimization;
-            }
-            let confirmation_tolerance = (confirm_iterative_convergence
-                && workspace.camera_solver() == SparseCameraSolver::IterativeSchur)
-                .then(|| {
-                    workspace
-                        .iterative_schur_relative_tolerance()
-                        .unwrap_or(iterative_convergence_tolerance)
-                        .min(iterative_convergence_tolerance)
-                });
-            let camera_step = match solve_camera_step(
-                context,
-                workspace,
-                attempt_retained,
-                confirmation_tolerance,
-            ) {
-                CameraStepOutcome::Step(step) => step,
-                CameraStepOutcome::Rejected => {
-                    run.reject_failure(StepRejection::StepSolve);
+            let mut failed_retained_lambda: Option<f64> = None;
+            let mut confirm_iterative_convergence = false;
+            for _ in 0..stage.max_iterations {
+                run.begin_iteration();
+                let gauge_state = GaugeState::new(gauge, poses)
+                    .with_scene_length(scene_length)
+                    .with_baseline(rho0);
+                let model = source.model(lenses);
+                let context = RecomputedSchurContext {
+                    model,
+                    poses,
+                    points,
+                    gauge: gauge_state,
+                    loss: stage.loss,
+                    noise,
+                    inactive_points: &inactive,
+                };
+                let retain_schur = workspace.camera_solver() == SparseCameraSolver::IterativeSchur;
+                // At or below the damping of a retained attempt that failed since the last
+                // accepted step, a retained workspace retries with a direct step from its retained
+                // state.
+                let attempt_retained = retain_schur
+                    && failed_retained_lambda.is_none_or(|failed| run.damping() > failed);
+                let assembly = assemble_sparse_without(
+                    model,
+                    poses,
+                    points,
+                    gauge_state,
+                    stage.loss,
+                    noise,
+                    run.damping(),
+                    retain_schur,
+                    fixed,
+                    priors,
+                    &inactive,
+                    workspace,
+                );
+                if initial_metrics.is_none() {
+                    initial_metrics = assembly.objective_metrics(model.observation_count());
+                }
+                if !assembly.valid {
+                    run.reject_failure(StepRejection::Linearization);
                     continue;
                 }
-                CameraStepOutcome::IterativeRetry(evidence) => {
-                    camera_solve_statistics.retry(evidence);
-                    run.reject_failure(StepRejection::StepSolve);
-                    continue;
+                let current_cost = assembly.cost;
+                if stage_index == target_stage {
+                    final_stage_cost = Some(current_cost);
                 }
-                CameraStepOutcome::DirectFallbackUnavailable(evidence) => {
-                    camera_solve_statistics.unavailable_fallback(evidence);
-                    run.reject_failure(StepRejection::StepSolve);
-                    continue;
+                if stage_index == target_stage
+                    && tolerances.gradient_converged(
+                        assembly.scaled_gradient_inf_norm,
+                        current_cost,
+                        cost_floor,
+                    )
+                {
+                    run.certify_convergence(Some(ConvergenceCriterion::Gradient));
+                    break 'optimization;
                 }
-                CameraStepOutcome::StorageUnavailable(error) => {
-                    return Err(error);
+                // A cost at the rounding level of the measurements is a minimum no step can
+                // lower: the gradient test, relative to that cost, cannot pass there, and the cost
+                // test reads only accepted steps, so a solve that starts there would reject every
+                // step and stall.
+                if stage_index == target_stage && current_cost <= cost_floor {
+                    run.certify_convergence(Some(ConvergenceCriterion::Cost));
+                    break 'optimization;
                 }
-            };
-            match camera_step {
-                CameraStep::Direct => {}
-                CameraStep::Iterative(result) => {
-                    camera_solve_statistics.accept(result);
+                let confirmation_tolerance = (confirm_iterative_convergence
+                    && workspace.camera_solver() == SparseCameraSolver::IterativeSchur)
+                    .then(|| {
+                        workspace
+                            .iterative_schur_relative_tolerance()
+                            .unwrap_or(iterative_convergence_tolerance)
+                            .min(iterative_convergence_tolerance)
+                    });
+                let camera_step = match solve_camera_step(
+                    context,
+                    workspace,
+                    attempt_retained,
+                    confirmation_tolerance,
+                ) {
+                    CameraStepOutcome::Step(step) => step,
+                    CameraStepOutcome::Rejected => {
+                        run.reject_failure(StepRejection::StepSolve);
+                        continue;
+                    }
+                    CameraStepOutcome::IterativeRetry(evidence) => {
+                        camera_solve_statistics.retry(evidence);
+                        run.reject_failure(StepRejection::StepSolve);
+                        continue;
+                    }
+                    CameraStepOutcome::DirectFallbackUnavailable(evidence) => {
+                        camera_solve_statistics.unavailable_fallback(evidence);
+                        run.reject_failure(StepRejection::StepSolve);
+                        continue;
+                    }
+                    CameraStepOutcome::StorageUnavailable(error) => {
+                        workspace.core.deactivation = deactivation.map(|mut deactivation| {
+                            deactivation.inactive = inactive;
+                            deactivation
+                        });
+                        return Err(error);
+                    }
+                };
+                match camera_step {
+                    CameraStep::Direct => {}
+                    CameraStep::Iterative(result) => {
+                        camera_solve_statistics.accept(result);
+                    }
+                    CameraStep::DirectFallback(evidence) => {
+                        failed_retained_lambda = Some(run.damping());
+                        camera_solve_statistics.fallback(evidence);
+                    }
                 }
-                CameraStep::DirectFallback(evidence) => {
-                    failed_retained_lambda = Some(run.damping());
-                    camera_solve_statistics.fallback(evidence);
-                }
-            }
-            let SparseWorkspace {
-                core,
-                lenses: candidate_lenses,
-                ..
-            } = &mut *workspace;
-            let step_factor = optimizer::bound_camera_step(
-                core.layout.variable_layout(&core.signature),
-                gauge_state,
-                &core.camera_depths,
-                &mut core.step,
-            );
-            optimizer::retract(
-                core.layout.variable_layout(&core.signature),
-                gauge_state,
-                &core.step,
-                poses,
-                &mut core.candidate_poses,
-                candidate_lenses
-                    .as_mut()
-                    .map(|candidates| (&*lenses, candidates.candidates.as_mut_slice())),
-            );
-            let route = workspace.candidate_route();
-            let candidate = evaluate_candidate(
-                route.core,
-                CandidateInputs {
+                let SparseWorkspace {
+                    core,
+                    lenses: candidate_lenses,
+                    ..
+                } = &mut *workspace;
+                let step_factor = optimizer::bound_camera_step(
+                    core.layout.variable_layout(&core.signature),
+                    gauge_state,
+                    &core.camera_depths,
+                    &mut core.step,
+                );
+                optimizer::retract(
+                    core.layout.variable_layout(&core.signature),
+                    gauge_state,
+                    &core.step,
+                    poses,
+                    &mut core.candidate_poses,
+                    candidate_lenses
+                        .as_mut()
+                        .map(|candidates| (&*lenses, candidates.candidates.as_mut_slice())),
+                );
+                let route = workspace.candidate_route();
+                let candidate_model = source.model(route.lenses);
+                let inputs = CandidateInputs {
                     current: context,
-                    candidate_model: source.model(route.lenses),
+                    candidate_model,
                     damping: run.damping(),
                     fixed_points: fixed.points,
                     priors,
-                },
-                route.executor,
-            );
-            let Some(EvaluatedCandidate {
-                point_damping_norm,
-                held_energy,
-                held_gradient_step,
-                cost: candidate_cost,
-            }) = candidate
-            else {
-                run.reject_failure(StepRejection::Candidate);
-                continue;
-            };
-            // The damping adapts to the model's reduction for the step it solved, every point
-            // at its conditional step. A step that realizes little of it because it holds
-            // points then raises the damping until they can move, where the applied step's own
-            // ratio would lower it. The step test reads the applied step's reduction: the
-            // model's, less the held energy that the points the candidate kept in place gave up.
-            let model_reduction = model_reduction(
-                &workspace.core,
-                &workspace.backend,
-                camera_step,
-                step_factor,
-                assembly.point_model_reduction,
-                run.damping(),
-                point_damping_norm,
-            );
-            let predicted_reduction = model_reduction - held_energy;
-            let reduction = current_cost - candidate_cost;
-            let core = &workspace.core;
-            let step = TrialStep {
-                cost: current_cost,
-                reduction,
-                predicted_reduction,
-                gradient_reduction: 2.0 * assembly.point_model_reduction
-                    - core
-                        .gradient
-                        .iter()
-                        .zip(&core.step)
-                        .map(|(gradient, step)| gradient * step)
-                        .sum::<f64>()
-                    + held_gradient_step,
-                held_energy,
-            };
-            let is_target = stage_index == target_stage;
-            if run.accept_gain(reduction, model_reduction) {
-                poses.copy_from_slice(&workspace.core.candidate_poses);
-                points.copy_from_slice(&workspace.core.candidate_points);
-                if let Some(candidates) = &workspace.lenses {
-                    lenses.copy_from_slice(&candidates.candidates);
+                };
+                let candidate = evaluate_candidate(route.core, inputs, route.executor);
+                let Some(EvaluatedCandidate {
+                    point_damping_norm,
+                    held_energy,
+                    held_gradient_step,
+                    cost: candidate_cost,
+                }) = candidate
+                else {
+                    if let Some(deactivation) = deactivation.as_mut() {
+                        let SparseWorkspace {
+                            core,
+                            lenses: candidates,
+                            ..
+                        } = &mut *workspace;
+                        let candidate_lenses = candidates
+                            .as_ref()
+                            .map_or(&[][..], |lenses| lenses.candidates.as_slice());
+                        let inputs = CandidateInputs {
+                            current: context,
+                            candidate_model: source.model(candidate_lenses),
+                            damping: run.damping(),
+                            fixed_points: fixed.points,
+                            priors,
+                        };
+                        visit_vetoing_points(core, &inputs, |point, layout, scratch| {
+                            deactivation.offer(point, context, fixed, priors, layout, scratch);
+                        });
+                        let state = StateView {
+                            poses,
+                            points,
+                            lenses,
+                        };
+                        if deactivation.deactivate_selected(model, &mut inactive, state) {
+                            deactivation.vetoed = true;
+                            continue;
+                        }
+                    }
+                    run.reject_failure(StepRejection::Candidate);
+                    continue;
+                };
+                // The gain ratio reads the model's reduction for the step it solved, every point
+                // at its conditional step, so a step that holds points raises the damping until
+                // they can move; the applied step's own ratio would lower it. The stop tests read
+                // the applied step's reduction: the model's, less the held energy.
+                let model_reduction = model_reduction(
+                    &workspace.core,
+                    &workspace.backend,
+                    camera_step,
+                    step_factor,
+                    assembly.point_model_reduction,
+                    run.damping(),
+                    point_damping_norm,
+                );
+                let predicted_reduction = model_reduction - held_energy;
+                let reduction = current_cost - candidate_cost;
+                if let Some(deactivation) = deactivation.as_mut()
+                    && !run.would_accept(reduction, model_reduction)
+                {
+                    let inputs = CandidateInputs {
+                        current: context,
+                        candidate_model: model,
+                        damping: run.damping(),
+                        fixed_points: fixed.points,
+                        priors,
+                    };
+                    visit_held_points(&mut workspace.core, &inputs, |point, layout, scratch| {
+                        deactivation.offer(point, context, fixed, priors, layout, scratch);
+                    });
+                    let state = StateView {
+                        poses,
+                        points,
+                        lenses,
+                    };
+                    if deactivation.deactivate_selected(model, &mut inactive, state) {
+                        continue;
+                    }
                 }
-                // A failed retained attempt described the previous state. Once any step is
-                // accepted, the next iteration attempts retained Schur on the new state,
-                // whatever its damping, instead of pinning every later iteration of the stage
-                // to a direct step.
-                failed_retained_lambda = None;
-                run.record_accepted(relative_step(step, cost_floor), is_target);
-                let candidate_convergence = is_target
-                    .then(|| tolerances.accepted_step_converged(step, cost_floor))
-                    .flatten();
-                if is_target {
-                    let converged = match camera_step {
+                let core = &workspace.core;
+                let step = TrialStep {
+                    cost: current_cost,
+                    reduction,
+                    predicted_reduction,
+                    gradient_reduction: 2.0 * assembly.point_model_reduction
+                        - core
+                            .gradient
+                            .iter()
+                            .zip(&core.step)
+                            .map(|(gradient, step)| gradient * step)
+                            .sum::<f64>()
+                        + held_gradient_step,
+                    held_energy,
+                };
+                let is_target = stage_index == target_stage;
+                if run.accept_gain(reduction, model_reduction) {
+                    poses.copy_from_slice(&workspace.core.candidate_poses);
+                    points.copy_from_slice(&workspace.core.candidate_points);
+                    if let Some(candidates) = &workspace.lenses {
+                        lenses.copy_from_slice(&candidates.candidates);
+                    }
+                    // A failed retained attempt described the previous state: the next iteration
+                    // attempts retained Schur on the new state, whatever its damping.
+                    failed_retained_lambda = None;
+                    run.record_accepted(relative_step(step, cost_floor), is_target);
+                    if is_target {
+                        final_stage_cost = Some(candidate_cost);
+                    }
+                    let candidate_convergence = is_target
+                        .then(|| tolerances.accepted_step_converged(step, cost_floor))
+                        .flatten();
+                    if is_target {
+                        let converged = match camera_step {
+                            CameraStep::Iterative(result)
+                                if candidate_convergence.is_some()
+                                    && result.relative_residual
+                                        > iterative_convergence_tolerance =>
+                            {
+                                confirm_iterative_convergence = true;
+                                run.certify_convergence(None)
+                            }
+                            CameraStep::Iterative(_)
+                            | CameraStep::Direct
+                            | CameraStep::DirectFallback(_) => {
+                                confirm_iterative_convergence = false;
+                                run.certify_convergence(candidate_convergence)
+                            }
+                        };
+                        if converged {
+                            if let CameraStep::Iterative(result) = camera_step {
+                                convergence_confirmation_relative_residual =
+                                    Some(result.relative_residual);
+                            }
+                            break 'optimization;
+                        }
+                    }
+                } else if is_target
+                    && let Some(convergence) = tolerances.rejected_step_converged(step, cost_floor)
+                {
+                    // A step lost in the rounding of the cost ends the solve at the current state,
+                    // once an iterative step was solved to the confirmation tolerance.
+                    match camera_step {
                         CameraStep::Iterative(result)
-                            if candidate_convergence.is_some()
-                                && result.relative_residual > iterative_convergence_tolerance =>
+                            if result.relative_residual > iterative_convergence_tolerance =>
                         {
                             confirm_iterative_convergence = true;
-                            run.certify_convergence(None)
                         }
                         CameraStep::Iterative(_)
                         | CameraStep::Direct
                         | CameraStep::DirectFallback(_) => {
-                            confirm_iterative_convergence = false;
-                            run.certify_convergence(candidate_convergence)
+                            run.certify_convergence(Some(convergence));
+                            if let CameraStep::Iterative(result) = camera_step {
+                                convergence_confirmation_relative_residual =
+                                    Some(result.relative_residual);
+                            }
+                            break 'optimization;
                         }
-                    };
-                    if converged {
-                        if let CameraStep::Iterative(result) = camera_step {
-                            convergence_confirmation_relative_residual =
-                                Some(result.relative_residual);
-                        }
-                        break 'optimization;
-                    }
-                }
-            } else if is_target
-                && let Some(convergence) = tolerances.rejected_step_converged(step, cost_floor)
-            {
-                // A step lost in the rounding of the cost ends the solve at the current state,
-                // once an iterative step was solved to the confirmation tolerance.
-                match camera_step {
-                    CameraStep::Iterative(result)
-                        if result.relative_residual > iterative_convergence_tolerance =>
-                    {
-                        confirm_iterative_convergence = true;
-                    }
-                    CameraStep::Iterative(_)
-                    | CameraStep::Direct
-                    | CameraStep::DirectFallback(_) => {
-                        run.certify_convergence(Some(convergence));
-                        if let CameraStep::Iterative(result) = camera_step {
-                            convergence_confirmation_relative_residual =
-                                Some(result.relative_residual);
-                        }
-                        break 'optimization;
                     }
                 }
             }
+        }
+        // The deactivated points that reach their conditional minimum at the final cameras and
+        // are not weak there come back for one warm round of the final stage, which takes no
+        // point out.
+        if reactivated {
+            break 'rounds;
+        }
+        let Some(deactivation) = deactivation.as_mut() else {
+            break 'rounds;
+        };
+        if !deactivation.reactivates || deactivation.deactivated().is_empty() {
+            break 'rounds;
+        }
+        let SparseWorkspaceCore {
+            signature,
+            layout,
+            cross,
+            active_parameters,
+            parameter_marks,
+            ..
+        } = &mut workspace.core;
+        let came_back = deactivation.reactivate(
+            source.model(lenses),
+            poses,
+            points,
+            GaugeState::new(gauge, poses)
+                .with_scene_length(scene_length)
+                .with_baseline(rho0),
+            schedule[target_stage].loss,
+            noise,
+            layout.variable_layout(signature),
+            PointStepScratch {
+                cross,
+                active_parameters,
+                parameter_marks,
+            },
+            &mut inactive,
+        );
+        if !came_back {
+            break 'rounds;
+        }
+        // The warm round takes the iterations the schedule left, but at least
+        // `quarantine::RESOLVE_ITERATIONS`, the budget of the native adjuster's warm-started
+        // re-solve: after a schedule that used its whole budget the points that came back still
+        // need iterations with the cameras, so one solve runs at most `max_iterations + 8`. Its
+        // outcome decides the status: the convergence the schedule certified is withdrawn, and a
+        // warm round that does not converge ends the solve with MaxIterations (Stalled if the
+        // final stage never accepted a step).
+        reactivated = true;
+        run.certify_convergence(None);
+        convergence_confirmation_relative_residual = None;
+        round_schedule = schedule.map(|stage| Stage {
+            max_iterations: 0,
+            ..stage
+        });
+        round_schedule[target_stage].max_iterations = options
+            .max_iterations
+            .saturating_sub(run.iterations())
+            .max(crate::quarantine::RESOLVE_ITERATIONS.min(options.max_iterations));
+    }
+
+    // A solve with a copy of its input returns the state it ended at only when that state costs
+    // no more than the input in its loss, over the points it keeps, and, when a point left its
+    // objective, no more than the iterate before the first deactivation of the final stage.
+    // Otherwise it returns that iterate when it costs no more than the input, every point back
+    // in its objective but those that left during the warm-up, and the input otherwise, every
+    // point back; such a solve did not converge.
+    if keeps_input && let Some(input) = workspace.core.input.as_ref() {
+        let end = StateView {
+            poses,
+            points,
+            lenses,
+        };
+        let returned = match deactivation.as_ref() {
+            Some(deactivation) if deactivation.left() => deactivation.returned(
+                source,
+                end,
+                input.view(),
+                &inactive,
+                options.loss,
+                noise,
+                priors,
+            ),
+            // With every point in the objective throughout, a solve without a warm-up descended
+            // from its input in its own loss: its end costs no more.
+            _ if !warm_up => Returned::End,
+            // After a warm-up, the end costs what the final stage last scored it, and the input
+            // what the solve scored before its first iteration, both over every point.
+            _ => {
+                let cost = |state| objective(source, state, |_| true, options.loss, noise, priors);
+                let end_cost = final_stage_cost.unwrap_or_else(|| cost(end));
+                let input_cost =
+                    initial_metrics.map_or_else(|| cost(input.view()), |(cost, _)| cost);
+                if end_cost <= input_cost {
+                    Returned::End
+                } else {
+                    Returned::Input
+                }
+            }
+        };
+        match (returned, deactivation.as_mut()) {
+            (Returned::End, _) => {}
+            (Returned::Before, Some(deactivation)) => {
+                deactivation.restore_before(poses, points, lenses, &mut inactive)
+            }
+            (Returned::Before | Returned::Input, deactivation) => {
+                // `Before` names a copy that only point deactivation takes.
+                let input = input.view();
+                poses.copy_from_slice(input.poses);
+                points.copy_from_slice(input.points);
+                lenses.copy_from_slice(input.lenses);
+                if let Some(deactivation) = deactivation {
+                    deactivation.bring_back_all(&mut inactive);
+                }
+            }
+        }
+        if !matches!(returned, Returned::End) {
+            run.certify_convergence(None);
+            convergence_confirmation_relative_residual = None;
         }
     }
 
@@ -529,7 +788,7 @@ fn refine_in_place(
     let final_gauge = GaugeState::new(gauge, poses).with_baseline(rho0);
     // Exact diagnostics use a fresh f64 assembly, whatever precision the retained steps used, so
     // a rounded cross-row cache cannot add curvature to a null direction and certify its rank.
-    let final_assembly = assemble_sparse(
+    let final_assembly = assemble_sparse_without(
         model,
         poses,
         points,
@@ -540,6 +799,7 @@ fn refine_in_place(
         !workspace.core.exact_camera_rank_diagnostics,
         fixed,
         priors,
+        &inactive,
         workspace,
     );
     // The final assembly is the last to read the retained rows: a single-use workspace frees them
@@ -563,6 +823,10 @@ fn refine_in_place(
         if workspace.core.single_use
             && let Err(error) = workspace.core.ensure_factor_storage()
         {
+            workspace.core.deactivation = deactivation.map(|mut deactivation| {
+                deactivation.inactive = inactive;
+                deactivation
+            });
             return Err(error);
         }
         certify_camera_rank(&mut workspace.core, poses, expected_gauge_nullity)
@@ -604,6 +868,7 @@ fn refine_in_place(
                 points,
                 fixed,
                 priors,
+                inactive_points: &inactive,
             },
             schur::LinearizationPolicy {
                 gauge: final_gauge,
@@ -624,6 +889,11 @@ fn refine_in_place(
     #[cfg(not(feature = "parallel"))]
     let noninvertible_measurement_count = model.noninvertible_measurement_count();
     let (initial_cost, initial_rmse) = initial_metrics.unwrap_or((f64::INFINITY, f64::INFINITY));
+
+    if let Some(mut deactivation) = deactivation {
+        deactivation.inactive = inactive;
+        workspace.core.deactivation = Some(deactivation);
+    }
 
     Ok(SparseBundleAdjustmentReport {
         loss: options.loss,

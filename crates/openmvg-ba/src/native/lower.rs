@@ -41,23 +41,23 @@ pub(super) struct Lowered<O = PixelObservation> {
     pub(super) fixed_poses: Vec<bool>,
     pub(super) fixed_points: Vec<bool>,
     pub(super) gauge: ScaleGauge,
-    /// Whether the poses and the fixed points that no observation sees entered as placeholders,
-    /// which nothing reads and the raise leaves at their input values.
-    pub(super) placeholders: bool,
     /// Fixed intrinsics: one camera per lowered camera, or one per used intrinsic block when
     /// `observation_intrinsics` selects one per observation.
     pub(super) cameras: Vec<Camera>,
     pub(super) observation_intrinsics: Vec<usize>,
-    /// Free intrinsics: one radial camera per intrinsic block, the block of each lowered camera,
-    /// and each block's fixed flag and free `(log f, k1, k2)` prefix.
+    /// Free intrinsics: the problem index of each lowered intrinsic block, the blocks some
+    /// observation uses in problem order; one radial camera per lowered block, the lowered block of
+    /// each lowered camera, and each lowered block's fixed flag and free `(log f, k1, k2)` prefix.
+    /// A block no observation uses stays out of the tables and keeps its input values.
+    pub(super) intrinsic_source_order: Vec<usize>,
     pub(super) intrinsics: Vec<RadialCamera>,
     pub(super) camera_to_intrinsic: Vec<usize>,
     pub(super) fixed_intrinsics: Vec<bool>,
     pub(super) intrinsic_dimensions: Vec<usize>,
-    /// The fixed lens of each intrinsic block, or empty when every block is radial: `Some` for a
-    /// fixed block the radial model cannot represent (a fisheye or spherical camera, or a pinhole
-    /// or Brown-Conrady camera with unequal focal lengths, `k3` or tangential distortion), whose
-    /// radial entry is then a placeholder and whose observations stay raw pixels.
+    /// The fixed lens of each lowered intrinsic block, or empty when every block is radial: `Some`
+    /// for a fixed block the radial model cannot represent (a fisheye or spherical camera, or a
+    /// pinhole or Brown-Conrady camera with unequal focal lengths, `k3` or tangential distortion),
+    /// whose radial entry is then a placeholder and whose observations stay raw pixels.
     pub(super) fixed_lenses: Vec<Option<Camera>>,
 }
 
@@ -65,15 +65,13 @@ impl<O> Lowered<O> {
     /// Lower `problem` into the frame and camera order of `plan`. `observation` lowers one
     /// observation, given the lowered index of its camera. The calibration tables start empty.
     ///
-    /// With `placeholders`, the poses and the fixed points that no observation sees enter as
-    /// placeholders. Self-calibration lowers them like the others, because its kernel reads them:
-    /// a fixed pose's translation and a fixed point enter its expected gauge nullity, and an
-    /// unobserved free pose stays in the solve, which only the iterative solver accepts, and is
-    /// raised back with what its mask holds.
+    /// The poses and the fixed points that no observation sees enter as placeholders, which
+    /// nothing reads: the kernels take their gauge from the plan's masks, not from the fixed
+    /// blocks, and the raise leaves every pose no observation sees, and every fixed point, at its
+    /// input.
     pub(super) fn try_new(
         problem: &BundleProblem,
         plan: CalibratedGaugePlan,
-        placeholders: bool,
         observation: impl Fn(&BundleObservation, usize) -> Result<O, SolveError>,
     ) -> Result<Self, SolveError> {
         let rebase = WorldRebase::try_new(problem.poses()[plan.anchor].pose(), plan.scale)?;
@@ -88,7 +86,7 @@ impl<O> Lowered<O> {
         let poses = camera_source_order
             .iter()
             .map(|&source| {
-                if placeholders && !observed[source] {
+                if !observed[source] {
                     // Inactive poses are copied on output and never enter the native objective.
                     Ok(RelativePose::new(
                         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -108,7 +106,7 @@ impl<O> Lowered<O> {
             .iter()
             .zip(&observed_points)
             .map(|(block, &observed)| {
-                if placeholders && block.is_fixed() && !observed {
+                if block.is_fixed() && !observed {
                     // Survey inventory outside the objective needs no coordinate conversion.
                     Ok([0.0; 3])
                 } else {
@@ -158,9 +156,9 @@ impl<O> Lowered<O> {
                 ScaleGauge::Free => ScaleGauge::Free,
             },
             camera_source_order,
-            placeholders,
             cameras: Vec::new(),
             observation_intrinsics: Vec::new(),
+            intrinsic_source_order: Vec::new(),
             intrinsics: Vec::new(),
             camera_to_intrinsic: Vec::new(),
             fixed_intrinsics: Vec::new(),
@@ -180,6 +178,23 @@ impl<O> Lowered<O> {
             CameraPoseVariables::TranslationOnly
         } else {
             CameraPoseVariables::RotationAndTranslation
+        }
+    }
+
+    /// The lowered index of the problem's intrinsic block `source`, or `None` for a block outside
+    /// the free-intrinsic tables: one no observation uses, or any block of a solve that refines
+    /// none.
+    pub(super) fn intrinsic_group(&self, source: usize) -> Option<usize> {
+        self.intrinsic_source_order.binary_search(&source).ok()
+    }
+
+    /// Hold the problem's intrinsic blocks `sources` at their values; a block outside the tables
+    /// keeps its input values already.
+    pub(super) fn hold_intrinsics(&mut self, sources: &[usize]) {
+        for &source in sources {
+            if let Some(group) = self.intrinsic_group(source) {
+                self.fixed_intrinsics[group] = true;
+            }
         }
     }
 

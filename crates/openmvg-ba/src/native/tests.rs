@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::gauge::{calibrated_gauge_plan, gauge_plan};
+use super::gauge::calibrated_gauge_plan;
 use super::lower::Lowered;
 use super::reporting::certified_observability;
 use super::*;
@@ -271,6 +271,35 @@ fn rotation_difference(left: &WorldToCameraPose, right: &WorldToCameraPose) -> f
     (left.rotation().matrix() - right.rotation().matrix()).norm() / std::f64::consts::SQRT_2
 }
 
+/// The state one round of `problem` that holds no group reaches, as a solution of `problem`: a
+/// point the solve took out of its objective keeps its input position.
+fn solve_once(problem: &BundleProblem, config: SolveConfig) -> Result<Solution, SolveError> {
+    match solve_round(problem, config, &[], None)? {
+        Round::Certified(solution, None, _) => Ok(solution),
+        Round::Certified(solution, Some(deactivated), _) => {
+            let mut points: Vec<_> = problem
+                .points()
+                .iter()
+                .map(|point| *point.position())
+                .collect();
+            for (restricted, &point) in deactivated.kept.iter().enumerate() {
+                points[point] = solution.points()[restricted];
+            }
+            Solution::try_new(
+                problem,
+                solution.poses().to_vec(),
+                solution.intrinsics().to_vec(),
+                points,
+                solution.report().clone(),
+            )
+            .map_err(|error| SolveError::Internal(error.to_string()))
+        }
+        Round::HoldGroups(groups, _) => {
+            Err(SolveError::Internal(format!("holds groups {groups:?}")))
+        }
+    }
+}
+
 fn solve_stress_fixture(problem: &BundleProblem) -> Solution {
     let config = SolveConfig::default();
     let solution = NativeBundleAdjuster::new()
@@ -308,7 +337,7 @@ fn unobserved_camera_never_sets_the_scale_gauge_and_does_not_move() {
     .build()
     .unwrap();
 
-    let plan = gauge_plan(&problem).unwrap();
+    let plan = calibrated_gauge_plan(&problem).unwrap();
     assert_eq!(plan.anchor, 0);
     assert!(matches!(plan.native, ScaleGauge::FixedBaseline { camera } if camera != 3));
     let lowered = Lowered::try_calibrated(&problem).unwrap();
@@ -443,6 +472,24 @@ fn points_seen_once_or_never_are_quarantined_instead_of_failing_the_solve() {
     ));
 }
 
+/// `base` under `gauge`, plus a point at `far` that poses 0 and 1 see through intrinsic 0.
+fn with_a_far_point(base: &BundleProblem, far: Point3<f64>, gauge: Gauge) -> BundleProblem {
+    let mut points = base.points().to_vec();
+    points.push(BundlePoint::try_new(far).unwrap());
+    let mut observations = base.observations().to_vec();
+    for pose in [0, 1] {
+        let seen = base.poses()[pose].pose().project_to_camera(&far);
+        let camera = base.intrinsics()[0].intrinsics().camera();
+        let pixel = CameraModel::project(camera, &seen.coords).unwrap();
+        observations.push(BundleObservation::try_new(pose, 0, points.len() - 1, pixel).unwrap());
+    }
+    let poses = base.poses().to_vec();
+    BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
+        .with_gauge(gauge)
+        .build()
+        .unwrap()
+}
+
 /// The translated fixture plus a point 16 000 baselines away, weak at the end of any solve, with
 /// the fixture's metric baseline or a free gauge.
 fn fixture_with_a_weak_far_point(free_gauge: bool) -> BundleProblem {
@@ -452,35 +499,12 @@ fn fixture_with_a_weak_far_point(free_gauge: bool) -> BundleProblem {
         0,
         false,
     );
-    let camera = Camera::try_pinhole(700.0, 700.0, 320.0, 240.0).unwrap();
-    let far = Point3::new(0.3, -0.1, 1.6e4);
-    let mut points = base.points().to_vec();
-    points.push(BundlePoint::try_new(far).unwrap());
-    let mut observations = base.observations().to_vec();
-    for camera_index in [0, 1] {
-        let pixel = CameraModel::project(
-            &camera,
-            &base.poses()[camera_index]
-                .pose()
-                .project_to_camera(&far)
-                .coords,
-        )
-        .unwrap();
-        observations
-            .push(BundleObservation::try_new(camera_index, 0, points.len() - 1, pixel).unwrap());
-    }
-    let builder = BundleProblem::builder(
-        base.poses().to_vec(),
-        base.intrinsics().to_vec(),
-        points,
-        observations,
-    );
-    let builder = if free_gauge {
-        builder.with_gauge(Gauge::Free)
+    let gauge = if free_gauge {
+        Gauge::Free
     } else {
-        builder.with_gauge(base.gauge())
+        base.gauge()
     };
-    builder.build().unwrap()
+    with_a_far_point(&base, Point3::new(0.3, -0.1, 1.6e4), gauge)
 }
 
 #[test]
@@ -496,10 +520,13 @@ fn a_failed_certificate_is_repaired_by_resolving_without_the_weak_points() {
     // The first solve claims a rank deficiency caused by weak points; the repair must then
     // resolve a problem that no longer contains the far point.
     let calls = std::cell::RefCell::new(Vec::new());
-    let solve_stub = |candidate: &BundleProblem, config: SolveConfig| {
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
         calls.borrow_mut().push(candidate.points().len());
         if calls.borrow().len() > 1 {
-            return solve_once(candidate, config);
+            return solve_round(candidate, config, held, earlier);
         }
         let diagnostics = crate::SolveDiagnostics::new(
             2,
@@ -538,7 +565,7 @@ fn a_failed_certificate_is_repaired_by_resolving_without_the_weak_points() {
                 .collect(),
             report,
         )
-        .map(|solution| (solution, false))
+        .map(|solution| Round::Certified(solution, None, false))
         .map_err(|error| SolveError::Internal(error.to_string()))
     };
     let solution = solve_with_quarantine(&problem, config, &solve_stub)
@@ -582,20 +609,24 @@ fn a_failed_certificate_is_repaired_by_resolving_without_the_weak_points() {
     assert_eq!(solution.audit_for_commit(&problem, &config), Ok(()));
 }
 
-/// The native solution of `problem`, reported as converged and full rank but with one candidate
-/// step that a point rejected.
-fn solution_held_back_by_a_veto(problem: &BundleProblem) -> Result<(Solution, bool), SolveError> {
-    let (solved, _) = solve_once(problem, SolveConfig::default())?;
+/// The native solution of `problem`, reported as converged and full rank but with
+/// `weak_points` weak points left and `vetoes` candidate steps that a point rejected.
+fn solution_reported_with(
+    problem: &BundleProblem,
+    weak_points: usize,
+    vetoes: usize,
+) -> Result<Solution, SolveError> {
+    let solved = solve_once(problem, SolveConfig::default())?;
     let diagnostics = crate::SolveDiagnostics::new(
         2,
         1,
         crate::StationarityAudit::try_from_fresh_zero_damping(0.0).unwrap(),
         Observability::FullRank,
-        0,
+        weak_points,
         0,
     )
     .with_step_rejections(crate::StepRejections {
-        candidate: 1,
+        candidate: vetoes,
         ..Default::default()
     });
     let report = crate::SolveReport::try_new(
@@ -615,8 +646,13 @@ fn solution_held_back_by_a_veto(problem: &BundleProblem) -> Result<(Solution, bo
         solved.points().to_vec(),
         report,
     )
-    .map(|solution| (solution, true))
     .map_err(|error| SolveError::Internal(error.to_string()))
+}
+
+/// The native solution of `problem`, reported as converged and full rank but held back by one
+/// candidate step that a point rejected.
+fn solution_held_back_by_a_veto(problem: &BundleProblem) -> Result<Round, SolveError> {
+    solution_reported_with(problem, 0, 1).map(|solution| Round::Certified(solution, None, true))
 }
 
 #[test]
@@ -624,12 +660,15 @@ fn a_solve_held_back_by_a_veto_is_solved_again_with_the_full_budget() {
     let problem = fixture_with_a_weak_far_point(true);
     let config = SolveConfig::default();
     let calls = std::cell::RefCell::new(Vec::new());
-    let solve_stub = |candidate: &BundleProblem, config: SolveConfig| {
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
         calls
             .borrow_mut()
             .push((candidate.points().len(), config.max_iterations()));
         if calls.borrow().len() > 1 {
-            return solve_once(candidate, config);
+            return solve_round(candidate, config, held, earlier);
         }
         solution_held_back_by_a_veto(candidate)
     };
@@ -648,12 +687,89 @@ fn a_solve_held_back_by_a_veto_is_solved_again_with_the_full_budget() {
 }
 
 #[test]
+fn a_veto_of_an_earlier_pass_leaves_the_re_solve_short() {
+    // The report counts a rejected candidate, from a pass before the one that produced the
+    // state, which rejected none: the re-solve after the quarantine keeps the short budget.
+    let problem = fixture_with_a_weak_far_point(true);
+    let config = SolveConfig::default();
+    let calls = std::cell::RefCell::new(Vec::new());
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
+        calls
+            .borrow_mut()
+            .push((candidate.points().len(), config.max_iterations()));
+        if calls.borrow().len() > 1 {
+            return solve_round(candidate, config, held, earlier);
+        }
+        solution_reported_with(candidate, 1, 1)
+            .map(|solution| Round::Certified(solution, None, false))
+    };
+
+    solve_with_quarantine(&problem, config, &solve_stub).unwrap();
+
+    let points = problem.points().len();
+    let short = config
+        .max_iterations()
+        .min(crate::quarantine::RESOLVE_ITERATIONS);
+    assert!(short < config.max_iterations());
+    assert_eq!(
+        *calls.borrow(),
+        [(points, config.max_iterations()), (points - 1, short)]
+    );
+}
+
+#[test]
+fn a_veto_the_solve_absorbed_gives_the_re_solve_the_full_budget() {
+    // The solve took a vetoing point out of its objective instead of rejecting the step, so its
+    // report counts no rejected candidate and passes its own certificate, but the far point stays
+    // weak. The absorbed veto still triggers the re-solve without it, with the full budget; without
+    // the veto the solve is kept, with the point it took out quarantined.
+    let problem = fixture_with_a_weak_far_point(true);
+    let far = problem.points().len() - 1;
+    let config = SolveConfig::default();
+    for vetoed in [true, false] {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let solve_stub = |candidate: &BundleProblem,
+                          config: SolveConfig,
+                          held: &[usize],
+                          earlier: Option<&SparseBundleAdjustmentReport>| {
+            calls
+                .borrow_mut()
+                .push((candidate.points().len(), config.max_iterations()));
+            if calls.borrow().len() > 1 {
+                return solve_round(candidate, config, held, earlier);
+            }
+            let solution = solution_reported_with(candidate, 0, 0)?;
+            let (solution, deactivated) = without_deactivated(candidate, solution, &[0])?;
+            Ok(certified_round(solution, deactivated, vetoed))
+        };
+
+        let solution = solve_with_quarantine(&problem, config, &solve_stub).unwrap();
+
+        let points = problem.points().len();
+        let full = config.max_iterations();
+        if vetoed {
+            assert_eq!(*calls.borrow(), [(points, full), (points - 2, full)]);
+            assert_eq!(solution.quarantined_points(), [0, far]);
+        } else {
+            assert_eq!(*calls.borrow(), [(points, full)]);
+            assert_eq!(solution.quarantined_points(), [0]);
+        }
+    }
+}
+
+#[test]
 fn a_veto_does_not_hold_out_points_when_the_physical_scale_changes() {
     // The fixture's metric baseline differs from its seed, which holding out points cannot
     // honor: a vetoed solve is then kept as it is.
     let problem = fixture_with_a_weak_far_point(false);
     let calls = std::cell::Cell::new(0);
-    let solve_stub = |candidate: &BundleProblem, _: SolveConfig| {
+    let solve_stub = |candidate: &BundleProblem,
+                      _: SolveConfig,
+                      _: &[usize],
+                      _: Option<&SparseBundleAdjustmentReport>| {
         calls.set(calls.get() + 1);
         solution_held_back_by_a_veto(candidate)
     };
@@ -662,6 +778,115 @@ fn a_veto_does_not_hold_out_points_when_the_physical_scale_changes() {
 
     assert!(solution.is_ok());
     assert_eq!(calls.get(), 1);
+}
+
+/// The cost of `problem`'s observations of every point but `skipped`, at its input, or at
+/// `solution` when given.
+fn cost_without(problem: &BundleProblem, skipped: usize, solution: Option<&Solution>) -> f64 {
+    problem
+        .observations()
+        .iter()
+        .filter(|observation| observation.point() != skipped)
+        .map(|observation| {
+            let (pose, intrinsics, point) = match solution {
+                Some(solution) => (
+                    solution.poses()[observation.pose()].clone(),
+                    solution.intrinsics()[observation.intrinsic()].clone(),
+                    solution.points()[observation.point()],
+                ),
+                None => (
+                    problem.poses()[observation.pose()].pose().clone(),
+                    problem.intrinsics()[observation.intrinsic()]
+                        .intrinsics()
+                        .clone(),
+                    *problem.points()[observation.point()].position(),
+                ),
+            };
+            let camera_point = pose.project_to_camera(&point);
+            let residual =
+                intrinsics.camera().project(&camera_point.coords).unwrap() - observation.pixel();
+            0.5 * residual.norm_squared()
+        })
+        .sum()
+}
+
+#[test]
+fn a_point_the_solve_took_out_of_its_objective_is_quarantined_at_its_input() {
+    // A solve that deactivated the far point leaves it wherever it was when it left, and reports
+    // costs without it. The round's solution must answer the problem without the point, with
+    // both objectives on its observations, and the lifted solution must hold it at its input.
+    let problem = fixture_with_a_weak_far_point(true);
+    let far = problem.points().len() - 1;
+    let config = SolveConfig::default();
+    let solved = solve_once(&problem, config).unwrap();
+    let mut points = solved.points().to_vec();
+    points[far] += Vector3::new(0.5, -0.25, 3.0);
+    let stale = Solution::try_new(
+        &problem,
+        solved.poses().to_vec(),
+        solved.intrinsics().to_vec(),
+        points,
+        solved.report().clone(),
+    )
+    .unwrap();
+
+    let (restricted, deactivated) = without_deactivated(&problem, stale, &[far]).unwrap();
+    let deactivated = deactivated.unwrap();
+
+    assert_eq!(deactivated.kept, (0..far).collect::<Vec<_>>());
+    assert_eq!(deactivated.problem.points().len(), far);
+    let report = restricted.report();
+    assert!((report.initial_objective() - cost_without(&problem, far, None)).abs() < 1e-10);
+    assert!((report.final_objective() - cost_without(&problem, far, Some(&solved))).abs() < 1e-10);
+    assert_eq!(
+        report.observation_count(),
+        Some(deactivated.problem.observations().len())
+    );
+
+    let round =
+        std::cell::RefCell::new(Some(Round::Certified(restricted, Some(deactivated), false)));
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
+        match round.borrow_mut().take() {
+            Some(first) => Ok(first),
+            None => solve_round(candidate, config, held, earlier),
+        }
+    };
+    let solution = solve_with_quarantine(&problem, config, &solve_stub).unwrap();
+
+    assert_eq!(solution.quarantined_points(), [far]);
+    assert_eq!(solution.points()[far], *problem.points()[far].position());
+    assert!(
+        (solution.report().initial_objective() - cost_without(&problem, far, None)).abs() < 1e-10
+    );
+    assert_eq!(solution.audit_for_commit(&problem, &config), Ok(()));
+}
+
+#[test]
+fn a_point_weak_by_the_public_rule_is_kept_when_the_solve_counts_none() {
+    // The far point's block can still be factored, so the solve counts no weak point and its
+    // certificate passes; `Solution::weak_points` finds it too poorly conditioned to trust, but
+    // the repair re-solves only when the solve's own certificate fails, so it keeps the point.
+    let problem = fixture_with_a_weak_far_point(true);
+    let calls = std::cell::Cell::new(0);
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
+        calls.set(calls.get() + 1);
+        if calls.get() > 1 {
+            return solve_round(candidate, config, held, earlier);
+        }
+        solution_reported_with(candidate, 0, 0)
+            .map(|solution| Round::Certified(solution, None, false))
+    };
+
+    let solution = solve_with_quarantine(&problem, SolveConfig::default(), &solve_stub).unwrap();
+
+    assert_eq!(calls.get(), 1);
+    assert!(solution.quarantined_points().is_empty());
 }
 
 #[test]
@@ -673,9 +898,12 @@ fn a_healthy_solve_is_not_resolved_or_quarantined() {
         false,
     );
     let calls = std::cell::Cell::new(0);
-    let counting = |candidate: &BundleProblem, config: SolveConfig| {
+    let counting = |candidate: &BundleProblem,
+                    config: SolveConfig,
+                    held: &[usize],
+                    earlier: Option<&SparseBundleAdjustmentReport>| {
         calls.set(calls.get() + 1);
-        solve_once(candidate, config)
+        solve_round(candidate, config, held, earlier)
     };
     let solution = solve_with_quarantine(&problem, SolveConfig::default(), &counting).unwrap();
     assert_eq!(calls.get(), 1);
@@ -903,6 +1131,24 @@ fn mixed_model_fixture(
     mixed_model_fixture_observing(truth, initial, variables, |_, _| true)
 }
 
+/// Pose `camera` of [`mixed_model_fixture`]'s arc, its rotation and center moved by
+/// `perturbation`: camera `c` sits at angle `-0.48 + 0.12 c` rad on the arc and looks at its
+/// center, along `-angle` from the z axis.
+fn mixed_fixture_pose(camera: usize, perturbation: f64) -> WorldToCameraPose {
+    let angle = -0.48 + 0.12 * camera as f64;
+    let rotation = Rotation3::from_euler_angles(
+        0.03 * ((camera % 3) as f64 - 1.0) + perturbation,
+        angle,
+        0.05 * ((camera % 2) as f64 - 0.5) - perturbation,
+    );
+    let center = Point3::new(
+        5.5 * angle.sin(),
+        0.2 * ((camera % 3) as f64 - 1.0),
+        5.5 - 5.5 * angle.cos(),
+    ) + Vector3::repeat(perturbation);
+    WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+}
+
 /// [`mixed_model_fixture`] keeping only the observations `observes(camera, pixel)` accepts.
 fn mixed_model_fixture_observing(
     truth: &[Camera; 3],
@@ -910,20 +1156,7 @@ fn mixed_model_fixture_observing(
     variables: [IntrinsicVariables; 3],
     observes: impl Fn(usize, &Point2<f64>) -> bool + Copy,
 ) -> BundleProblem {
-    let pose = |camera: usize, perturbation: f64| {
-        let angle = -0.48 + 0.12 * camera as f64;
-        let rotation = Rotation3::from_euler_angles(
-            0.03 * ((camera % 3) as f64 - 1.0) + perturbation,
-            angle,
-            0.05 * ((camera % 2) as f64 - 0.5) - perturbation,
-        );
-        let center = Point3::new(
-            5.5 * angle.sin(),
-            0.2 * ((camera % 3) as f64 - 1.0),
-            5.5 - 5.5 * angle.cos(),
-        ) + Vector3::repeat(perturbation);
-        WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
-    };
+    let pose = mixed_fixture_pose;
     let points = (0..270)
         .map(|index| {
             let jitter = index as f64;
@@ -1756,6 +1989,77 @@ fn a_waived_two_view_seed_group_moves_without_certification() {
     assert!(waived.report().final_rmse() < held.report().final_rmse());
 }
 
+#[test]
+fn a_waived_group_stays_waived_when_degenerate_points_are_set_aside() {
+    // A point seen by one camera only is set aside before the solve, which rebuilds the problem
+    // without it; the rebuilt intrinsic block must keep its waived certification and move. The
+    // gauge is free because the fixture's fixed baseline cannot change while points are held out,
+    // and the extra observation's pixel is arbitrary: the point is set aside before any residual.
+    let seed = distorted_seed_pair(
+        brown_conrady(756.0, RadialDistortion::K1(-0.12)),
+        SELF_CALIBRATE,
+    );
+    let mut points = seed.points().to_vec();
+    points.push(BundlePoint::try_new(Point3::new(0.1, 0.2, 5.0)).unwrap());
+    let mut observations = seed.observations().to_vec();
+    observations.push(
+        BundleObservation::try_new(0, 0, points.len() - 1, Point2::new(330.0, 250.0)).unwrap(),
+    );
+    let problem = BundleProblem::builder(
+        seed.poses().to_vec(),
+        seed.intrinsics().to_vec(),
+        points,
+        observations,
+    )
+    .with_gauge(crate::Gauge::Free)
+    .build()
+    .unwrap();
+    let problem = with_certifications(&problem, &[crate::IntrinsicCertification::Waived]);
+
+    let solution = solve_stress_fixture(&problem);
+
+    assert_eq!(solution.quarantined_points(), [problem.points().len() - 1]);
+    assert!(solution.report().unconstrained_intrinsics().is_empty());
+    assert_ne!(
+        solution.intrinsics()[0],
+        *problem.intrinsics()[0].intrinsics()
+    );
+}
+
+#[test]
+fn removing_points_keeps_every_other_setting_of_the_problem() {
+    let seed = distorted_seed_pair(
+        brown_conrady(756.0, RadialDistortion::K1(-0.12)),
+        SELF_CALIBRATE,
+    );
+    let mut points = seed.points().to_vec();
+    points[0] = points[0].with_fixed(true);
+    let problem = BundleProblem::builder(
+        seed.poses().to_vec(),
+        seed.intrinsics().to_vec(),
+        points,
+        seed.observations().to_vec(),
+    )
+    .with_robust_loss(crate::RobustLoss::Cauchy(crate::ResidualScale::Pixels(
+        openmvg_core::PixelThreshold::try_new(2.0).unwrap(),
+    )))
+    .with_gauge(crate::Gauge::Free)
+    .build()
+    .unwrap();
+    let problem = with_certifications(&problem, &[crate::IntrinsicCertification::Waived]);
+    let last = problem.points().len() - 1;
+
+    let (restricted, kept) = problem.without_points(None, &[last].into()).unwrap();
+
+    assert_eq!(restricted.poses(), problem.poses());
+    assert_eq!(restricted.intrinsics(), problem.intrinsics());
+    assert_eq!(restricted.points(), &problem.points()[..last]);
+    assert_eq!(kept, (0..last).collect::<Vec<_>>());
+    assert_eq!(restricted.residual_space(), problem.residual_space());
+    assert_eq!(restricted.robust_loss(), problem.robust_loss());
+    assert_eq!(restricted.gauge(), problem.gauge());
+}
+
 /// The true cameras of [`mixed_model_fixture`]'s groups, a pinhole, a K1 and a K1K2 lens, and
 /// starts 4% off in focal length, the K1 lens without distortion.
 fn mixed_cameras() -> ([Camera; 3], [Camera; 3]) {
@@ -1772,41 +2076,63 @@ fn mixed_cameras() -> ([Camera; 3], [Camera; 3]) {
     (truth, initial)
 }
 
-#[test]
-fn an_unobserved_camera_keeps_what_its_mask_holds_through_self_calibration() {
-    // The iterative solver carries a camera no observation sees through a self-calibrating
-    // solve: its round trip through the anchor frame must keep every component its mask holds.
-    let (truth, initial) = mixed_cameras();
-    let base = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+/// `problem` under `gauge` with one more pose, free where `mask` says, that no observation sees.
+fn with_an_unobserved_pose(
+    problem: &BundleProblem,
+    mask: PoseVariables,
+    gauge: Gauge,
+) -> BundleProblem {
     let unobserved = WorldToCameraPose::from_rotation_center(
         Rotation3::from_euler_angles(0.1, -0.2, 0.05),
         Point3::new(0.7, -0.3, -1.1),
     )
     .unwrap();
-    let config = SolveConfig::default().with_linear_solver(LinearSolver::Iterative);
-    for mask in [
-        PoseVariables::FIXED.with_rotation(true),
-        PoseVariables::FIXED.with_translation(true),
+    let mut poses = problem.poses().to_vec();
+    poses.push(BundlePose::new(unobserved, mask));
+    BundleProblem::builder(
+        poses,
+        problem.intrinsics().to_vec(),
+        problem.points().to_vec(),
+        problem.observations().to_vec(),
+    )
+    .with_residual_space(problem.residual_space())
+    .with_robust_loss(problem.robust_loss())
+    .with_gauge(gauge)
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn an_unobserved_camera_keeps_its_input_through_self_calibration() {
+    // A camera no observation sees is held at its input with every solver, whatever its mask
+    // frees, and reported as a solve with fixed intrinsics reports it: the direct solver, which
+    // `Auto` picks here, cannot factor a free block without information.
+    let (truth, initial) = mixed_cameras();
+    let base = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+    for solver in [
+        LinearSolver::Auto,
+        LinearSolver::Direct,
+        LinearSolver::Iterative,
     ] {
-        let mut poses = base.poses().to_vec();
-        poses.push(BundlePose::new(unobserved.clone(), mask));
-        let problem = BundleProblem::builder(
-            poses,
-            base.intrinsics().to_vec(),
-            base.points().to_vec(),
-            base.observations().to_vec(),
-        )
-        .with_gauge(Gauge::Free)
-        .build()
-        .unwrap();
-        let solution = NativeBundleAdjuster::new()
-            .solve(&problem, config)
-            .unwrap_or_else(|error| panic!("{mask:?}: {error:?}"));
-        let solved = &solution.poses()[9];
-        if mask.rotation() {
-            assert_eq!(solved.center(), unobserved.center());
-        } else {
-            assert_eq!(solved.rotation(), unobserved.rotation());
+        let config = SolveConfig::default().with_linear_solver(solver);
+        for mask in [
+            PoseVariables::FREE,
+            PoseVariables::FIXED.with_rotation(true),
+            PoseVariables::FIXED.with_translation(true),
+        ] {
+            // A fixed baseline would move a partly held pose when it rescales the scene.
+            let problem = with_an_unobserved_pose(&base, mask, Gauge::Free);
+
+            let solution = NativeBundleAdjuster::new()
+                .solve(&problem, config)
+                .unwrap_or_else(|error| panic!("{solver:?} {mask:?}: {error:?}"));
+
+            assert_eq!(solution.poses()[9], *problem.poses()[9].pose());
+            assert!(matches!(
+                solution.report().diagnostics().observability(),
+                Observability::RankDeficient
+            ));
+            assert_eq!(solution.report().rank_deficient_poses(), [9]);
         }
     }
 }
@@ -1885,10 +2211,20 @@ fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
     let second = super::self_calibration::pass_report(&problem, &[0, 2]);
     assert!(first.rejected_step_count > 0 && second.rejected_step_count > 0);
 
+    let config = SolveConfig::default();
     super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(true);
-    let solved = solve_once(&problem, SolveConfig::default());
+    let solved = solve_with_quarantine(&problem, config, &solve_round);
+    let first_round = solve_round(&problem, config, &[], None);
     super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(false);
-    let (solution, rejected_candidate) = solved.unwrap();
+    let solution = solved.unwrap();
+    let Ok(Round::HoldGroups(held, work)) = first_round else {
+        panic!("the first round holds the required groups");
+    };
+    let Ok(Round::Certified(_, _, rejected_candidate)) =
+        solve_round(&problem, config, &held, Some(&work))
+    else {
+        panic!("the second round certifies the waived group");
+    };
 
     let report = solution.report();
     let diagnostics = report.diagnostics();
@@ -1909,11 +2245,129 @@ fn the_report_counts_the_work_of_every_pass_that_holds_groups() {
         diagnostics.step_rejections(),
         first.step_rejections.plus(second.step_rejections)
     );
-    // The returned state, its objectives and whether it rejected a candidate are the second
-    // pass's.
+    // The returned state, its objectives and whether it rejected a candidate, which decides the
+    // budget of a round after it, are the second pass's.
     assert_eq!(report.initial_objective(), second.initial_cost);
     assert_eq!(report.final_objective(), second.final_cost);
     assert_eq!(rejected_candidate, second.step_rejections.candidate > 0);
+}
+
+#[test]
+fn a_round_after_a_hold_certifies_the_state_it_reaches() {
+    // A round that holds a group solves again from the input and reaches a new state: a required
+    // group that this state leaves uncertain is held too, whatever the round before certified.
+    use crate::IntrinsicCertification::{Required, Waived};
+    let (truth, initial) = mixed_cameras();
+    let problem = with_certifications(
+        &mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]),
+        &[Required, Waived, Required],
+    );
+    let calls = std::cell::Cell::new(0);
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
+        calls.set(calls.get() + 1);
+        match calls.get() {
+            // The first round holds group 0 alone, and the round after it cannot certify group 2.
+            1 => Ok(Round::HoldGroups(
+                vec![0],
+                super::self_calibration::pass_report(candidate, &[]),
+            )),
+            2 => {
+                super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(true);
+                let round = solve_round(candidate, config, held, earlier);
+                super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(false);
+                round
+            }
+            _ => solve_round(candidate, config, held, earlier),
+        }
+    };
+
+    let solution = solve_with_quarantine(&problem, SolveConfig::default(), &solve_stub).unwrap();
+
+    assert_eq!(calls.get(), 3);
+    assert_eq!(solution.report().unconstrained_intrinsics(), [0, 2]);
+    for group in [0, 2] {
+        assert_eq!(
+            solution.intrinsics()[group],
+            *problem.intrinsics()[group].intrinsics()
+        );
+    }
+    assert_ne!(
+        solution.intrinsics()[1],
+        *problem.intrinsics()[1].intrinsics()
+    );
+}
+
+#[test]
+fn a_weak_point_does_not_enter_the_certificate() {
+    // A point about 15 000 baselines away is weak by the public rule: the first round certifies
+    // the groups without it, so every group certifies as it does in the scene without that point.
+    // The solve passes its own certificate, so the repair keeps the point.
+    let (truth, initial) = mixed_cameras();
+    let base = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+    let center = Point3::new(0.0, 0.0, 5.5);
+    let far = center + 1.0e4 * (center - base.poses()[0].pose().center()).normalize();
+    let problem = with_a_far_point(&base, far, Gauge::Free);
+    let config = SolveConfig::default();
+    let Ok(Round::Certified(first, ..)) = solve_round(&problem, config, &[], None) else {
+        panic!("the first round certifies every group");
+    };
+    assert_eq!(first.weak_points(&problem), [problem.points().len() - 1]);
+
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+
+    assert!(solution.quarantined_points().is_empty());
+    assert!(solution.report().unconstrained_intrinsics().is_empty());
+    assert_eq!(solution.audit_for_commit(&problem, &config), Ok(()));
+}
+
+#[test]
+fn a_required_group_held_in_a_re_solve_comes_back_at_its_input() {
+    // The first solve certifies and refines every group but reports a weak point it cannot
+    // eliminate, so the quarantine solves again without the far point, which
+    // `Solution::weak_points` finds weak, starting from the first solution.
+    // That re-solve cannot certify the groups, so every required group must keep its input values
+    // (`IntrinsicCertification::Required`), not those the first solve refined. A natural trigger
+    // needs a group whose uncertainty sits at the certification bound, so the failed certificate
+    // is injected.
+    let (truth, initial) = mixed_cameras();
+    let base = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+    // About 15 000 baselines down the first camera's axis. A free gauge, since holding out
+    // points cannot keep the fixture's metric baseline.
+    let center = Point3::new(0.0, 0.0, 5.5);
+    let far = center + 1.0e4 * (center - base.poses()[0].pose().center()).normalize();
+    let problem = with_a_far_point(&base, far, Gauge::Free);
+    let calls = std::cell::Cell::new(0);
+    let solve_stub = |candidate: &BundleProblem,
+                      config: SolveConfig,
+                      held: &[usize],
+                      earlier: Option<&SparseBundleAdjustmentReport>| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            return solution_reported_with(candidate, 1, 0)
+                .map(|solution| Round::Certified(solution, None, false));
+        }
+        super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(true);
+        let round = solve_round(candidate, config, held, earlier);
+        super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(false);
+        round
+    };
+
+    let solution = solve_with_quarantine(&problem, SolveConfig::default(), &solve_stub).unwrap();
+
+    // The first round, the re-solve that holds every group, and the round that solves again with
+    // them held.
+    assert_eq!(calls.get(), 3);
+    assert_eq!(solution.quarantined_points(), [problem.points().len() - 1]);
+    assert_eq!(solution.report().unconstrained_intrinsics(), [0, 1, 2]);
+    for group in 0..3 {
+        assert_eq!(
+            solution.intrinsics()[group],
+            *problem.intrinsics()[group].intrinsics()
+        );
+    }
 }
 
 #[cfg(feature = "parallel")]
@@ -2143,9 +2597,11 @@ fn a_free_group_whose_refined_distortion_folds_inside_its_image_is_reported() {
         radial(650.0, -3.0, 0.0),
     ];
 
-    let free = super::self_calibration::invalid_refined_groups(&problem, &refined, &[false; 3]);
-    let fixed =
-        super::self_calibration::invalid_refined_groups(&problem, &refined, &[false, false, true]);
+    let invalid = |fixed| {
+        super::self_calibration::invalid_refined_groups(&problem, &[0, 1, 2], &refined, fixed)
+    };
+    let free = invalid(&[false; 3]);
+    let fixed = invalid(&[false, false, true]);
 
     assert_eq!(free, [2]);
     assert!(fixed.is_empty());
@@ -2175,6 +2631,261 @@ fn an_unconstrained_waived_group_is_not_held() {
     let solution = solve_stress_fixture(&problem);
 
     assert!(solution.report().unconstrained_intrinsics().is_empty());
+}
+
+/// `problem` with one more free intrinsic block, at index `at` and with `certification`, that no
+/// observation uses.
+fn with_an_unused_group(
+    problem: &BundleProblem,
+    at: usize,
+    certification: crate::IntrinsicCertification,
+) -> BundleProblem {
+    let mut intrinsics = problem.intrinsics().to_vec();
+    let camera = brown_conrady(810.0, RadialDistortion::K1(0.01));
+    let unused = BundleIntrinsic::try_new(
+        CameraIntrinsics::try_new(camera, 640, 480).unwrap(),
+        SELF_CALIBRATE,
+    )
+    .unwrap()
+    .with_certification(certification);
+    intrinsics.insert(at, unused);
+    let observations = problem
+        .observations()
+        .iter()
+        .map(|row| {
+            let intrinsic = row.intrinsic() + usize::from(row.intrinsic() >= at);
+            BundleObservation::try_new(row.pose(), intrinsic, row.point(), *row.pixel()).unwrap()
+        })
+        .collect();
+    BundleProblem::builder(
+        problem.poses().to_vec(),
+        intrinsics,
+        problem.points().to_vec(),
+        observations,
+    )
+    .with_residual_space(problem.residual_space())
+    .with_robust_loss(problem.robust_loss())
+    .with_gauge(problem.gauge())
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn a_free_group_no_observation_uses_keeps_its_input_and_the_rest_solves_alike() {
+    use crate::IntrinsicCertification::{Required, Waived};
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(749.0, RadialDistortion::K1(0.0)),
+        brown_conrady(676.0, RadialDistortion::K1K2(0.0, 0.0)),
+    ];
+    let problem = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+    let reference = solve_stress_fixture(&problem);
+    assert!(reference.report().unconstrained_intrinsics().is_empty());
+    // First, so that every observed group moves to another index, and last.
+    for at in [0, 3] {
+        for certification in [Required, Waived] {
+            let unused = with_an_unused_group(&problem, at, certification);
+
+            let solution = solve_stress_fixture(&unused);
+
+            // Held at its input and reported, like an unobserved pose.
+            assert_eq!(solution.report().unconstrained_intrinsics(), [at]);
+            assert_eq!(
+                solution.intrinsics()[at],
+                *unused.intrinsics()[at].intrinsics()
+            );
+            // The others solve as if the group did not exist, to the bit.
+            let mut others = solution.intrinsics().to_vec();
+            others.remove(at);
+            assert_eq!(others, reference.intrinsics());
+            assert_eq!(solution.poses(), reference.poses());
+            assert_eq!(solution.points(), reference.points());
+            assert_eq!(
+                solution.report().final_objective().to_bits(),
+                reference.report().final_objective().to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_required_group_whose_observations_all_leave_the_certificate_is_held() {
+    // Group 2's cameras see only the right of their images; without the points they see, which
+    // the repair certifies when they are weak, group 2 has no observation left to certify it.
+    use crate::IntrinsicCertification::{Required, Waived};
+    let (truth, initial) = mixed_cameras();
+    let problem =
+        mixed_model_fixture_observing(&truth, &initial, [SELF_CALIBRATE; 3], |camera, pixel| {
+            camera < 6 || pixel.x > 400.0
+        });
+    for (certifications, held) in [
+        ([Required; 3], vec![2]),
+        ([Required, Required, Waived], vec![]),
+    ] {
+        let problem = with_certifications(&problem, &certifications);
+        let seen_by_group_2: std::collections::BTreeSet<usize> = problem
+            .observations()
+            .iter()
+            .filter(|row| row.intrinsic() == 2)
+            .map(BundleObservation::point)
+            .collect();
+        let kept = problem.without_points(None, &seen_by_group_2).unwrap().0;
+        let lowered = Lowered::try_self_calibrating(&problem).unwrap();
+        let certified = Lowered::try_self_calibrating(&kept).unwrap();
+
+        assert_eq!(certified.intrinsic_source_order, [0, 1]);
+        assert_eq!(
+            super::self_calibration::groups_left_without_observations(
+                &problem, &lowered, &certified
+            ),
+            held
+        );
+    }
+}
+
+#[test]
+fn a_group_whose_only_camera_sees_nothing_keeps_its_input_with_every_solver() {
+    // A fourth camera and its group lost every observation: the camera is held at its input and
+    // named rank deficient, the group is held at its input and listed, and the other blocks
+    // solve to the bit as without them. The direct solver, which `Auto` picks here, cannot
+    // factor the camera's free block without information.
+    let (truth, initial) = mixed_cameras();
+    let problem = mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]);
+    let lost = with_an_unobserved_pose(
+        &with_an_unused_group(&problem, 3, crate::IntrinsicCertification::Required),
+        PoseVariables::FREE,
+        problem.gauge(),
+    );
+    for solver in [
+        LinearSolver::Auto,
+        LinearSolver::Direct,
+        LinearSolver::Iterative,
+    ] {
+        let config = SolveConfig::default().with_linear_solver(solver);
+        let reference = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+
+        let solution = NativeBundleAdjuster::new()
+            .solve(&lost, config)
+            .unwrap_or_else(|error| panic!("{solver:?}: {error:?}"));
+
+        assert_eq!(solution.report().unconstrained_intrinsics(), [3]);
+        assert_eq!(solution.intrinsics()[3], *lost.intrinsics()[3].intrinsics());
+        assert_eq!(solution.poses()[9], *lost.poses()[9].pose());
+        assert!(matches!(
+            solution.report().diagnostics().observability(),
+            Observability::RankDeficient
+        ));
+        assert_eq!(solution.report().rank_deficient_poses(), [9]);
+        assert_eq!(&solution.intrinsics()[..3], reference.intrinsics());
+        assert_eq!(&solution.poses()[..9], reference.poses());
+        assert_eq!(solution.points(), reference.points());
+        assert_eq!(
+            solution.report().final_objective().to_bits(),
+            reference.report().final_objective().to_bits()
+        );
+    }
+}
+
+/// [`mixed_model_fixture`] under a free gauge where group 2's cameras see only 15 points 3000
+/// units away, along their view, which group 1's cameras see too: about 1e-3 rad of parallax
+/// across the arc, far below what [`Solution::weak_points`] accepts.
+fn mixed_fixture_with_group_2_seeing_far_points(
+    truth: &[Camera; 3],
+    initial: &[Camera; 3],
+) -> BundleProblem {
+    let near =
+        mixed_model_fixture_observing(truth, initial, [SELF_CALIBRATE; 3], |camera, _| camera < 6);
+    let mut points = near.points().to_vec();
+    let mut observations = near.observations().to_vec();
+    for index in 0..30 {
+        let yaw = -0.30 - 0.04 * (index % 6) as f64;
+        let pitch = -0.2 + 0.08 * (index / 6) as f64;
+        let far = Point3::new(
+            3000.0 * yaw.sin() * pitch.cos(),
+            3000.0 * pitch.sin(),
+            3000.0 * yaw.cos() * pitch.cos(),
+        );
+        let point = points.len();
+        let seen: Vec<BundleObservation> = (3..9)
+            .filter_map(|camera| {
+                let pixel = CameraModel::project(
+                    &truth[camera / 3],
+                    &mixed_fixture_pose(camera, 0.0)
+                        .project_to_camera(&far)
+                        .coords,
+                )
+                .ok()?;
+                (pixel.x > 10.0 && pixel.x < 630.0 && pixel.y > 10.0 && pixel.y < 470.0)
+                    .then(|| BundleObservation::try_new(camera, camera / 3, point, pixel).unwrap())
+            })
+            .collect();
+        // Group 1 places each point; group 2 then sees nothing else.
+        if seen.iter().filter(|row| row.intrinsic() == 1).count() >= 2 {
+            points.push(BundlePoint::try_new(far + Vector3::new(0.3, -0.2, 0.5)).unwrap());
+            observations.extend(seen);
+        }
+    }
+    BundleProblem::builder(
+        near.poses().to_vec(),
+        near.intrinsics().to_vec(),
+        points,
+        observations,
+    )
+    .with_gauge(Gauge::Free)
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn a_required_group_whose_observations_all_sit_on_weak_points_is_held_with_every_solver() {
+    // Certification leaves the weak points out, so group 2 keeps no observation there and its
+    // cameras see nothing: the certificate holds those cameras at their input, since the direct
+    // solver, which `Auto` picks here, cannot factor their free blocks, and holds group 2.
+    let (truth, initial) = mixed_cameras();
+    let problem = mixed_fixture_with_group_2_seeing_far_points(&truth, &initial);
+    let far_points: std::collections::BTreeSet<usize> = problem
+        .observations()
+        .iter()
+        .filter(|row| row.intrinsic() == 2)
+        .map(BundleObservation::point)
+        .collect();
+    assert_eq!(far_points.len(), 15);
+    for solver in [
+        LinearSolver::Auto,
+        LinearSolver::Direct,
+        LinearSolver::Iterative,
+    ] {
+        let config = SolveConfig::default().with_linear_solver(solver);
+        // The first round certifies without the far points and holds group 2 alone.
+        assert!(
+            matches!(
+                solve_round(&problem, config, &[], None),
+                Ok(Round::HoldGroups(ref held, _)) if held == &[2]
+            ),
+            "{solver:?}"
+        );
+
+        let solution = NativeBundleAdjuster::new()
+            .solve(&problem, config)
+            .unwrap_or_else(|error| panic!("{solver:?}: {error:?}"));
+
+        assert_eq!(solution.report().unconstrained_intrinsics(), [2]);
+        assert_eq!(
+            solution.intrinsics()[2],
+            *problem.intrinsics()[2].intrinsics()
+        );
+        for group in [0, 1] {
+            assert_ne!(
+                solution.intrinsics()[group],
+                *problem.intrinsics()[group].intrinsics()
+            );
+        }
+    }
 }
 
 #[test]
@@ -2650,7 +3361,7 @@ fn a_round_off_baseline_change_does_not_refuse_a_solve_that_holds_out_points() {
 
     // The round-off a previous solve leaves in the baseline is not a physical scale change.
     let rounded = with_baseline(current * (1.0 + 1.0e-13));
-    assert_ne!(gauge_plan(&rounded).unwrap().scale, 1.0);
+    assert_ne!(calibrated_gauge_plan(&rounded).unwrap().scale, 1.0);
     let solution = NativeBundleAdjuster::new()
         .solve(&rounded, SolveConfig::default())
         .expect("a round-off baseline change must not refuse the solve");
@@ -2724,12 +3435,7 @@ fn a_center_within_the_scale_margin_of_the_anchor_sets_no_scale() {
     );
     let (free, fixed) = (PoseVariables::FREE, PoseVariables::FIXED);
     let rotation_only = PoseVariables::FIXED.with_rotation(true);
-    let natives = |problem: &BundleProblem| {
-        [
-            calibrated_gauge_plan(problem).unwrap().native,
-            gauge_plan(problem).unwrap().native,
-        ]
-    };
+    let native = |problem: &BundleProblem| calibrated_gauge_plan(problem).unwrap().native;
     // Place the near center or control of `build` at each distance from the anchor, the margin
     // measured on the problem itself, and check the coincident or the distinct outcome.
     let at_each_distance = |build: &dyn Fn(Point3<f64>) -> BundleProblem,
@@ -2759,12 +3465,12 @@ fn a_center_within_the_scale_margin_of_the_anchor_sets_no_scale() {
                 calibrated_gauge_plan(short),
                 Err(SolveError::Unsupported(_))
             ));
-            assert!(matches!(gauge_plan(short), Err(SolveError::Unsupported(_))));
         },
         &|short| {
-            for native in natives(short) {
-                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 1 }));
-            }
+            assert!(matches!(
+                native(short),
+                ScaleGauge::FixedBaseline { camera: 1 }
+            ));
         },
     );
     // A fixed center or a control that close leaves the scale to the farthest free camera;
@@ -2772,27 +3478,25 @@ fn a_center_within_the_scale_margin_of_the_anchor_sets_no_scale() {
     at_each_distance(
         &|near| gauge_fixture(&[(origin, fixed), (near, fixed), (far, free)], None),
         &|held| {
-            for native in natives(held) {
-                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 2 }));
-            }
+            assert!(matches!(
+                native(held),
+                ScaleGauge::FixedBaseline { camera: 2 }
+            ));
         },
         &|held| {
-            for native in natives(held) {
-                assert!(matches!(native, ScaleGauge::Free));
-            }
+            assert!(matches!(native(held), ScaleGauge::Free));
         },
     );
     at_each_distance(
         &|near| gauge_fixture(&[(origin, fixed), (far, free), (side, free)], Some(near)),
         &|control| {
-            for native in natives(control) {
-                assert!(matches!(native, ScaleGauge::FixedBaseline { camera: 1 }));
-            }
+            assert!(matches!(
+                native(control),
+                ScaleGauge::FixedBaseline { camera: 1 }
+            ));
         },
         &|control| {
-            for native in natives(control) {
-                assert!(matches!(native, ScaleGauge::Free));
-            }
+            assert!(matches!(native(control), ScaleGauge::Free));
         },
     );
     // Held centers that coincide leave the rotation about them free, so the anchor is held whole

@@ -771,7 +771,7 @@ fn prepare_bundle_adjustment_problem(
             PoseVariables::FREE
         }
     };
-    let cameras = pose_ids
+    let mut cameras = pose_ids
         .iter()
         .map(|id| {
             let record = workspace.pose_by_id(*id).ok_or(SfmError::InvalidId {
@@ -959,6 +959,23 @@ fn prepare_bundle_adjustment_problem(
                 })?,
             distance,
         },
+    };
+    // Fixed points or another held camera center already set the scale; a fixed baseline to a
+    // free second center would be a second one, which openmvg-ba refuses. The first pose is then
+    // held whole, as the baseline would hold it, and those set the scale.
+    let gauge = match gauge {
+        Gauge::FixedBaseline { first, second, .. }
+            if first != second
+                && cameras[second].variables().translation()
+                && (points.iter().any(BundlePoint::is_fixed)
+                    || cameras.iter().enumerate().any(|(index, camera)| {
+                        index != first && !camera.variables().translation()
+                    })) =>
+        {
+            cameras[first] = BundlePose::new(cameras[first].pose().clone(), PoseVariables::FIXED);
+            Gauge::Free
+        }
+        gauge => gauge,
     };
     let residual_space = if intrinsics.iter().any(|intrinsic| {
         matches!(

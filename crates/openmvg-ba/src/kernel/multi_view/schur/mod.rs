@@ -28,7 +28,7 @@ pub(super) use assembly::{assemble_retained_range, assemble_retained_range_trans
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use diagnostics::diagnostics_with_expected_nullity;
 #[cfg(feature = "faer")]
-pub(super) use diagnostics::{expected_gauge_nullity, metrics};
+pub(super) use diagnostics::{expected_gauge_nullity, metrics, observation_cost};
 #[cfg(feature = "unstable-internals")]
 pub(super) use layout::configure_grouped_layout_with_fixed;
 #[cfg(test)]
@@ -40,12 +40,15 @@ pub(super) use layout::{GaugeState, VariableLayout};
 pub(super) use point::linearize_point;
 #[cfg(feature = "faer")]
 pub(super) use point::{
-    add_scaled_pair, cross_row, held_point_terms,
+    add_scaled_pair, cross_row, held_point_terms, point_block_eigenvalue_ratio,
     point_step_with_prior_and_damping_norm_translation_only, recompute_point_cross_rows,
     recompute_point_cross_rows_translation_only,
 };
 #[cfg(feature = "faer")]
-pub(super) use point::{candidate_point, fixed_point_cost, point_step_with_prior_and_damping_norm};
+pub(super) use point::{
+    admissible_point_cost, candidate_point, fixed_point_cost, point_gauss_newton_step,
+    point_step_with_prior_and_damping_norm,
+};
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use priors::accumulate_point_prior;
 #[cfg(feature = "faer")]

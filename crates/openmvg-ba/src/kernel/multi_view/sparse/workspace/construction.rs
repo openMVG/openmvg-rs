@@ -603,6 +603,8 @@ impl SparseWorkspace {
             camera_depth_counts: vec![0; camera_count],
             candidate_points: vec![[0.0; 3]; point_count],
             candidate_point_metrics,
+            deactivation: None,
+            input: None,
             cholesky,
             reduced_nonzero_count,
             values,
@@ -611,6 +613,7 @@ impl SparseWorkspace {
             iterative_direct_fallback,
             initial_damping: camera_solver.default_initial_damping(),
             single_use: false,
+            resumes: false,
             rank_certificate,
             rank_deficient_cameras: Vec::new(),
             #[cfg(test)]

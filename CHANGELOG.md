@@ -55,6 +55,9 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
   `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
   every sparse workspace.
+- `Gauge::FixedBaseline` with a free second center returns `SolveError::Unsupported` when
+  something else already sets the scale: a held camera center away from the first pose's, or an
+  observed control point. Use `Gauge::Free` there.
 - A fixed camera center or control point closer to the anchor's center than 2⁻²⁰ times the scene
   depth no longer sets the scale, and a free camera that close no longer holds the baseline.
 - `LinearSolver::Auto` chooses between the exact and the iterative camera solver from the
@@ -77,29 +80,46 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
   and floor the damping of rotation and translation apart, so no decision of a solve depends on
   the units of the scene: scaling a scene changes its result at the rounding level only, and a
   power of two repeats it bit for bit unless the camera step bound is active. Results change.
+- With fixed intrinsics, a native solve takes a weak point that blocks a step out of its
+  objective, instead of raising the damping until the step clears it, and brings it back at the
+  end when the final cameras place it, else quarantines it. Such solves take fewer iterations
+  and can quarantine a few other points.
+- The native repair runs up to six re-solves without weak points instead of four. Self-calibration
+  holds an intrinsic block that certification leaves uncertain or invalid until the end, solving
+  again from the input with the full budget, and the report counts the work of every pass.
 - A native solve with fixed intrinsics projects every camera through the `openmvg-core` camera
   model: solves with pinhole or undistorted Brown-Conrady cameras change at rounding level and
   accept any depth whose reciprocal is finite.
-- When self-calibration holds an uncertain intrinsic block and solves again, the report counts
-  the iterations and steps of every pass, not only the last one.
+- The native adjuster solves two-view problems, such as the initial pair of an Incremental
+  reconstruction, on the multi-view solver, with its stop tests, weak-point handling and rank
+  certificate; their results change slightly, and their `SolveDiagnostics::linear_solver` names
+  the solver that ran instead of always `Direct`.
+
+#### `openmvg-sfm`
+
+- A component whose gauge is a fixed baseline, adjusted with held points (fixed points or
+  `OptimizationScope::PosesOnly`) or with the held pose of a view other than the baseline's,
+  takes its scale from those: the problem holds the baseline's first pose under `Gauge::Free`,
+  where `openmvg-ba` now refuses a fixed baseline on top of another scale and such an adjustment
+  was not applicable. A held second center keeps the baseline.
 
 ### Removed
 
 #### `openmvg-ba`
 
-- Breaking, with `unstable-internals`: the dense drivers (`refine_ba_multi_view_dense`,
-  `refine_ba_multi_view_self_calibrating_dense` and
+- Breaking, with `unstable-internals`: `kernel::two_view` and `kernel::PinholeCamera` (solve a
+  two-view problem with `NativeBundleAdjuster` or the multi-view kernel), the dense drivers
+  (`refine_ba_multi_view_dense`, `refine_ba_multi_view_self_calibrating_dense` and
   `refine_ba_multi_view_self_calibrating_grouped_dense`, each with its `_with_factors` form) and
   their `MultiViewBundleAdjustmentReport`, `refine_ba_multi_view_self_calibrating_sparse`, the
   sparse helpers of `CalibratedBundleAdjustmentProblem`, `SparseBundleAdjustmentWorkspace`,
   `SparseSelfCalibrationWorkspace`, `SparseNonlinearDiagnostics`,
   `ScaleGauge::FixedTranslationComponent` with `TranslationComponent`,
-  `SelfCalibratingMeasurements::new_signed_depth`, and the error variants
+  `MultiViewMeasurements::Pixel` (give pinhole cameras as Core cameras in `FixedPerspective`),
+  `SelfCalibratingMeasurements::new_signed_depth`, the `normalization_scale` accessors
+  (covariances are in world units), and the error variants
   `MultiViewBundleAdjustmentError::InitialDampingInvalid` and `InvalidGaugeTranslationComponent`.
   Use the sparse drivers and `SparseWorkspace` instead.
-- Breaking, with `unstable-internals`: `MultiViewMeasurements::Pixel` (give pinhole cameras as Core
-  cameras in `FixedPerspective`) and the `normalization_scale` accessors of the multi-view
-  covariances (covariances are in world units).
 - Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
   observability probe never returned: a point it cannot project makes its track weak.
 
@@ -107,9 +127,18 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
 
 #### `openmvg-ba`
 
+- A native solve whose end costs more than its input returns its input with
+  `SolveStatus::MaxIterations`, which `Solution::audit_for_commit` still refuses, as
+  `NoAcceptedProgress` instead of `ObjectiveIncreased`: a Cauchy solve started near its minimum,
+  such as a re-solve of the repair, could end above it and return that worse state.
+- A two-view solve whose least-squares minimum recedes from the cameras, through a short
+  baseline, noise or wrong matches, no longer fails with `SolveError::Numerical`.
 - Under an explicit workspace budget, `LinearSolver::Auto` prefers a solver that leaves room for
   the final rank check, so a larger budget never loses the check (`Observability::NotAssessed`,
   which `Solution::audit_for_commit` refuses) that a smaller one keeps.
+- Under an explicit workspace budget, a Cauchy solve counts the copy of its input that it
+  returns to after its L2 warm-up before the budget check, where it added the copy after the
+  check and could hold more than the budget. A budget that only just fit can now refuse the solve.
 - Under `Gauge::Free`, a problem whose held camera centers all lie on one line, with no held
   rotation, returns `SolveError::Unsupported` instead of a `Degenerate` solve. Hold a rotation,
   or a center off the line.
@@ -120,9 +149,14 @@ of the scene. A rank-deficient solve names the poses its deficiency lies on.
   direction, such as a camera that sees too few points for its free intrinsics: such
   self-calibrating solves, and calibrated ones with the iterative solver, end `Degenerate` with
   `Observability::RankDeficient`, whatever the units of the scene.
-- Self-calibration takes fixed world points as a solve with fixed intrinsics does: a control point
-  that one view sees, or one that no view sees, keeps its value, where such problems failed with
-  `SolveError::Numerical`.
+- Self-calibration certifies every required intrinsic block at the state it returns, with every
+  refined camera valid and without the points it quarantines, and a block held in a re-solve
+  keeps its input values, as `IntrinsicCertification::Required` documents.
+- Self-calibration treats a camera that observes no point, an intrinsic block no observation
+  uses, and fixed world points as a solve with fixed intrinsics does, where most such problems
+  failed with `SolveError::Numerical`.
+- `Solution::weak_points` measures the scene on the points a solution kept, so points
+  quarantined far away no longer make a kept point look collapsed onto its cameras.
 - `Solution` measures a pixel residual through a spherical camera the shorter way around the
   image, where a prediction and a measurement a pixel apart across its left and right edges
   counted almost a full image width.

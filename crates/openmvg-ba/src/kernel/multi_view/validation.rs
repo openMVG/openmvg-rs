@@ -15,7 +15,7 @@ use super::{
 };
 
 /// Two views are a complete bundle once the gauge anchors one and fixes the baseline: an initial
-/// pair whose camera model the pinhole two-view lowering cannot represent is solved here.
+/// pair is solved here.
 const MINIMUM_CAMERAS: usize = 2;
 const MINIMUM_POINTS: usize = 4;
 

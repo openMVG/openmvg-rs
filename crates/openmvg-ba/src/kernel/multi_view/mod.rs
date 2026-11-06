@@ -136,10 +136,13 @@
 //! PCG curvature rejects the iteration and raises `λ`. A point whose step would
 //! put it on a camera center, without parallax, or outside a projection domain
 //! keeps its previous position; the iteration is rejected only when the camera
-//! step collapses a camera onto that position or leaves it unprojectable. No
-//! accepted step in the final loss stage gives `Stalled`. `Degenerate` means
-//! the final undamped system has a point block with reciprocal condition
-//! number at most `3·64 ε`, or a camera rank other than
+//! step collapses a camera onto that position or leaves it unprojectable. A
+//! sparse workspace may let weak blocking points leave instead: a point that
+//! vetoes the step, or that a rejected step holds, and whose block's eigenvalue
+//! ratio is at most 1e-5 leaves the objective, and the iteration re-linearizes
+//! at the same state and `λ`. No accepted step in the final loss stage gives
+//! `Stalled`. `Degenerate` means the final undamped system has a point block with
+//! reciprocal condition number at most `3·64 ε`, or a camera rank other than
 //! `D` minus the expected gauge nullity. With exact rank diagnostics off the
 //! camera rank is unassessed (`NotAssessed` in the sparse report) and
 //! `is_well_constrained` does not fail on it. Covariance returns
@@ -148,8 +151,8 @@
 //!
 //! # Alternatives
 //!
-//! `kernel::two_view` handles exactly two cameras with a fixed-size 5×5 camera
-//! Schur system; the native adjuster routes to it through `can_use_two_view`.
+//! Two-view problems, such as an initial pair, use this kernel too: the gauge
+//! holds the anchor and the baseline length, which leaves five camera unknowns.
 //! Translation-only problems, distorted cameras included, use this kernel with
 //! `CameraPoseVariables::TranslationOnly`, and
 //! `probe_fixed_rotation_observability` checks their observability before the

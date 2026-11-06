@@ -3,7 +3,7 @@
 
 //! Hessian accumulators and the reduced camera system assembly.
 
-use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout, is_fixed};
+use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout, is_fixed, is_inactive};
 use super::point::{add_scaled_pair, cross_row, linearize_point_with_hessian_and_active};
 use super::priors::{accumulate_camera_priors_impl, accumulate_point_prior};
 use super::{MAX_CAMERA_BLOCK_DIMENSION, POINT_DIMENSION, dot3};
@@ -372,6 +372,8 @@ pub(in crate::kernel::multi_view) struct BaProblemView<'a> {
     pub points: &'a [[f64; 3]],
     pub fixed: FixedVariableBlocks<'a>,
     pub priors: BundleAdjustmentPriors<'a>,
+    /// Points whose observations have left the objective during the solve; empty for none.
+    pub inactive_points: &'a [bool],
 }
 
 /// Numerical policy applied while forming one damped linearization.
@@ -402,6 +404,29 @@ pub(in crate::kernel::multi_view) struct SchurAssemblyMut<'a, H> {
     pub active_parameters: &'a mut [usize],
     pub parameter_marks: &'a mut [bool],
     pub point_cache: Option<PointCacheBuffers<'a>>,
+}
+
+/// Leave the cache of inactive point `point` contributing nothing: no point step, zero cross
+/// rows and an identity point block, whatever an earlier linearization left there.
+#[cfg(feature = "faer")]
+fn clear_inactive_point(point_cache: &mut PointCacheBuffers<'_>, point: usize) {
+    let cache_point = point - point_cache.point_offset;
+    if let Some(point_steps) = point_cache.point_steps.as_mut() {
+        point_steps.valid[cache_point] = false;
+    }
+    if point_cache.inverse_cross_values.retains_values() {
+        let rows = (point_cache.cross_offsets[point] - point_cache.cross_offset)
+            ..(point_cache.cross_offsets[point + 1] - point_cache.cross_offset);
+        for row in rows {
+            point_cache
+                .inverse_cross_values
+                .set(row, [0.0; POINT_DIMENSION]);
+        }
+    }
+    if let Some(hessians) = point_cache.damped_hessians.as_deref_mut() {
+        hessians[cache_point] =
+            PackedPointBlock::from_matrix(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
 }
 
 #[cfg(any(test, feature = "unstable-internals"))]
@@ -458,6 +483,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulat
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -481,6 +507,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulat
         points,
         point_offset,
         fixed_points,
+        inactive_points,
         point_priors,
         prior_sqrt_scale,
         gauge,
@@ -511,6 +538,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -534,6 +562,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
         points,
         point_offset,
         fixed_points,
+        inactive_points,
         point_priors,
         prior_sqrt_scale,
         gauge,
@@ -561,6 +590,7 @@ fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumula
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -601,6 +631,10 @@ fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumula
 
     for (local_point, value) in points.iter().enumerate() {
         let point = point_offset + local_point;
+        if is_inactive(inactive_points, point) {
+            clear_inactive_point(&mut point_cache, point);
+            continue;
+        }
         let local = linearize_point_with_hessian_and_active::<true, TRANSLATION_ONLY, _>(
             model,
             poses,
@@ -869,6 +903,7 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
         points,
         fixed,
         priors,
+        inactive_points,
     } = problem;
     let LinearizationPolicy {
         gauge,
@@ -920,6 +955,20 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
     let mut point_prior_index = 0;
 
     for (point, value) in points.iter().enumerate() {
+        if is_inactive(inactive_points, point) {
+            #[cfg(feature = "faer")]
+            if let Some(cache) = point_cache.as_mut() {
+                clear_inactive_point(cache, point);
+            }
+            if priors
+                .points
+                .get(point_prior_index)
+                .is_some_and(|prior| prior.point == point)
+            {
+                point_prior_index += 1;
+            }
+            continue;
+        }
         let local = linearize_point_with_hessian_and_active::<true, TRANSLATION_ONLY, _>(
             model,
             poses,

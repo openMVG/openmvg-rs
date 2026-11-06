@@ -473,8 +473,9 @@ fn alias_views_cannot_form_a_fixed_baseline_gauge() {
         distance,
         unit: crate::config::LengthUnit::Arbitrary,
     };
-    let problem =
-        bundle_adjustment_problem(&workspace, &config(OptimizationScope::PosesOnly)).unwrap();
+    // Nothing else sets the scale: no held point, no held center but the baseline's.
+    let free = BundleAdjustConfig::default().with_scope(OptimizationScope::PosesAndPoints);
+    let problem = bundle_adjustment_problem(&workspace, &free).unwrap();
     assert_eq!(
         problem.gauge(),
         openmvg_ba::Gauge::FixedBaseline {
@@ -492,6 +493,74 @@ fn alias_views_cannot_form_a_fixed_baseline_gauge() {
     assert!(matches!(
         bundle_adjustment_problem(&workspace, &config(OptimizationScope::PosesOnly)),
         Err(SfmError::InvalidInput(_))
+    ));
+}
+
+/// A fixed baseline yields to held points and held centers, which set the scale themselves: the
+/// problem holds the baseline's first pose whole under the free gauge, and the native adjuster
+/// solves it, where a fixed baseline on top of them is refused. A held second center keeps the
+/// baseline, which then constrains nothing more.
+#[test]
+fn a_fixed_baseline_yields_to_held_points_and_centers() {
+    let mut workspace = scene(true, false).workspace;
+    let component = ComponentId::new(0);
+    for pose in 0..3 {
+        workspace.poses.get_mut(pose).unwrap().component = Some(component);
+    }
+    let distance = (workspace.pose(ViewId::new(3)).unwrap().pose.center()
+        - workspace.pose(ViewId::new(1)).unwrap().pose.center())
+    .norm();
+    workspace.components = vec![crate::model::ReconstructionComponent::new(
+        component,
+        (0..4).map(ViewId::new).collect(),
+        workspace
+            .landmarks()
+            .iter_active()
+            .map(|landmark| landmark.id)
+            .collect(),
+        GaugeScalePolicy::FixedBaseline {
+            first: ViewId::new(3),
+            second: ViewId::new(1),
+            distance,
+            unit: crate::config::LengthUnit::Arbitrary,
+        },
+    )];
+    workspace.validate().unwrap();
+    let landmark = workspace.landmarks().iter_active().next().unwrap().id;
+    let base = BundleAdjustConfig::default()
+        .with_scope(OptimizationScope::PosesAndPoints)
+        .with_robust_loss(openmvg_ba::RobustLoss::Squared);
+    for cfg in [
+        base.clone().with_scope(OptimizationScope::PosesOnly),
+        base.clone()
+            .with_fixed_points([landmark].into_iter().collect()),
+        base.clone()
+            .with_fixed_views([ViewId::new(0)].into_iter().collect()),
+    ] {
+        let problem = bundle_adjustment_problem(&workspace, &cfg).unwrap();
+        assert_eq!(problem.gauge(), openmvg_ba::Gauge::Free);
+        assert_eq!(
+            problem.poses()[2].variables(),
+            openmvg_ba::PoseVariables::FIXED
+        );
+        let solution = NativeBundleAdjuster::new()
+            .solve(&problem, SolveConfig::default())
+            .unwrap();
+        solution
+            .audit_for_commit(&problem, &SolveConfig::default())
+            .unwrap();
+    }
+    let held_second = base
+        .with_fixed_points([landmark].into_iter().collect())
+        .with_fixed_views([ViewId::new(1)].into_iter().collect());
+    let problem = bundle_adjustment_problem(&workspace, &held_second).unwrap();
+    assert!(matches!(
+        problem.gauge(),
+        openmvg_ba::Gauge::FixedBaseline {
+            first: 2,
+            second: 1,
+            ..
+        }
     ));
 }
 

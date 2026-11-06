@@ -25,9 +25,15 @@
 //!               conditional step δp = −V̂⁻¹ (g + Wᵀ δc) or stays where it is
 //!   gain ratio  ρ = actual / model reduction: accept and lower λ, or reject and raise it
 //!   stop?       step or cost test on the step (final stage only)
+//!   blocked?    a weak point that vetoes or holds back the step leaves the
+//!               objective, and the iteration re-linearizes (opt-in)
 //!   │
 //!   ▼
-//! Step 4: Undamped f64 reassembly: point conditioning and camera rank certificate
+//! Step 4: Return the end, unless it costs more in the final loss than the input
+//!   (with deactivation, than the iterate before the first point left)
+//!   │
+//!   ▼
+//! Step 5: Undamped f64 reassembly: point conditioning and camera rank certificate
 //! Output: poses, points and lenses in place, SparseBundleAdjustmentReport
 //! ```
 //!
@@ -69,6 +75,13 @@
 //! level of the measurements, keeps them meaningful on exact data (`stop`). A step that met the
 //! step or cost test with a loose PCG residual is confirmed by a tighter solve first.
 //!
+//! # Point deactivation
+//!
+//! A point whose block is nearly singular can veto every camera step (its conditional step is
+//! inadmissible) or hold it back. With point deactivation, which the native adjuster enables,
+//! such a point leaves the objective instead of raising the damping, and the caller reads it from
+//! [`SparseWorkspace::deactivated_points`] to quarantine it (`deactivation`).
+
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::unwrap_used))]
 
 mod api;
@@ -77,6 +90,7 @@ mod calibrated;
 mod camera_step;
 mod candidate;
 mod covariance;
+mod deactivation;
 mod direct;
 mod direct_assembly;
 mod direct_assembly_policy;

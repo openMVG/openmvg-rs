@@ -6,9 +6,10 @@
 //!
 //! Each configuration solves one seeded synthetic scene of 40 000 observations, enough for two
 //! logical shards on both linear routes (direct above 4 096 observations, retained from 32 768),
-//! with each linear-solver policy at 1, 2 and 7 threads. Two rough configurations add a Cauchy
-//! loss, outliers, points seen once and a far start, so that rejected steps and quarantined
-//! points enter the digests. One self-calibration configuration holds one group at a
+//! with each linear-solver policy at 1, 2 and 7 threads. Three rough configurations add a Cauchy
+//! loss, outliers, points seen once and a far start, so that rejected steps and quarantined points
+//! enter the digests; one of them adds weak points that block the steps of a calibrated solve,
+//! which takes them out of its objective. One self-calibration configuration holds one group at a
 //! calibration with unequal focal lengths, `k3` and tangential distortion next to three refined
 //! groups. One calibrated configuration sees the scene through a fixed fisheye camera.
 //! `digests_are_thread_identical` prints one line per solve,
@@ -134,6 +135,10 @@ struct Setup {
     /// A Cauchy loss, every 25th observation 30 px off, every 500th point seen once, and a start
     /// 25 times farther off.
     rough: bool,
+    /// Points 10 000 away along the optical axis of poses 1, 3, 5, ..., each seen by that pose and
+    /// the next one 5 px off: weak points that block the steps of a calibrated solve, which takes
+    /// them out of its objective.
+    far_points: usize,
 }
 
 impl Setup {
@@ -163,7 +168,7 @@ impl Setup {
                 BundlePose::new(pose, mask)
             })
             .collect();
-        let points = (self.scene.points.iter())
+        let mut points: Vec<_> = (self.scene.points.iter())
             .map(|point| BundlePoint::try_new(point + offset(0.02 * start)).unwrap())
             .collect();
         let intrinsics = (self.groups.iter())
@@ -180,7 +185,7 @@ impl Setup {
             let point = tracks[index].1;
             self.rough && point.is_multiple_of(500) && index > 0 && tracks[index - 1].1 == point
         };
-        let observations = (tracks.iter().enumerate())
+        let mut observations: Vec<_> = (tracks.iter().enumerate())
             .filter(|&(index, _)| !dropped(index))
             .map(|(index, &(pose, point))| {
                 let group = (self.group_of_pose)(pose);
@@ -196,6 +201,20 @@ impl Setup {
                 BundleObservation::try_new(pose, group, point, pixel).unwrap()
             })
             .collect();
+        for far in 0..self.far_points {
+            let first = 2 * far + 1;
+            let truth = &self.scene.poses[first];
+            let position = truth.center() + 1.0e4 * (truth.rotation().inverse() * Vector3::z());
+            points.push(BundlePoint::try_new(position + offset(0.02 * start)).unwrap());
+            for (pose, shift) in [(first, 0.0), (first + 1, 5.0)] {
+                let group = (self.group_of_pose)(pose);
+                let seen = self.scene.poses[pose].project_to_camera(&position);
+                let pixel = self.groups[group].0.project(&seen.coords).unwrap();
+                let pixel = pixel + Vector2::new(shift, 0.0);
+                let point = points.len() - 1;
+                observations.push(BundleObservation::try_new(pose, group, point, pixel).unwrap());
+            }
+        }
         let loss = if self.rough {
             RobustLoss::Cauchy(ResidualScale::Pixels(PixelThreshold::try_new(2.0).unwrap()))
         } else {
@@ -229,6 +248,7 @@ fn calibrated(scene: Scene, masks: Vec<PoseVariables>, gauge: Gauge) -> Setup {
         residual_space: ResidualSpace::Pixels,
         gauge,
         rough: false,
+        far_points: 0,
     }
 }
 
@@ -349,7 +369,7 @@ fn configurations() -> Vec<(&'static str, Setup)> {
                 ..self_calibrating(IntrinsicCertification::Waived)
             },
         ),
-        // The two-view kernel ignores the linear-solver policy: one row is enough.
+        // A two-view problem takes the multi-view route; the automatic solver's row covers it.
         (
             "two-view",
             calibrated(
@@ -367,6 +387,14 @@ fn configurations() -> Vec<(&'static str, Setup)> {
                     vec![PoseVariables::FREE; CAMERAS],
                     Gauge::Free,
                 )
+            },
+        ),
+        (
+            "calibrated-weak-rough",
+            Setup {
+                rough: true,
+                far_points: 8,
+                ..anchored_free()
             },
         ),
         (
@@ -410,9 +438,10 @@ fn fixed_fisheye() -> Setup {
 /// masked and translation-only problems, takes the iterative one for the other calibrated
 /// problems, with rows small enough to keep the rank certificate beside them, and takes it
 /// without a rank assessment for the self-calibration problems, which only the 64-bit rows can
-/// solve and which cannot fit the certification of the required groups, all held. Under 2 MiB
-/// it takes the low-memory iterative operators for the calibrated problems, with their rank
-/// certificate, and the self-calibration problems are refused.
+/// solve and which cannot fit the certification of the required groups, all held; the rough
+/// waived one, which also counts the copy of its input that its Cauchy warm-up keeps, is refused.
+/// Under 2 MiB it takes the low-memory iterative operators for the calibrated problems, with their
+/// rank certificate, and the self-calibration problems are refused.
 fn linear_solvers() -> [(&'static str, SolveConfig); 5] {
     let config = SolveConfig::default();
     [

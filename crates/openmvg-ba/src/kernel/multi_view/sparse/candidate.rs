@@ -8,6 +8,7 @@
 //! cameras and lenses retracted onto the candidate; camera step dc in the core
 //!   |
 //!   |  every point p, in index order, or in parallel on the backend's pool:
+//!   |    inactive  ->  left where it is, out of the cost
 //!   |    fixed  ->  cost of its track at the candidate cameras
 //!   |    free   ->  dp = -(V^-1 g_p + sum over rows r of (V^-1 W_p^T)_r dc_r)  cached rows
 //!   |               or the same step re-linearized from the track              recomputed
@@ -185,7 +186,8 @@ fn held_point_terms(
     let mut terms = HeldTerms::default();
     for (point, (candidate, position)) in candidate_points.iter().zip(current.points).enumerate() {
         let fixed = !inputs.fixed_points.is_empty() && inputs.fixed_points[point];
-        if fixed || candidate != position {
+        let inactive = !current.inactive_points.is_empty() && current.inactive_points[point];
+        if fixed || inactive || candidate != position {
             continue;
         }
         let prior = priors
@@ -227,6 +229,9 @@ pub(super) fn evaluate_point(
 ) -> Option<([f64; 3], PointMetrics)> {
     let current = inputs.current;
     let position = &current.points[point];
+    if !current.inactive_points.is_empty() && current.inactive_points[point] {
+        return Some((*position, [0.0, 0.0]));
+    }
     if !inputs.fixed_points.is_empty() && inputs.fixed_points[point] {
         let cost = schur::fixed_point_cost(
             inputs.candidate_model,
@@ -563,4 +568,138 @@ fn evaluate_recomputed(
             },
         )
     })
+}
+
+/// Visit, in index order, every free active point that rejects the candidate of the camera step
+/// in `core.step`: its step fails or the candidate rule vetoes it. Serial, without stopping at
+/// the first; `visit` gets the recomputed-step scratch, free between points. Runs only after a
+/// candidate failed, to name its offenders.
+pub(super) fn visit_vetoing_points(
+    core: &mut SparseWorkspaceCore,
+    inputs: &CandidateInputs<'_>,
+    mut visit: impl FnMut(usize, VariableLayout<'_>, PointStepScratch<'_>),
+) {
+    let point_count = core.candidate_points.len();
+    let SparseWorkspaceCore {
+        signature,
+        layout,
+        group_runs,
+        point_back_substitution,
+        candidate_poses,
+        step,
+        point_cache_valid,
+        point_inverse_gradients,
+        point_damping_diagonals,
+        point_cross_offsets,
+        point_inverse_cross_values,
+        cross,
+        active_parameters,
+        parameter_marks,
+        ..
+    } = core;
+    let variable_layout = layout.variable_layout(signature);
+    match point_back_substitution {
+        SparsePointBackSubstitution::Cached => {
+            let steps = CachedSteps {
+                valid: point_cache_valid,
+                inverse_gradients: point_inverse_gradients,
+                damping_diagonals: point_damping_diagonals,
+                cross_offsets: point_cross_offsets,
+                rows: (),
+                runs: block_runs(signature, layout, group_runs),
+                camera_step: step,
+            };
+            let mut scan = |step: &dyn Fn(usize) -> Option<([f64; 3], f64)>| {
+                for point in 0..point_count {
+                    if evaluate_point(inputs, candidate_poses, point, || step(point)).is_none() {
+                        visit(
+                            point,
+                            variable_layout,
+                            PointStepScratch {
+                                cross,
+                                active_parameters,
+                                parameter_marks,
+                            },
+                        );
+                    }
+                }
+            };
+            match point_inverse_cross_values {
+                PointCrossCache::F64(rows) => {
+                    let steps = steps.with_rows(rows.as_slice());
+                    scan(&|point| steps.step(point));
+                }
+                PointCrossCache::F32(rows) => {
+                    let steps = steps.with_rows(rows.as_slice());
+                    scan(&|point| steps.step(point));
+                }
+                PointCrossCache::Recomputed { .. } => {}
+            }
+        }
+        SparsePointBackSubstitution::Recompute => {
+            let steps = RecomputedSteps {
+                inputs: *inputs,
+                layout: variable_layout,
+                camera_step: step,
+            };
+            for point in 0..point_count {
+                let evaluated = evaluate_point(inputs, candidate_poses, point, || {
+                    steps.step(
+                        point,
+                        PointStepScratch {
+                            cross,
+                            active_parameters,
+                            parameter_marks,
+                        },
+                    )
+                });
+                if evaluated.is_none() {
+                    visit(
+                        point,
+                        variable_layout,
+                        PointStepScratch {
+                            cross,
+                            active_parameters,
+                            parameter_marks,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Visit, in index order, every free active point the evaluated candidate in `core` keeps at its
+/// current position; `visit` gets the recomputed-step scratch.
+pub(super) fn visit_held_points(
+    core: &mut SparseWorkspaceCore,
+    inputs: &CandidateInputs<'_>,
+    mut visit: impl FnMut(usize, VariableLayout<'_>, PointStepScratch<'_>),
+) {
+    let SparseWorkspaceCore {
+        signature,
+        layout,
+        candidate_points,
+        cross,
+        active_parameters,
+        parameter_marks,
+        ..
+    } = core;
+    let current = inputs.current;
+    let variable_layout = layout.variable_layout(signature);
+    for (point, (candidate, position)) in candidate_points.iter().zip(current.points).enumerate() {
+        let fixed = !inputs.fixed_points.is_empty() && inputs.fixed_points[point];
+        let inactive = !current.inactive_points.is_empty() && current.inactive_points[point];
+        if !fixed && !inactive && candidate == position {
+            visit(
+                point,
+                variable_layout,
+                PointStepScratch {
+                    cross,
+                    active_parameters,
+                    parameter_marks,
+                },
+            );
+        }
+    }
 }

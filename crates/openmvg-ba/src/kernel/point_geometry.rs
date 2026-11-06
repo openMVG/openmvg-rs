@@ -24,11 +24,12 @@ pub(crate) const MIN_NEAR_FAR_RATIO: f64 = 1e-4;
 /// degrees, far below the parallax that any triangulation stage admits.
 pub(crate) const MIN_PARALLAX_SINE: f64 = 1.7e-5;
 
-/// The scene length that a camera must not collapse onto: the geometric mean of the
-/// camera-to-point distances of every observation, from their squares. Unlike a root mean square
-/// or a maximum (such as the distance to the farthest camera), a few far points or cameras barely
-/// move it. Unlike a median, it needs no buffer, so the warm solve still allocates nothing: one
-/// pass in a fixed order. Zero without a positive finite distance.
+/// Return the scene length that a camera must not collapse onto: the geometric mean of the
+/// camera-to-point distances of every observation, from their squares.
+///
+/// Unlike a root mean square or a maximum, it barely moves for a few far points or cameras, and
+/// unlike a median it needs no buffer: one pass in a fixed order, without allocating. Zero without
+/// a positive finite distance.
 pub(crate) fn scene_length(squared_distances: impl IntoIterator<Item = f64>) -> f64 {
     let (mut logarithms, mut count) = (0.0, 0_usize);
     for squared in squared_distances {
@@ -101,8 +102,10 @@ impl TrackGeometry {
         self.parallax_found = dot < 0.0 || sine_squared >= MIN_PARALLAX_SINE * MIN_PARALLAX_SINE;
     }
 
-    /// Whether the point is degenerate for the cameras recorded so far. A track seen by fewer than
-    /// two cameras has no geometry to judge.
+    /// Whether the point is degenerate for the cameras recorded so far.
+    ///
+    /// A track seen by fewer than two cameras has no geometry to judge. Two opposite rays count as
+    /// parallax.
     pub(crate) fn is_degenerate(&self) -> bool {
         self.invalid
             || (self.observations >= 2

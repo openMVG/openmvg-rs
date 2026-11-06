@@ -19,6 +19,10 @@ pub enum GaugeScalePolicy {
     #[default]
     Free,
     /// The camera-center distance between two registered views is held fixed.
+    ///
+    /// A bundle adjustment that also holds points, or the camera center of a view other than these
+    /// two, takes its scale from those instead: it holds the `first` view's pose and not the
+    /// distance, unless `second`'s center is held too.
     FixedBaseline {
         /// First view, which anchors the gauge.
         first: ViewId,

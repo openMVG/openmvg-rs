@@ -89,6 +89,8 @@ pub(super) struct RecomputedSchurContext<'a> {
     pub gauge: schur::GaugeState,
     pub loss: Loss,
     pub noise: NoiseModel<'a>,
+    /// Points whose observations have left the objective during the solve; empty for none.
+    pub inactive_points: &'a [bool],
 }
 
 /// Cached cross rows, stored in `f64` or `f32`.

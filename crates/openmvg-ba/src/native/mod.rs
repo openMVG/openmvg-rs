@@ -12,7 +12,6 @@ mod reporting;
 mod self_calibration;
 #[cfg(test)]
 mod tests;
-mod two_view;
 mod world_rebase;
 
 use std::collections::BTreeSet;
@@ -20,8 +19,8 @@ use std::collections::BTreeSet;
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::sparse::RetainedSchurMatvec;
 use crate::kernel::multi_view::sparse::{
-    IterativeSchurOptions, SparseTopology, SparseWorkspace, SparseWorkspaceMemoryBudget,
-    SparseWorkspaceOptions, refine_ba_multi_view_sparse_with_factors,
+    IterativeSchurOptions, SparseBundleAdjustmentReport, SparseTopology, SparseWorkspace,
+    SparseWorkspaceMemoryBudget, SparseWorkspaceOptions, refine_ba_multi_view_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
     BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, MultiViewMeasurements,
@@ -29,7 +28,7 @@ use crate::kernel::multi_view::{
 use crate::numerics::refine::{ConvergenceCriteria, Options};
 use crate::{
     BundleAdjuster, BundleProblem, LinearSolver, Observability, ResidualScale, ResidualSpace,
-    Solution, SolveConfig, SolveError, SolveStatus, quarantine,
+    Solution, SolveConfig, SolveError, SolveReport, SolveStatus, quarantine,
 };
 use calibrated::solve_angular;
 use fixed_rotation::probe_lowered;
@@ -39,7 +38,6 @@ use openmvg_core::camera::Camera;
 use raise::raise;
 use reporting::map_native_error;
 use self_calibration::solve_self_calibrating;
-use two_view::{can_use_two_view, solve_two_view};
 
 /// The native bundle adjuster: Levenberg-Marquardt on the sparse camera system of a checked
 /// [`BundleProblem`].
@@ -87,22 +85,42 @@ use two_view::{can_use_two_view, solve_two_view};
 ///   │
 ///   ▼
 /// ┌──────────────────────────────────────────────────────────────────────┐
-/// │ Step 3: Certify, and re-solve without newly weak points              │
+/// │ Step 3: Certify, hold what fails, and re-solve                       │
 /// └──────────────────────────────────────────────────────────────────────┘
-/// Assess the rank of the camera system, the weak points left and the
-/// stationarity. When weak points remain or the rank falls short, quarantine
-/// the weak points and warm-start a short re-solve, for a few rounds at most.
+/// Assess the rank of the camera system, the weak points left, the
+/// stationarity and the self-calibrated intrinsic groups. Hold the groups
+/// certification leaves uncertain or invalid, and solve again from the
+/// input. Otherwise, when weak points remain that the solver cannot eliminate,
+/// the rank falls short or a point vetoed a step, quarantine the weak points
+/// (Solution::weak_points) and warm-start a re-solve without them, for a few
+/// rounds at most; it runs at most eight iterations, or the full budget when
+/// the solve before it could not form or score a trial state, a point veto
+/// for example. Holds last to the end; the report counts every round's work.
 ///   │
 ///   ▼
 /// Output: Solution (refined state, quarantined points) and its SolveReport
+/// Complexity: per iteration, linear in the observations plus the camera
+/// system solve (sparse Cholesky, or conjugate-gradient products)
 /// ```
 ///
 /// The solver runs Levenberg-Marquardt with Nielsen's gain-ratio damping: each step solves the
-/// damped normal equations, keeps the step when the objective drops, and adapts the damping
-/// from how well the linear model predicted that drop. The points are eliminated first, so each
-/// step solves the reduced camera system chosen by [`LinearSolver`], with the deterministic
-/// sparse Cholesky factorization or with block-Jacobi preconditioned conjugate gradients. The workspace is
-/// built once per solve; the iterations after it do not allocate.
+/// damped normal equations, keeps the step when the objective drops, and adapts the damping from
+/// how well the linear model predicted that drop. A Cauchy loss is not convex, so the solve first
+/// runs a few iterations of plain least squares to bring a far start near its basin. Descent bounds
+/// each loss on its own, and nothing across the switch: from a start already near the Cauchy
+/// minimum, those iterations can raise the Cauchy cost more than the Cauchy iterations win back. A
+/// solve whose end costs more than its input in its loss returns its input, with a status that says
+/// it did not converge. With fixed intrinsics, a weak point that blocks a step, because it vetoes
+/// the step or the step must leave it behind, leaves the objective during the solve; it comes back
+/// for the iterations the limit has left, at least eight, when the final cameras place it, and is
+/// quarantined with the others otherwise. Such a solve keeps its end only when the points still in
+/// its objective fit there no worse than at its input and than just before the first point left in
+/// its final loss stage; otherwise it returns that earlier state, with every point but those that
+/// left during the warm-up, or its input when that state fits worse. The points are eliminated
+/// first, so each step solves the reduced camera system chosen by [`LinearSolver`], with the
+/// deterministic sparse Cholesky factorization or with block-Jacobi preconditioned conjugate
+/// gradients. Each solve, re-solves included, builds its workspace once; the iterations after it do
+/// not allocate.
 ///
 /// # Supported problems
 ///
@@ -113,8 +131,8 @@ use two_view::{can_use_two_view, solve_two_view};
 /// |---|---|
 /// | Bundle adjustment in pixels with fixed intrinsics | Pinhole and complete Brown-Conrady calibration, including unequal focal lengths, `k3` and tangential distortion; fisheye cameras beyond 90 degrees, to the end of their polynomial's increasing branch; spherical cameras in every direction but the poles, with the horizontal pixel offset taken the shorter way around the image |
 /// | Shared physical poses with fixed intrinsics | Observations that share one pose may select different supported lens groups |
-/// | Intrinsic refinement | Pixel residuals; any pose masks; refined groups of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
-/// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical groups next to refined radial groups; one group per observed pose |
+/// | Intrinsic refinement | Pixel residuals; any pose masks; refined blocks of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
+/// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical blocks next to refined radial blocks; one group per observed pose |
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
 /// | Pose masks | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture, with fixed or refined intrinsics; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
@@ -247,31 +265,115 @@ impl BundleAdjuster for NativeBundleAdjuster {
         problem: &BundleProblem,
         config: SolveConfig,
     ) -> Result<Solution, SolveError> {
-        solve_with_quarantine(problem, config, &solve_once)
+        solve_with_quarantine(problem, config, &solve_round)
     }
 }
 
 /// Largest relative change of a fixed baseline that still counts as keeping the physical scale
-/// while points are held out. A held-out point keeps its input position while the solve rescales
-/// the scene to the requested baseline, so a real scale change would leave it behind. The round-off
-/// a previous solve leaves in the baseline (about 1e-13 relative) moves it far less than any
-/// measurement, and refusing it would make every later solve of the same scene fail too, since a
+/// while points are held out. A held-out point keeps its input position, so a real rescale would
+/// leave it behind. The round-off a previous solve leaves in the baseline moves it far less than
+/// any measurement; refusing it would also fail every later solve of the same scene, since a
 /// refused solve never restores the baseline.
 const HELD_OUT_SCALE_TOLERANCE: f64 = 1.0e-9;
 
-/// Solve `problem`, holding out the landmarks it cannot adjust.
+/// What one round of [`solve_with_quarantine`] found.
+enum Round {
+    /// Every free intrinsic group the round did not hold kept its certificate. Holds the solution
+    /// of the round's problem, or of the problem without the points the solve took out of its
+    /// objective ([`Deactivated`]), and whether the round rejected a trial state it could not form
+    /// or score ([`crate::StepRejections::candidate`]).
+    Certified(Solution, Option<Deactivated>, bool),
+    /// Free groups the round left uncertain or invalid, to hold in every later round. The repair
+    /// discards the round's state; its kernel report carries the work into the next round's.
+    HoldGroups(Vec<usize>, SparseBundleAdjustmentReport),
+}
+
+/// The problem a round solved without the points its solve took out of the objective
+/// ([`SparseWorkspace::with_point_deactivation`]), and the index in the round's problem of each of
+/// its points.
+struct Deactivated {
+    problem: BundleProblem,
+    kept: Vec<usize>,
+}
+
+/// Restrict the `solution` of `problem` to the points its solve kept in its objective, with the
+/// restricted problem; unchanged when nothing was `deactivated`. The restricted problem keeps the
+/// input positions, and the objectives and RMSE cover its observations only.
+fn without_deactivated(
+    problem: &BundleProblem,
+    solution: Solution,
+    deactivated: &[usize],
+) -> Result<(Solution, Option<Deactivated>), SolveError> {
+    if deactivated.is_empty() {
+        return Ok((solution, None));
+    }
+    let dropped: BTreeSet<usize> = deactivated.iter().copied().collect();
+    let (restricted, kept) = problem
+        .without_points(None, &dropped)
+        .map_err(|error| SolveError::Internal(error.to_string()))?;
+    let solution = solution
+        .restricted(&restricted, &kept)
+        .map_err(reporting::map_solution_error)?;
+    Ok((
+        solution,
+        Some(Deactivated {
+            problem: restricted,
+            kept,
+        }),
+    ))
+}
+
+/// Whether solving `problem` changes its physical scale to reach a fixed baseline: a point held
+/// out would then keep its input position while the scene around it rescales.
+fn changes_physical_scale(problem: &BundleProblem) -> Result<bool, SolveError> {
+    Ok(
+        matches!(problem.gauge(), crate::Gauge::FixedBaseline { .. })
+            && (gauge::calibrated_gauge_plan(problem)?.scale - 1.0).abs()
+                > HELD_OUT_SCALE_TOLERANCE,
+    )
+}
+
+/// One round of [`solve_with_quarantine`]: the solve of a problem with the held intrinsic groups
+/// fixed at their values in it, its report counting the earlier work of discarded rounds.
+type SolveRound<'a> = dyn Fn(
+        &BundleProblem,
+        SolveConfig,
+        &[usize],
+        Option<&SparseBundleAdjustmentReport>,
+    ) -> Result<Round, SolveError>
+    + 'a;
+
+/// Solve `problem`, holding out the landmarks and intrinsic groups it cannot adjust.
 ///
 /// Free points seen fewer than twice, on a camera center, or without parallax are removed before
-/// the solve; when that leaves no point, the solve returns [`SolveError::Unsupported`]. Weak
-/// points found afterwards trigger bounded warm-started re-solves. A solve in which a point vetoed
-/// a step of the cameras was held back by it, so its re-solve gets the full iteration budget: at
-/// most [`quarantine::MAX_RESOLVES`] + 1 budgets in all. Held-out points retain their input positions and explicit identities in
-/// [`Solution::quarantined_points`]. Initial and final metrics both use the final retained
-/// observations; rank and stationarity certify that same system.
+/// the solve; when that leaves no point, the solve returns [`SolveError::Unsupported`]. Then rounds
+/// of solve and certificate run, each adding to the holds what its certificate rejects; a hold
+/// lasts to the end. The weak points a certified round's solve took out of its objective are held
+/// out first, from that round on:
+///
+/// - free intrinsic groups left uncertain or invalid are held, and the next round solves the same
+///   points with the full iteration budget from the input, so that every held group keeps its
+///   input values and the other blocks do not keep what its drift along its weak direction
+///   absorbed;
+/// - otherwise, when the solution fails its own certificate (points the solver cannot
+///   eliminate, a rank shortfall or a degenerate status) or the round could not form or score a
+///   trial state (a vetoing point its solve took out counts), the weak points it keeps
+///   ([`Solution::weak_points`]) are held out, and
+///   the next round starts from that solution without them, with
+///   [`quarantine::RESOLVE_ITERATIONS`] iterations, or the full budget when the round could not
+///   form or score a trial state and may have stalled on it. At most [`quarantine::MAX_RESOLVES`]
+///   such rounds run.
+///
+/// The first round that adds no hold ends the loop, so for G free groups at most G +
+/// [`quarantine::MAX_RESOLVES`] + 1 rounds run. A failed round returns the last certified
+/// solution, or its error when no round was certified. Held-out points retain their input
+/// positions and explicit identities in [`Solution::quarantined_points`]. Initial and final
+/// metrics both use the final retained observations; rank and stationarity certify that same
+/// system.
 fn solve_with_quarantine(
     problem: &BundleProblem,
     config: SolveConfig,
-    solve_once: &dyn Fn(&BundleProblem, SolveConfig) -> Solved,
+    solve_round: &SolveRound<'_>,
 ) -> Result<Solution, SolveError> {
     config.validate()?;
     let input_degenerate: BTreeSet<usize> = quarantine::degenerate_input_points(problem)
@@ -283,76 +385,163 @@ fn solve_with_quarantine(
                 .to_owned(),
         ));
     }
-    let restricted_input;
-    let (working, mut kept) = if input_degenerate.is_empty() {
-        (problem, (0..problem.points().len()).collect())
+    // The input without its degenerate points, until a round's problem replaces it: at most one
+    // restricted copy of `problem` stays alive across rounds.
+    let (mut input_restriction, mut kept) = if input_degenerate.is_empty() {
+        (None, (0..problem.points().len()).collect())
     } else {
         let (restricted, kept) = problem
             .without_points(None, &input_degenerate)
             .map_err(|error| SolveError::Internal(error.to_string()))?;
-        restricted_input = restricted;
-        (&restricted_input, kept)
+        (Some(restricted), kept)
     };
     let mut quarantined = input_degenerate.len();
-    let changes_physical_scale = matches!(problem.gauge(), crate::Gauge::FixedBaseline { .. })
-        && (gauge::gauge_plan(problem)?.scale - 1.0).abs() > HELD_OUT_SCALE_TOLERANCE;
+    let changes_physical_scale = changes_physical_scale(problem)?;
     if changes_physical_scale && quarantined > 0 {
         return Err(SolveError::Unsupported(
             "native BA cannot change its physical baseline while holding out points".to_owned(),
         ));
     }
-    let (mut solution, mut rejected_candidate) = solve_once(working, config)?;
-    // Each re-solve starts from the previous solution without the points that made it fail its
-    // certificate, so the work shrinks with every round.
-    let retry =
+    // A re-solve after a quarantine warm-starts from the round before it, so a short budget
+    // suffices unless that round rejected a trial state.
+    let short =
         config.with_max_iterations(config.max_iterations().min(quarantine::RESOLVE_ITERATIONS));
+    // The next round: its problem when not the input or its restriction, `kept` and `quarantined`
+    // (the index in `problem` of each of its points, and how many points it holds out), its
+    // budget, the groups it holds and the work of the discarded rounds since the last certified
+    // one.
     let mut restricted: Option<BundleProblem> = None;
-    let mut origin = None;
-    for _ in 0..quarantine::MAX_RESOLVES {
-        // A point that vetoed a step of the cameras is weak at the end and held the whole solve
-        // back, so the re-solve without the weak points gets the full iteration budget.
-        let vetoed = !changes_physical_scale && rejected_candidate;
-        if !vetoed && !needs_resolve(&solution) {
-            break;
+    let mut round_config = config;
+    let mut held = Vec::new();
+    let mut earlier = None;
+    let mut point_rounds = 0;
+    // The last certified round: its solution, `kept` and `quarantined`; and the report of the
+    // certified rounds before it.
+    let mut certified: Option<(Solution, Vec<usize>, usize)> = None;
+    let mut origin: Option<SolveReport> = None;
+    loop {
+        let current = restricted
+            .as_ref()
+            .or(input_restriction.as_ref())
+            .unwrap_or(problem);
+        let round = match solve_round(current, round_config, &held, earlier.as_ref()) {
+            Ok(round) => round,
+            Err(error) => return last_certified_or(error, problem, certified, origin.as_ref()),
+        };
+        let (solution, rejected_candidate) = match round {
+            Round::Certified(solution, None, rejected_candidate) => (solution, rejected_candidate),
+            Round::Certified(solution, Some(deactivated), rejected_candidate) => {
+                // The solve took weak blocking points out of its objective: hold them out from
+                // now on, at the positions they had in this round's problem.
+                quarantined += current.points().len() - deactivated.kept.len();
+                kept = deactivated.kept.iter().map(|&point| kept[point]).collect();
+                restricted = Some(deactivated.problem);
+                input_restriction = None;
+                (solution, rejected_candidate)
+            }
+            Round::HoldGroups(groups, work) => {
+                held.extend(groups);
+                held.sort_unstable();
+                earlier = Some(work);
+                round_config = config;
+                if restricted.is_some() {
+                    // Earlier rounds held points out and warm-started: go back to the input.
+                    let dropped = (0..problem.points().len())
+                        .filter(|point| kept.binary_search(point).is_err())
+                        .collect();
+                    match problem.without_points(None, &dropped) {
+                        Ok((input, _)) => restricted = Some(input),
+                        Err(error) => {
+                            let error = SolveError::Internal(error.to_string());
+                            return last_certified_or(error, problem, certified, origin.as_ref());
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        earlier = None;
+        let current = restricted
+            .as_ref()
+            .or(input_restriction.as_ref())
+            .unwrap_or(problem);
+        if let Some((previous, ..)) = certified.take() {
+            origin = Some(match origin {
+                Some(origin) => previous.report().clone().continued_from(&origin),
+                None => previous.report().clone(),
+            });
         }
-        let current = restricted.as_ref().unwrap_or(working);
         let weak: BTreeSet<usize> = solution
             .weak_points(current)
             .into_iter()
             .filter(|&point| !current.points()[point].is_fixed())
             .collect();
-        if weak.is_empty() {
-            break;
+        // The repair holds out the weak points only when the solve failed its own certificate or
+        // could not form or score a trial state (a point veto, or a non-finite point, pose or
+        // cost); a solve that passes keeps the points it could still eliminate. A rescaling solve
+        // cannot hold points out, so a rejected trial state alone does not ask for a repair.
+        let candidate_failed = !changes_physical_scale && rejected_candidate;
+        if weak.is_empty()
+            || point_rounds == quarantine::MAX_RESOLVES
+            || (!candidate_failed && !needs_resolve(&solution))
+        {
+            return lift(problem, solution, &kept, quarantined, origin.as_ref());
+        }
+        // A held-out point would keep its input position while the scene rescales, so a
+        // rescaling solve that fails its own certificate is refused.
+        if changes_physical_scale {
+            return Err(SolveError::Unsupported(
+                "native BA cannot change its physical baseline while holding out points".to_owned(),
+            ));
         }
         let Ok((next, next_kept)) = current.without_points(Some(&solution), &weak) else {
-            break;
+            return lift(problem, solution, &kept, quarantined, origin.as_ref());
         };
-        let Ok((resolved, resolved_rejected_candidate)) =
-            solve_once(&next, if vetoed { config } else { retry })
-        else {
-            break;
-        };
-        rejected_candidate = resolved_rejected_candidate;
-        kept = next_kept.iter().map(|&point| kept[point]).collect();
-        quarantined += weak.len();
-        let previous = std::mem::replace(&mut solution, resolved);
-        origin = Some(match origin {
-            Some(origin) => previous.report().clone().continued_from(&origin),
-            None => previous.report().clone(),
-        });
-        restricted = Some(next);
-    }
-    if changes_physical_scale && quarantined > 0 {
-        return Err(SolveError::Unsupported(
-            "native BA cannot change its physical baseline while holding out points".to_owned(),
+        // The next round starts where this one ended, in the same loss.
+        round_config = if rejected_candidate { config } else { short }.resuming();
+        let next_kept = next_kept.iter().map(|&point| kept[point]).collect();
+        certified = Some((
+            solution,
+            std::mem::replace(&mut kept, next_kept),
+            quarantined,
         ));
+        quarantined += weak.len();
+        restricted = Some(next);
+        input_restriction = None;
+        point_rounds += 1;
     }
+}
+
+/// The last certified round's solution, lifted back to `problem`, or `error` when no round was
+/// certified.
+fn last_certified_or(
+    error: SolveError,
+    problem: &BundleProblem,
+    certified: Option<(Solution, Vec<usize>, usize)>,
+    origin: Option<&SolveReport>,
+) -> Result<Solution, SolveError> {
+    match certified {
+        Some((solution, kept, quarantined)) => lift(problem, solution, &kept, quarantined, origin),
+        None => Err(error),
+    }
+}
+
+/// `solution` of a problem restricted to the points `kept` of `problem`, lifted back to `problem`
+/// with the `quarantined` others at their input positions, its report continuing `origin`.
+fn lift(
+    problem: &BundleProblem,
+    solution: Solution,
+    kept: &[usize],
+    quarantined: usize,
+    origin: Option<&SolveReport>,
+) -> Result<Solution, SolveError> {
     if quarantined == 0 {
-        // Nothing was held out: the solution already belongs to `problem`.
+        // Nothing was held out, so no round before this one was certified: the solution already
+        // belongs to `problem`.
         return Ok(solution);
     }
     solution
-        .lifted(problem, &kept, origin.as_ref(), quarantined)
+        .lifted(problem, kept, origin, quarantined)
         .map_err(reporting::map_solution_error)
 }
 
@@ -366,34 +555,43 @@ fn needs_resolve(solution: &Solution) -> bool {
         || matches!(solution.report().status(), SolveStatus::Degenerate)
 }
 
-/// A solve's solution, and whether the pass that produced it rejected a trial state it could not
-/// form or score ([`crate::StepRejections::candidate`]).
-type Solved = Result<(Solution, bool), SolveError>;
-
-/// One solve of `problem`, without holding out points.
-fn solve_once(problem: &BundleProblem, config: SolveConfig) -> Solved {
+/// One round of [`solve_with_quarantine`]: the solve of `problem`, with the `held` intrinsic groups
+/// fixed at their values in it under self-calibration, its report counting the `earlier` work.
+fn solve_round(
+    problem: &BundleProblem,
+    config: SolveConfig,
+    held: &[usize],
+    earlier: Option<&SparseBundleAdjustmentReport>,
+) -> Result<Round, SolveError> {
     config.validate()?;
-    let solution = if matches!(problem.residual_space(), ResidualSpace::Angular) {
-        solve_angular(problem, &config)?.canonicalize_roundoff_non_descent(problem)
-    } else if has_free_intrinsics(problem) {
-        // The report adds up every hold pass, so the veto flag comes from the last pass, whose
-        // state the solution holds.
-        let (solution, rejected_candidate) = solve_self_calibrating(problem, &config)?;
-        return Ok((
-            solution.canonicalize_roundoff_non_descent(problem),
-            rejected_candidate,
-        ));
-    } else if can_use_two_view(problem) {
-        solve_two_view(problem, &config)?.canonicalize_roundoff_non_descent(problem)
-    } else {
-        solve_calibrated(problem, &config)?
-    };
-    let rejected_candidate = solution.report().diagnostics().step_rejections().candidate > 0;
-    Ok((solution, rejected_candidate))
+    let (solution, deactivated, vetoed) =
+        if matches!(problem.residual_space(), ResidualSpace::Angular) {
+            let solution =
+                solve_angular(problem, &config)?.canonicalize_roundoff_non_descent(problem);
+            (solution, None, false)
+        } else if has_free_intrinsics(problem) {
+            return solve_self_calibrating(problem, &config, held, earlier);
+        } else {
+            solve_calibrated(problem, &config)?
+        };
+    Ok(certified_round(solution, deactivated, vetoed))
 }
 
-/// The sparse multi-view solve of a problem with fixed intrinsics.
-fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Solution, SolveError> {
+/// The certified round of a solve that reached `solution`, without the `deactivated` points it
+/// took out of its objective: a veto the solve absorbed by taking the vetoing point out
+/// (`vetoed`) counts as a rejected candidate, as a rejected veto does.
+fn certified_round(solution: Solution, deactivated: Option<Deactivated>, vetoed: bool) -> Round {
+    let rejected_candidate =
+        vetoed || solution.report().diagnostics().step_rejections().candidate > 0;
+    Round::Certified(solution, deactivated, rejected_candidate)
+}
+
+/// The sparse multi-view solve of a problem with fixed intrinsics, restricted to the points it
+/// kept in its objective, and whether it took out a point that vetoed a candidate.
+fn solve_calibrated(
+    problem: &BundleProblem,
+    config: &SolveConfig,
+) -> Result<(Solution, Option<Deactivated>, bool), SolveError> {
     let mut lowered = Lowered::try_calibrated(problem)?;
     let measurements = if lowered.observation_intrinsics.is_empty() {
         MultiViewMeasurements::FixedPerspective {
@@ -426,13 +624,32 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
         workspace_options(config),
     )
     .map_err(map_native_error)?
-    .single_use();
+    .single_use()
+    .resuming(config.resumes());
+    // A translation-only solve's observability probe reads every track of `lowered`, so it keeps
+    // every point in its objective, as does a solve that changes the physical scale. The probe
+    // runs only when each pose sees through one camera and no camera is distorted, fisheye or
+    // spherical.
+    let probes_observability = lowered.pose_variables() == CameraPoseVariables::TranslationOnly
+        && !lowered.fixed_points.iter().any(|fixed| *fixed)
+        && lowered.observation_intrinsics.is_empty()
+        && !lowered.cameras.iter().any(
+            |camera| matches!(camera, Camera::BrownConrady(camera) if camera.has_distortion()),
+        )
+        && !has_wide_angle_camera(&lowered.cameras)
+        && can_probe_scale_representative(problem)
+        && !matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free);
+    if !probes_observability && !changes_physical_scale(problem)? {
+        workspace = workspace.with_point_reactivation();
+    }
+    let options = solver_options(problem, config)?;
+    workspace = workspace.with_input_copy_for(options);
+    // The budget counts the deactivation storage and the copy of the input too.
     check_workspace_budget(
         "native BA",
         workspace.execution_decision().budgeted_workspace_bytes(),
         config,
     )?;
-    let options = solver_options(problem, config)?;
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut lowered.poses,
         &mut lowered.points,
@@ -445,38 +662,39 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
         crate::numerics::refine::NoiseModel::Unit,
     )
     .map_err(map_native_error)?;
-    let observability = if lowered.pose_variables() == CameraPoseVariables::TranslationOnly
-        && !lowered.fixed_points.iter().any(|fixed| *fixed)
-        && !lowered
-            .cameras
-            .iter()
-            .any(|camera| matches!(camera, Camera::BrownConrady(camera) if camera.has_distortion()))
-        && !has_wide_angle_camera(&lowered.cameras)
-        && can_probe_scale_representative(problem)
-        && !matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
-    {
-        Some(probe_lowered(problem, &lowered)?)
-    } else {
-        None
-    };
+    // The workspace is the largest storage of the solve: release it before the solution and the
+    // restricted problem are built, keeping only what they read from it.
     let mut rank_deficient_poses: Vec<usize> = workspace
         .rank_deficient_cameras()
         .iter()
         .filter_map(|&camera| lowered.camera_source_order.get(camera).copied())
         .collect();
     rank_deficient_poses.sort_unstable();
-    raise(
+    let deactivated_points = workspace.deactivated_points().to_vec();
+    let vetoed = workspace.deactivated_a_vetoing_point();
+    drop(workspace);
+    let observability = if probes_observability {
+        Some(probe_lowered(problem, &lowered)?)
+    } else {
+        None
+    };
+    let solution = raise(
         problem,
         &lowered,
         &report,
         observability,
         unobserved_free_intrinsics(problem),
-    )
-    .map(|solution| {
-        solution
-            .with_rank_deficient_poses(rank_deficient_poses)
-            .canonicalize_roundoff_non_descent(problem)
-    })
+    )?
+    .with_rank_deficient_poses(rank_deficient_poses);
+    let (solution, deactivated) = without_deactivated(problem, solution, &deactivated_points)?;
+    let solved = deactivated
+        .as_ref()
+        .map_or(problem, |restricted| &restricted.problem);
+    Ok((
+        solution.canonicalize_roundoff_non_descent(solved),
+        deactivated,
+        vetoed,
+    ))
 }
 
 /// Whether a fixed camera of `cameras` is fisheye or spherical, which the fixed-rotation
@@ -529,15 +747,6 @@ pub(super) fn single_pose_intrinsics(problem: &BundleProblem) -> Option<Vec<usiz
         }
     }
     Some(indices)
-}
-
-/// Specialized track layouts require one exposure per pose and point.
-pub(super) fn has_repeated_pose_points(problem: &BundleProblem) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
-    problem
-        .observations()
-        .iter()
-        .any(|row| !seen.insert((row.pose(), row.point())))
 }
 
 /// Whether the fixed-rotation probe can represent the solve's scale gauge. The probe holds the
