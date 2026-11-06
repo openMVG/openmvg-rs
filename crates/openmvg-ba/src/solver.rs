@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use nalgebra::{Matrix2x3, Matrix3, Point3};
+use nalgebra::{Matrix2x3, Matrix3, Matrix6, Point3};
 use openmvg_core::camera::{Camera, CameraModel, PinholeCamera};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
@@ -10,7 +10,7 @@ use crate::{
     BundleObservation, BundleProblem, BundleState, IntrinsicVariables, ResidualScale, ResidualSpace,
 };
 
-/// Native linear-solver policy requested by the caller.
+/// How the native adjuster solves the linear system of each step.
 ///
 /// Each Levenberg-Marquardt step solves a linear system over every pose, intrinsic and point.
 /// The native adjuster first eliminates the points: each point's 3 × 3 block is independent, so
@@ -20,22 +20,22 @@ use crate::{
 ///
 /// # When to change it
 ///
-/// Keep [`Auto`](Self::Auto): it factors the camera system exactly on small and medium problems,
-/// and switches to the iterative solver on large, densely connected ones or when the factorization
-/// does not fit the workspace budget. Choose [`Direct`](Self::Direct) to force the exact
-/// factorization, raising [`SolveConfig::with_workspace_budget_bytes`] if it does not fit. Choose
-/// [`Iterative`](Self::Iterative) to keep memory low even when the factorization would fit; its
-/// steps are approximate, so it usually needs more iterations. Each choice is deterministic, but
-/// the two take different steps, so their results can differ within the convergence tolerances.
-/// [`SolveDiagnostics::linear_solver`] reports the one that ran.
+/// Keep [`Auto`](Self::Auto): it factors the camera system exactly on small and medium
+/// problems, and switches to the iterative solver on large, densely connected ones or when the
+/// factorization does not fit the workspace budget. Choose [`Direct`](Self::Direct) to force the
+/// exact factorization, raising [`SolveConfig::with_workspace_budget_bytes`] if it does not fit.
+/// Choose [`Iterative`](Self::Iterative) to keep memory low even when the factorization would
+/// fit; its steps are approximate, so it usually needs more iterations. Each choice is
+/// deterministic, but the two take different steps, so their results can differ within the
+/// convergence tolerances. [`SolveDiagnostics::linear_solver`] reports the one that ran.
 ///
 /// Every solve ends with an exact rank check of the camera system, which
 /// [`Solution::audit_for_commit`] needs, even when the iterative solver took the steps. Only
-/// under an explicit [`SolveConfig::with_workspace_budget_bytes`] can `Auto` skip it, when the
-/// check fits beside no storage of the iterative solver that fits the budget: `Auto` takes a
-/// smaller storage that leaves room for the check over a larger one that does not, so a larger
-/// budget never loses a check that a smaller one keeps. The report's observability is then
-/// [`Observability::NotAssessed`](crate::Observability::NotAssessed) and the audit fails. Raise
+/// `Auto` under an explicit [`SolveConfig::with_workspace_budget_bytes`] can skip it, when no
+/// storage of the iterative solver within the budget leaves room for the check. `Auto` prefers a
+/// smaller storage that leaves room for the check, so a larger budget never loses a check that a
+/// smaller one keeps. A skipped check reports
+/// [`Observability::NotAssessed`](crate::Observability::NotAssessed), and the audit fails: raise
 /// the budget, or choose `Iterative`, which always keeps the check. The budget is not the only
 /// cause: a [`SolveStatus::Skipped`] result whose solve had moved reports `NotAssessed` too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,15 +136,14 @@ impl SolveConfig {
 
     /// Bound the linear-solver workspace, in bytes; must be positive.
     ///
-    /// The native adjuster selects its linear-solver strategy against this budget and
-    /// refuses, before iterating, any solve whose workspace exceeds it. The workspace is
-    /// counted with every worker thread the problem size admits, even on a smaller thread pool,
-    /// so the same budget makes the same decision on every machine, and with the numeric storage
-    /// a solve allocates after it starts, such as the factorization of the iterative solver's
-    /// exact steps and final rank check. The count leaves out the index structures of the exact
-    /// system (its sparsity pattern, the map that assembles it and the symbolic factorization),
-    /// which a solve builds at its start or at its first exact step, so the memory a solve holds
-    /// can exceed the budget by them.
+    /// The native adjuster selects its linear-solver strategy against this budget and refuses,
+    /// before iterating, a solve whose workspace exceeds it
+    /// ([`SolveError::ResourceExhausted`]). The count includes every worker thread the problem
+    /// size admits, even on a smaller thread pool, so the same budget makes the same decision on
+    /// every machine, and the numeric storage a solve allocates after it starts, such as the
+    /// factorization behind the iterative solver's exact steps and final rank check. It leaves
+    /// out the index structures of the exact system (its sparsity pattern, its assembly map and
+    /// its symbolic factorization), so the memory a solve holds can exceed the budget by them.
     #[must_use]
     pub const fn with_workspace_budget_bytes(mut self, workspace_budget_bytes: u128) -> Self {
         self.workspace_budget_bytes = Some(workspace_budget_bytes);
@@ -161,9 +160,14 @@ impl SolveConfig {
         self.workspace_budget_bytes
     }
 
-    /// Check the iteration limit, tolerances, and workspace budget.
+    /// Check the iteration limit, tolerances and workspace budget.
     ///
     /// Bundle adjusters call this when a solve starts.
+    ///
+    /// # Errors
+    ///
+    /// [`SolveError::InvalidConfig`] naming the first setting that is zero, negative or not
+    /// finite.
     pub fn validate(&self) -> Result<(), SolveError> {
         if self.max_iterations == 0 {
             return Err(SolveError::InvalidConfig("max_iterations must be positive"));
@@ -213,7 +217,7 @@ pub enum ConvergenceReason {
     Step,
 }
 
-/// Numerical termination state returned by a bundle adjustment (BA) implementation.
+/// How a solve ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SolveStatus {
@@ -317,7 +321,8 @@ impl ObservabilityDiagnostics {
     }
 }
 
-/// Stationarity measured from a fresh linearization with zero LM damping.
+/// Stationarity of the returned state, measured from a fresh linearization with zero
+/// Levenberg-Marquardt damping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StationarityAudit {
     scaled_gradient_inf_norm: f64,
@@ -413,7 +418,7 @@ impl SolveDiagnostics {
         self
     }
 
-    /// Attach the reduced-system rank evidence.
+    /// For adjuster implementers: attach the rank evidence of the reduced camera system.
     #[must_use]
     pub const fn with_observability_details(mut self, details: ObservabilityDiagnostics) -> Self {
         self.observability_details = Some(details);
@@ -428,10 +433,9 @@ impl SolveDiagnostics {
         self
     }
 
-    /// The linear solver that solved the camera system: [`LinearSolver::Direct`] or
-    /// [`LinearSolver::Iterative`], so with [`LinearSolver::Auto`] this is the one it chose
-    /// from the problem's structure and the workspace budget. `None` when the adjuster does not
-    /// report it.
+    /// The linear solver that solved the camera system, [`LinearSolver::Direct`] or
+    /// [`LinearSolver::Iterative`]: under [`LinearSolver::Auto`], the one it chose. `None` when
+    /// the adjuster does not report it.
     #[must_use]
     pub const fn linear_solver(self) -> Option<LinearSolver> {
         self.linear_solver
@@ -450,8 +454,7 @@ impl SolveDiagnostics {
         self.rejected_step_count
     }
 
-    /// The rejected trial steps by reason, as recorded by [`Self::with_step_rejections`];
-    /// all zero when the solver did not record them.
+    /// The rejected trial steps by reason; all zero when the adjuster did not record them.
     #[must_use]
     pub const fn step_rejections(self) -> StepRejections {
         self.step_rejections
@@ -490,22 +493,22 @@ impl SolveDiagnostics {
         self.quarantined_point_count
     }
 
-    /// Final observations outside the camera model's unambiguous inverse domain.
+    /// Observations whose pixel the final camera model cannot unproject to a unique bearing.
     ///
-    /// `None` means the returned state was not reassessed. A nonzero count does not
-    /// invalidate the objective: robust outliers may remain.
+    /// `None` when the returned state was not reassessed. A nonzero count does not fail the
+    /// audit: such observations can be outliers that the robust loss set aside.
     #[must_use]
     pub const fn noninvertible_observation_count(self) -> Option<usize> {
         self.noninvertible_observation_count
     }
 
-    /// Reduced-system rank evidence, when the implementation measured it.
+    /// Rank evidence of the reduced camera system, when the adjuster measured it.
     #[must_use]
     pub const fn observability_details(self) -> Option<ObservabilityDiagnostics> {
         self.observability_details
     }
 
-    /// Discard certificates whose evaluated geometry is no longer the returned state.
+    /// Discard the certificates, which describe a state other than the returned one.
     #[cfg(feature = "faer")]
     fn invalidate_returned_state(&mut self) {
         self.stationarity = None;
@@ -530,6 +533,9 @@ pub struct SolveReport {
     diagnostics: SolveDiagnostics,
     unconstrained_intrinsics: Vec<usize>,
     rank_deficient_poses: Vec<usize>,
+    /// What the solve found about the sensors; `None` when it found nothing, so that a report
+    /// without sensors stays small.
+    sensors: Option<Box<SensorEvidence>>,
     observation_count: Option<usize>,
     inlier_count: Option<usize>,
     final_inlier_rmse: Option<f64>,
@@ -570,6 +576,7 @@ impl SolveReport {
             diagnostics,
             unconstrained_intrinsics: Vec::new(),
             rank_deficient_poses: Vec::new(),
+            sensors: None,
             observation_count: None,
             inlier_count: None,
             final_inlier_rmse: None,
@@ -584,8 +591,9 @@ impl SolveReport {
         self
     }
 
-    /// Accumulate the work of an earlier solve. If point domains differ, final lifting
-    /// recomputes both metrics on the final retained domain before returning the report.
+    /// Add the work of an earlier solve, and take its initial objective and RMSE. When the two
+    /// solves cover different points, [`Solution::lifted`] recomputes both metrics over the
+    /// observations it keeps.
     #[cfg(feature = "faer")]
     pub(crate) fn continued_from(mut self, first: &Self) -> Self {
         self.initial_objective = first.initial_objective;
@@ -612,47 +620,51 @@ impl SolveReport {
         self.iteration_count
     }
 
-    /// Robust objective at the original input state, summed over the same observations
-    /// used for [`Self::final_objective`]. Native quarantined points are excluded from both;
-    /// [`Solution::quarantined_points`] and [`Self::observation_count`] identify this scope.
+    /// Objective at the input state, over the same observations as [`Self::final_objective`].
+    ///
+    /// Both leave out the observations of the [quarantined points](Solution::quarantined_points);
+    /// [`Self::observation_count`] counts the rest.
     #[must_use]
     pub const fn initial_objective(&self) -> f64 {
         self.initial_objective
     }
 
-    /// Robust objective at the returned state on the same domain as the initial objective.
+    /// Objective at the returned state, over the same observations as
+    /// [`Self::initial_objective`].
     #[must_use]
     pub const fn final_objective(&self) -> f64 {
         self.final_objective
     }
 
-    /// Root-mean-square unweighted observation residual norm at the original input state,
-    /// in pixels or radians, on the same retained domain as [`Self::final_rmse`].
+    /// Root mean square of the residual norms at the input state, without robust weighting, in
+    /// the problem's residual unit, over the same observations as [`Self::final_rmse`].
     #[must_use]
     pub const fn initial_rmse(&self) -> f64 {
         self.initial_rmse
     }
 
-    /// Root-mean-square observation residual norm at the returned state, without robust
-    /// weighting, in the problem's residual unit.
+    /// Root mean square of the residual norms at the returned state, without robust weighting,
+    /// in the problem's residual unit.
     #[must_use]
     pub const fn final_rmse(&self) -> f64 {
         self.final_rmse
     }
 
-    /// Observations contributing to both initial and final metrics.
+    /// Observations behind the initial and final metrics: every observation but those of
+    /// quarantined points.
     ///
-    /// A standalone report is unbound (`None`). [`Solution`] binds the count to its problem and
-    /// excludes observations of explicitly quarantined points; always `Some` in the report of a
+    /// `None` until a [`Solution`] is built against its problem; always `Some` in the report of a
     /// returned solution.
     #[must_use]
     pub const fn observation_count(&self) -> Option<usize> {
         self.observation_count
     }
 
-    /// Retained observations whose final residual is within the robust-loss scale: every
-    /// retained observation under [`RobustLoss::Squared`](crate::RobustLoss::Squared). `None`
-    /// until a [`Solution`] is built against its problem; also `None` when some counted
+    /// Observations counted by [`Self::observation_count`] whose final residual is within the
+    /// robust-loss scale; all of them under
+    /// [`RobustLoss::Squared`](crate::RobustLoss::Squared).
+    ///
+    /// `None` until a [`Solution`] is built against its problem; also `None` when some counted
     /// observation cannot be evaluated at the returned state, such as a point behind its camera.
     #[must_use]
     pub const fn inlier_count(&self) -> Option<usize> {
@@ -663,7 +675,7 @@ impl SolveReport {
     /// radians; `None` before a [`Solution`] is built, when no observation is within the scale,
     /// or when some counted observation cannot be evaluated at the returned state.
     ///
-    /// [`Self::final_rmse`] counts every retained observation, so a few wrong matches dominate it
+    /// [`Self::final_rmse`] counts every observation, so a few wrong matches dominate it
     /// even when a robust loss kept them from pulling the solution. This figure keeps only the
     /// observations within the loss scale, the ones [`Self::inlier_count`] counts, and equals
     /// [`Self::final_rmse`] under [`RobustLoss::Squared`](crate::RobustLoss::Squared). Under a
@@ -680,10 +692,13 @@ impl SolveReport {
         self.diagnostics
     }
 
-    /// Free intrinsic groups held by the solve attempt, in ascending order: no observation uses
-    /// them, their observations did not constrain them, or their refined values no longer
-    /// unprojected every pixel of the image. The list stays when the adjuster returns the input
-    /// state instead of its result.
+    /// Free intrinsic blocks the solve held at their input values, as indices into
+    /// [`BundleProblem::intrinsics`], in ascending order: no observation uses them, their
+    /// observations do not constrain them, or their refined values do not unproject every pixel
+    /// of the image.
+    ///
+    /// The list describes the solve, so it stays when the adjuster returns the input state
+    /// instead of its result.
     #[must_use]
     pub fn unconstrained_intrinsics(&self) -> &[usize] {
         &self.unconstrained_intrinsics
@@ -696,23 +711,25 @@ impl SolveReport {
     /// [`Observability::RankDeficient`]: along a near-null direction of the camera system the
     /// objective hardly changes, so the solution can drift along it. Such directions often lie on
     /// a few weakly attached cameras, such as a camera whose points all lie on one line, or two
-    /// cameras that share few points with the rest of the scene. The native multi-view solve with
-    /// fixed intrinsics locates the weakest one, the eigenvector of the smallest eigenvalue of
-    /// the camera system scaled to a unit diagonal, and lists the poses it moves most: as many as
-    /// its participation ratio 1 / Σ eᵢ², the effective number of poses it moves, rounded to the
+    /// cameras that share few points with the rest of the scene. The native solve with fixed
+    /// intrinsics locates the weakest one, the eigenvector of the smallest eigenvalue of the
+    /// camera system scaled to a unit diagonal, and lists the poses it moves most: as many as its
+    /// participation ratio 1 / Σ eᵢ² (the effective number of poses it moves) rounded to the
     /// nearest integer, largest share eᵢ of its energy first. This selection rule may change.
     ///
-    /// The list names where the weakest direction lies, not every weak pose: other weak directions
-    /// may remain. A short list means the rest of the scene is better determined: remove these
-    /// poses, with the points only they see, and solve again ([`RobustLoss`](crate::RobustLoss)
-    /// says how to start from a result), which locates the next weak direction if one remains. A
-    /// list that covers most poses means the weak spot is the anchor or the gauge: the direction
-    /// moves nearly every camera together against what the solve holds, and removing them does not
+    /// The list names where the weakest direction lies, not every weak pose. A short list means
+    /// the rest of the scene is better determined: remove these poses, with the points only they
+    /// see, and solve again ([`RobustLoss`](crate::RobustLoss) says how to start from a result),
+    /// which locates the next weak direction if one remains. A list that
+    /// covers most poses means the weak spot is the anchor or the gauge: the direction moves
+    /// nearly every camera together against what the solve holds, and removing them does not
     /// help.
     ///
-    /// The list is empty when the observability is not [`Observability::RankDeficient`], and for
-    /// the solves that do not locate the direction: angular residuals and self-calibration, which
-    /// lists only the free poses no observation sees.
+    /// The list is empty when the observability is not [`Observability::RankDeficient`]. A
+    /// self-calibrating native solve locates the direction only for its free sensors
+    /// ([`Self::rank_deficient_sensors`]); this list then holds only the free poses no
+    /// observation sees. Only the native adjuster fills it; a report built by another
+    /// [`BundleAdjuster`] leaves it empty.
     #[must_use]
     pub fn rank_deficient_poses(&self) -> &[usize] {
         &self.rank_deficient_poses
@@ -724,6 +741,93 @@ impl SolveReport {
         self.rank_deficient_poses = poses;
         self
     }
+
+    /// Free sensors the solve held at their input values because no observed view is seen
+    /// through them, as indices into [`BundleProblem::sensors`] in ascending order.
+    ///
+    /// A sensor held to fix a rig's body frame, as [`Gauge`](crate::Gauge) explains, is not
+    /// listed: like the anchor pose, it is a choice of reference, not a failure. Only the native
+    /// adjuster fills it; a report built by another [`BundleAdjuster`] leaves it empty.
+    #[must_use]
+    pub fn unconstrained_sensors(&self) -> &[usize] {
+        self.sensors
+            .as_ref()
+            .map_or(&[], |sensors| &sensors.unconstrained)
+    }
+
+    /// The free sensors that the weakest direction of a rank-deficient solve moves, as indices
+    /// into [`BundleProblem::sensors`] in ascending order.
+    ///
+    /// The native solve, calibrated or self-calibrating, locates the weakest direction as
+    /// [`Self::rank_deficient_poses`] describes, and selects the free sensors it moves by the
+    /// same participation ratio over the poses and the sensors. A mounting the motion cannot
+    /// reveal appears here: the rotation about the axis of a body that only turns about one axis,
+    /// or the lever arm of a camera that shares no point with the others on a body that only
+    /// translates. A sensor listed here needs more varied motion, or a fixed mounting.
+    ///
+    /// The list is empty when the observability is not [`Observability::RankDeficient`], and
+    /// when the weakest direction moves no free sensor. Only the native adjuster fills it; a
+    /// report built by another [`BundleAdjuster`] leaves it empty.
+    #[must_use]
+    pub fn rank_deficient_sensors(&self) -> &[usize] {
+        self.sensors
+            .as_ref()
+            .map_or(&[], |sensors| &sensors.rank_deficient)
+    }
+
+    /// The marginal covariance of free sensor `sensor`'s mounting at the returned state, or
+    /// `None` when the solve did not assess it.
+    ///
+    /// The six coordinates are the turn of the sensor's axes, a rotation vector in body axes,
+    /// then its center (the lever arm) in body coordinates: a small change `(δθ, δc)` turns the
+    /// sensor-to-body rotation `Rᵀ` into `exp([δθ]×) Rᵀ` and moves the center to `c + δc`. The
+    /// matrix is the sensor's block of the inverse of the Gauss-Newton information of the camera
+    /// system at the returned state, with the points eliminated and the robust loss's weights,
+    /// for residuals of unit standard deviation: multiply it by the variance of a residual, in
+    /// pixels² or radians², for a measured noise level. It answers how well the observations
+    /// determine the mounting given what the solve holds: the anchor, the scale baseline and any
+    /// sensor held for the rig's body frame. A mounting the observations nearly cannot determine
+    /// shows a large variance along its weak direction; one they cannot determine at all fails
+    /// the rank check instead ([`Self::rank_deficient_sensors`]).
+    ///
+    /// The native solve, calibrated or self-calibrating, computes it for each refined sensor when
+    /// the rank check of its [certificate](crate#accepting-a-result) finds full rank, from the
+    /// factorization of that check. It is `None` for a fixed or held sensor, when the rank check
+    /// failed or did not run, when the camera system lies so near the check's cutoff that the
+    /// matrix would be inaccurate or not positive definite, and when the returned state is not
+    /// the state the check assessed. Only the native adjuster fills it; a report built by another
+    /// [`BundleAdjuster`] gives `None`.
+    #[must_use]
+    pub fn sensor_covariance(&self, sensor: usize) -> Option<&Matrix6<f64>> {
+        self.sensors.as_ref()?.covariances.get(sensor)?.as_ref()
+    }
+
+    /// Record the free sensors that the solve held for want of observations.
+    #[cfg(feature = "faer")]
+    pub(crate) fn with_unconstrained_sensors(mut self, sensors: Vec<usize>) -> Self {
+        if !sensors.is_empty() || self.sensors.is_some() {
+            self.sensors.get_or_insert_default().unconstrained = sensors;
+        }
+        self
+    }
+
+    /// Forget the sensor covariances, which describe a state other than the returned one.
+    #[cfg(feature = "faer")]
+    fn clear_sensor_covariances(&mut self) {
+        if let Some(sensors) = self.sensors.as_mut() {
+            sensors.covariances.clear();
+        }
+    }
+}
+
+/// What a solve found about the sensors: the free ones it held for want of observations, those a
+/// rank deficiency lies on, and each sensor's marginal covariance, one per problem sensor or none
+/// at all.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SensorEvidence {
+    unconstrained: Vec<usize>,
+    rank_deficient: Vec<usize>,
+    covariances: Vec<Option<Matrix6<f64>>>,
 }
 
 /// Whether two poses have the same rotation and center bits.
@@ -910,7 +1014,9 @@ fn pinhole_variables_respected(
                 && initial.principal_y() == candidate.principal_y()))
 }
 
-/// Owned proposal returned by a bundle-adjustment implementation.
+/// The refined state a bundle adjuster returns, and the [`SolveReport`] of its solve.
+///
+/// Check it before you use it, as [Accepting a result](crate#accepting-a-result) lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
     poses: Vec<WorldToCameraPose>,
@@ -927,6 +1033,22 @@ impl Solution {
     #[cfg(feature = "faer")]
     pub(crate) fn with_rank_deficient_poses(mut self, poses: Vec<usize>) -> Self {
         self.report = self.report.with_rank_deficient_poses(poses);
+        self
+    }
+
+    /// This solution, its report listing the sensors that its rank deficiency lies on and each
+    /// sensor's marginal covariance, one per problem sensor or none at all.
+    #[cfg(feature = "faer")]
+    pub(crate) fn with_sensor_certificate(
+        mut self,
+        rank_deficient: Vec<usize>,
+        covariances: Vec<Option<Matrix6<f64>>>,
+    ) -> Self {
+        if !rank_deficient.is_empty() || !covariances.is_empty() || self.report.sensors.is_some() {
+            let sensors = self.report.sensors.get_or_insert_default();
+            sensors.rank_deficient = rank_deficient;
+            sensors.covariances = covariances;
+        }
         self
     }
 
@@ -1202,9 +1324,8 @@ impl Solution {
     ///
     /// # Errors
     ///
-    /// [`SolutionError::ResidualSpaceMismatch`] if `problem` uses another residual space, and
-    /// [`SolutionError::ShapeMismatch`] if its pose, intrinsic or point count differs from this
-    /// solution's: `problem` must be the problem this solution answers.
+    /// [`SolutionError::ResidualSpaceMismatch`] if `problem` uses another residual space, and the
+    /// errors of [`Self::view_poses`]: `problem` must be the problem this solution answers.
     pub fn observation_residuals(
         &self,
         problem: &BundleProblem,
@@ -1301,12 +1422,13 @@ impl Solution {
                 .iter()
                 .map(|sensor| sensor.body_to_sensor().clone())
                 .collect();
-            // The input's rank and gradient need not match the accepted proposal.
-            // Quarantine scope and held-intrinsic attempt decisions remain unchanged.
+            // The certificates describe the proposal, not the input. The quarantine and the held
+            // intrinsic groups describe the solve, so they stay.
             self.report.diagnostics.invalidate_returned_state();
+            self.report.clear_sensor_covariances();
         }
-        // Exact same-geometry proposals keep their fresh certificates. Both paths
-        // report the returned input metrics while retaining actual attempted work.
+        // A proposal with the input's exact geometry keeps its certificates. Either way the
+        // report gives the input's metrics and keeps the counts of the work done.
         self.report.initial_objective = input_objective;
         self.report.final_objective = input_objective;
         self.report.initial_rmse = input_rmse;
@@ -1346,14 +1468,13 @@ impl Solution {
                 .all(|(sensor, input)| same_pose_bits(sensor, input.body_to_sensor()))
     }
 
-    /// Weak points of this solution: points seen by cameras that cannot project them, sitting on
-    /// an observing camera center, seen along a single ray, or so poorly constrained that
-    /// eliminating them would cost the camera system its precision. The crate documentation's
-    /// [weak and quarantined points](crate#weak-and-quarantined-points) section explains them.
+    /// Weak points of this solution, in ascending order: points seen by cameras that cannot
+    /// project them, sitting on an observing camera center, seen along a single ray, or so poorly
+    /// constrained that eliminating them would cost the camera system its precision.
     ///
-    /// Such a point carries no usable depth, so landmarks built from it must not be trusted. The
-    /// native adjuster already holds them out of the system it solves
-    /// ([`SolveDiagnostics::quarantined_point_count`]); this lists them for any solution.
+    /// The list includes the quarantined points and never a fixed point. A weak point carries no
+    /// usable depth, so do not trust a landmark built from it. The crate documentation's
+    /// [weak and quarantined points](crate#weak-and-quarantined-points) section explains them.
     ///
     /// # Errors
     ///
@@ -1433,12 +1554,9 @@ impl Solution {
                 degenerate[*point]
                     || (!problem.points()[*point].is_fixed()
                         && block.is_none_or(|block| {
-                            let eigenvalues = block.symmetric_eigenvalues();
-                            let threshold =
-                                crate::kernel::POINT_BLOCK_QUARANTINE_RCOND * eigenvalues.max();
-                            // A NaN spectrum carries no more information than a singular one.
-                            eigenvalues.min().partial_cmp(&threshold)
-                                != Some(std::cmp::Ordering::Greater)
+                            crate::kernel::point_block_eigenvalue_ratio(&std::array::from_fn(
+                                |row| std::array::from_fn(|column| block[(row, column)]),
+                            )) <= crate::kernel::POINT_BLOCK_QUARANTINE_RCOND
                         }))
             })
             .map(|(point, _)| point)
@@ -1678,7 +1796,7 @@ fn residual_norm(
     norm.is_finite().then_some(norm)
 }
 
-/// Reason an owned proposal cannot be committed.
+/// Reason [`Solution::audit_for_commit`] rejects a solution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuditError {
@@ -1745,7 +1863,7 @@ pub enum SolveError {
     Internal(String),
 }
 
-/// Invalid owned solver output.
+/// Reason a bundle adjuster's returned state or report is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SolutionError {

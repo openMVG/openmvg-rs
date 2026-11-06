@@ -17,12 +17,15 @@ use crate::numerics::refine::{NoiseModel, Options};
 /// Jointly refine shared radial intrinsic groups with fixed blocks and priors.
 ///
 /// Observation topology, group assignment, gauge, and fixed masks must match
-/// workspace construction; coordinates, parameters, and priors may change. An
-/// error leaves all caller-owned state unchanged.
+/// workspace construction; coordinates, parameters, and priors may change.
+/// `sensors` holds the body-to-sensor transforms the views of `measurements`
+/// are seen through, empty when no view has a sensor. An error leaves all
+/// caller-owned state unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
     poses: &mut [RelativePose],
     points: &mut [[f64; 3]],
+    sensors: &mut [RelativePose],
     intrinsic_groups: &mut [RadialCamera],
     camera_to_group: &[usize],
     measurements: SelfCalibratingMeasurements<'_>,
@@ -38,6 +41,7 @@ pub fn refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             poses,
             points,
             lenses: intrinsic_groups,
+            sensors,
         },
         SparseProblem {
             source: ModelSource::Grouped {
@@ -123,6 +127,7 @@ mod exact_final_information_tests {
             let _ = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 poses,
                 points,
+                &mut [],
                 cameras,
                 &mapping,
                 measurements,

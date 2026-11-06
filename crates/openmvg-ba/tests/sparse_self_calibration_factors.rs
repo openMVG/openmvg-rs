@@ -244,6 +244,7 @@ fn grouped_sparse_backends_agree_with_fixed_blocks_and_unary_priors() {
     let sparse = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut sparse_poses,
         &mut sparse_points,
+        &mut [],
         &mut sparse_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -258,6 +259,7 @@ fn grouped_sparse_backends_agree_with_fixed_blocks_and_unary_priors() {
     let retained = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut retained_poses,
         &mut retained_points,
+        &mut [],
         &mut retained_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -272,6 +274,7 @@ fn grouped_sparse_backends_agree_with_fixed_blocks_and_unary_priors() {
     let recomputed = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut recomputed_poses,
         &mut recomputed_points,
+        &mut [],
         &mut recomputed_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -286,6 +289,7 @@ fn grouped_sparse_backends_agree_with_fixed_blocks_and_unary_priors() {
     let point_major = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut point_major_poses,
         &mut point_major_points,
+        &mut [],
         &mut point_major_groups,
         &CAMERA_TO_GROUP,
         measurements,

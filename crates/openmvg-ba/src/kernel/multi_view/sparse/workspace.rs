@@ -267,6 +267,7 @@ pub struct SparseTopology<'a> {
     gauge: ScaleGauge,
     fixed: FixedVariableBlocks<'a>,
     kind: TopologyKind<'a>,
+    free_sensors: &'a [bool],
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +327,7 @@ impl<'a> SparseTopology<'a> {
             camera_count,
             gauge,
             fixed: FixedVariableBlocks::NONE,
+            free_sensors: &[],
             kind: TopologyKind::Calibrated {
                 measurements,
                 pose_charts: PoseCharts::Uniform(pose_variables),
@@ -354,6 +356,7 @@ impl<'a> SparseTopology<'a> {
             camera_count,
             gauge,
             fixed: FixedVariableBlocks::NONE,
+            free_sensors: &[],
             kind: TopologyKind::Calibrated {
                 measurements,
                 pose_charts: PoseCharts::Masks(pose_masks),
@@ -376,6 +379,7 @@ impl<'a> SparseTopology<'a> {
             camera_count,
             gauge,
             fixed: FixedVariableBlocks::NONE,
+            free_sensors: &[],
             kind: TopologyKind::Grouped {
                 intrinsic_group_count,
                 camera_to_group,
@@ -404,6 +408,7 @@ impl<'a> SparseTopology<'a> {
             camera_count,
             gauge,
             fixed: FixedVariableBlocks::NONE,
+            free_sensors: &[],
             kind: TopologyKind::Grouped {
                 intrinsic_group_count,
                 camera_to_group,
@@ -417,6 +422,15 @@ impl<'a> SparseTopology<'a> {
     /// mark no intrinsic block.
     pub const fn with_fixed_blocks(mut self, fixed: FixedVariableBlocks<'a>) -> Self {
         self.fixed = fixed;
+        self
+    }
+
+    /// The same topology with the sensors `free_sensors` marks refined, rotation and
+    /// translation, as blocks of the reduced system next to the cameras and the intrinsic groups;
+    /// one entry per sensor of the views' sensor map, on every camera solver. Without it every
+    /// sensor is held.
+    pub const fn with_free_sensors(mut self, free_sensors: &'a [bool]) -> Self {
+        self.free_sensors = free_sensors;
         self
     }
 }
@@ -473,6 +487,12 @@ pub(super) struct SparseWorkspaceCore {
     /// The cameras that span the near-null direction of the last failed rank certificate, in
     /// workspace order; empty after a certificate that passed.
     pub(super) rank_deficient_cameras: Vec<usize>,
+    /// The free sensors that span it with them, in sensor order.
+    pub(super) rank_deficient_sensors: Vec<usize>,
+    /// The marginal covariance of each free sensor after the last solve's certificate passed with
+    /// no expected null, in sensor order ([`super::direct::sensor_marginals`]); empty otherwise.
+    /// Reserved at construction.
+    pub(super) sensor_covariances: Vec<[f64; 36]>,
     #[cfg(test)]
     pub(super) fail_next_direct_storage_for_test: bool,
     /// What Auto's speed frontier read at construction; `None` where it did not apply.
@@ -491,6 +511,9 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) point_cross_offsets: Vec<usize>,
     /// The intrinsic-group runs of each point's cross rows; empty for calibrated cameras.
     pub(super) group_runs: GroupRuns,
+    /// The block pairs one observation of a rig with free sensors couples, which a direct
+    /// pattern built after construction reads; empty without free sensors.
+    pub(super) rig_block_edges: Vec<(usize, usize)>,
     pub(super) point_inverse_cross_values: PointCrossCache,
 }
 
@@ -551,6 +574,25 @@ impl SparseWorkspaceCore {
             .zip(layout.intrinsic_dimensions)
         {
             sum += squared(&vector[offset..offset + dimension]);
+            covered += dimension;
+        }
+        // A free sensor's translation over its depth, which follows the cameras' depths.
+        let camera_count = layout.offsets.len();
+        for (sensor, (&offset, &dimension)) in layout
+            .sensor_offsets
+            .iter()
+            .zip(layout.sensor_dimensions)
+            .enumerate()
+        {
+            let (rotation, translation) =
+                vector[offset..offset + dimension].split_at(dimension.min(3));
+            let depth = self
+                .camera_depths
+                .get(camera_count + sensor)
+                .copied()
+                .unwrap_or(0.0);
+            let weight = if depth > 0.0 { depth } else { 1.0 };
+            sum += squared(rotation) + weight * weight * squared(translation);
             covered += dimension;
         }
         debug_assert_eq!(covered, vector.len(), "the layout covers the camera vector");
@@ -630,8 +672,8 @@ pub(super) fn block_runs<'a>(
         signature.point_poses(),
         layout.camera_offsets(),
         layout.camera_dimensions(),
-        layout.intrinsic_offsets(),
-        layout.intrinsic_dimensions(),
+        layout.global_offsets(),
+        layout.global_dimensions(),
     )
 }
 
@@ -807,6 +849,35 @@ pub struct SparseWorkspace {
     /// The intrinsic grouping and candidate lenses of a self-calibrating workspace; `None` for
     /// calibrated cameras, which is how the workspace knows its kind.
     pub(super) lenses: Option<CandidateLenses>,
+    /// The view poses and candidate sensors of a workspace whose views are seen through sensors;
+    /// `None` without sensors. A solve takes it out for its duration.
+    pub(super) rig: Option<RigBuffers>,
+}
+
+/// What a workspace whose views are seen through sensors adds: each view's composed pose at the
+/// current and at the candidate state, formed once per state, and the sensor transforms a
+/// candidate step retracts to.
+#[derive(Default)]
+pub(super) struct RigBuffers {
+    pub(super) view_cameras: Vec<RelativePose>,
+    pub(super) candidate_view_cameras: Vec<RelativePose>,
+    pub(super) candidate_sensors: Vec<RelativePose>,
+}
+
+impl RigBuffers {
+    /// Buffers for `view_count` views and `sensor_count` sensors; a larger sensor table grows
+    /// them at its first solve.
+    pub(super) fn new(view_count: usize, sensor_count: usize) -> Self {
+        let identity = RelativePose::new(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.0; 3],
+        );
+        Self {
+            view_cameras: vec![identity; view_count],
+            candidate_view_cameras: vec![identity; view_count],
+            candidate_sensors: vec![identity; sensor_count],
+        }
+    }
 }
 
 /// What a self-calibrating workspace adds: the intrinsic grouping its topology was built for,
@@ -832,6 +903,7 @@ impl SparseWorkspace {
             gauge,
             fixed,
             kind,
+            free_sensors,
         } = topology;
         if let TopologyKind::Calibrated {
             pose_charts: PoseCharts::Masks(masks),
@@ -848,7 +920,7 @@ impl SparseWorkspace {
             return Err(SparseBundleAdjustmentError::GaugeReferenceCenterIsFree);
         }
         let policy = WorkspacePolicy::try_from_options(options)?;
-        Self::build(camera_count, gauge, fixed, kind, policy)
+        Self::build(camera_count, gauge, fixed, kind, free_sensors, policy)
     }
 
     /// Run `op` with this workspace on its worker pool, where the parallel phases of the solve it
@@ -904,29 +976,35 @@ impl SparseWorkspace {
         self
     }
 
-    /// Let a solve take out of its objective the weak points that block a step: a point that
-    /// vetoes a candidate, or that a rejected candidate holds, and whose block's eigenvalue ratio
-    /// is at most 1e-5 at the current iterate. The iteration then re-linearizes at the same state
-    /// and damping. Read the deactivated points with [`Self::deactivated_points`] after the solve:
-    /// the report's final cost, RMSE and certificate cover the other points, and the caller
-    /// quarantines these; its initial cost and RMSE, from the first linearization, before any
-    /// point left, cover every point. A solve whose end fits the points still in its objective
-    /// worse than the state its final loss stage started from did, or than the iterate before the
-    /// first deactivation of that stage did, returns that iterate instead, every point back in but
-    /// those that left during an earlier stage. The storage, with two copies of the poses, points
-    /// and lens groups for that comparison, is allocated
-    /// here, so the solves stay allocation-free, and added to the selected and budgeted bytes of
-    /// the execution decision.
-    pub(crate) fn with_point_deactivation(mut self) -> Self {
+    /// Let a solve take out of its objective the weak points that block a step.
+    ///
+    /// A point leaves when it vetoes a candidate, or a rejected candidate holds it, and its
+    /// block's eigenvalue ratio is at most 1e-5 at the current iterate; the iteration then
+    /// re-linearizes at the same state and damping. After the solve, read the deactivated points
+    /// with [`Self::deactivated_points`] and quarantine them: the report's final cost, RMSE and
+    /// certificate cover the other points, while its initial cost and RMSE, from the first
+    /// linearization, cover every point.
+    ///
+    /// A solve whose end fits the points still in its objective worse than its input, or than
+    /// the iterate before the first deactivation of its final loss stage, returns that iterate,
+    /// every point back in but those that left during the warm-up, or its input when that
+    /// iterate costs more than the input. The storage, two copies of the poses, points, lens
+    /// groups, sensors and view poses included, is allocated here, so solves stay
+    /// allocation-free, and added to the selected and budgeted bytes of the execution decision.
+    pub fn with_point_deactivation(mut self) -> Self {
         let lens_count = self
             .lenses
             .as_ref()
             .map_or(0, |lenses| lenses.candidates.len());
+        let rig = self.rig.as_ref().map_or((0, 0), |rig| {
+            (rig.view_cameras.len(), rig.candidate_sensors.len())
+        });
         let point_count = self.core.signature.point_count();
         let deactivation = PointDeactivation::new(
             point_count,
             self.core.layout.camera_dimensions(),
             lens_count,
+            rig,
         );
         let previous = self
             .core
@@ -976,10 +1054,14 @@ impl SparseWorkspace {
             .lenses
             .as_ref()
             .map_or(0, |lenses| lenses.candidates.len());
+        let rig = self.rig.as_ref().map_or((0, 0), |rig| {
+            (rig.view_cameras.len(), rig.candidate_sensors.len())
+        });
         let input = SolveState::with_capacity(
             self.core.layout.camera_dimensions().len(),
             self.core.signature.point_count(),
             lens_count,
+            rig,
         );
         let bytes = input.bytes();
         self.core.input = Some(input);
@@ -1023,7 +1105,7 @@ impl SparseWorkspace {
     }
 
     /// The points the last solve took out of its objective, in the order they left; empty unless
-    /// point deactivation (`with_point_deactivation`) enabled it.
+    /// [`Self::with_point_deactivation`] enabled it.
     #[must_use]
     pub fn deactivated_points(&self) -> &[usize] {
         self.core
@@ -1048,6 +1130,23 @@ impl SparseWorkspace {
     #[must_use]
     pub(crate) fn rank_deficient_cameras(&self) -> &[usize] {
         &self.core.rank_deficient_cameras
+    }
+
+    /// The free sensors, in sensor order and ascending, that the near-null direction of
+    /// [`Self::rank_deficient_cameras`] moves: the same participation-ratio selection runs over
+    /// the cameras and the free sensors together.
+    #[must_use]
+    pub(crate) fn rank_deficient_sensors(&self) -> &[usize] {
+        &self.core.rank_deficient_sensors
+    }
+
+    /// The marginal covariance of each free sensor's rotation and translation, one row-major
+    /// 6 × 6 block per free sensor in sensor order, at the last solve's final state: the inverse
+    /// of the reduced camera system's information, from the rank certificate's factor. Empty when
+    /// the certificate did not run, failed, or expected a null direction.
+    #[must_use]
+    pub(crate) fn sensor_covariances(&self) -> &[[f64; 36]] {
+        &self.core.sensor_covariances
     }
 
     #[cfg(test)]
@@ -1088,6 +1187,7 @@ impl SparseWorkspace {
                 fixed,
             )
             && self.core.signature.model_identity_matches(model.identity())
+            && self.core.signature.sensors_match(model.view_sensor_map())
             && fixed.intrinsics.is_empty()
     }
 
@@ -1127,13 +1227,17 @@ impl SparseWorkspace {
             // workspace was built with, so only the rest of the topology is checked here.
             self.core.signature.pose_variables(),
             fixed,
-        ) && lenses.signature.matches(
-            intrinsic_group_count,
-            camera_to_group,
-            measurements.observations(),
-            !view_poses.is_empty(),
-            fixed,
-        )
+        ) && self
+            .core
+            .signature
+            .sensors_match(measurements.view_sensors())
+            && lenses.signature.matches(
+                intrinsic_group_count,
+                camera_to_group,
+                measurements.observations(),
+                !view_poses.is_empty(),
+                fixed,
+            )
     }
 
     /// Exact camera count accepted by this topology-specific workspace.
@@ -1156,8 +1260,8 @@ impl SparseWorkspace {
             .map_or(0, |lenses| lenses.signature.intrinsic_group_count())
     }
 
-    /// Dimension of the reduced system: the free pose coordinates, then the free intrinsic
-    /// coordinates.
+    /// Dimension of the reduced system: the free pose coordinates, then the free intrinsic and
+    /// sensor coordinates.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn reduced_dimension(&self) -> usize {
         self.core.layout.dimension()

@@ -35,6 +35,7 @@ fn calibrated_structure_only_solve_supports_zero_camera_dimension() {
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         measurements,
         gauge,
         fixed,
@@ -218,6 +219,7 @@ fn calibrated_direct_solve_holds_fixed_blocks_with_pose_and_point_priors() {
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         measurements,
         gauge,
         fixed,

@@ -111,6 +111,7 @@ fn self_calibrating_rows_that_name_views_solve_to_the_bits_of_their_cameras() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut lenses,
             map,
             measurements,
@@ -163,6 +164,7 @@ fn calibrated_rows_that_name_views_solve_to_the_bits_of_their_cameras() {
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             gauge,
             FixedVariableBlocks::NONE,

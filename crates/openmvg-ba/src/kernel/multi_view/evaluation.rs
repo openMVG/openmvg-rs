@@ -320,10 +320,8 @@ fn evaluate_track_lifecycle_model(
         let mut retained = 0;
         for observation in range.clone() {
             let camera = model.camera(observation);
-            let (camera_point, rotation) =
-                model.with_observation_pose(observation, poses, |pose| {
-                    (transform(pose, point), pose.rotation)
-                });
+            let pose = model.observation_pose(observation, poses);
+            let (camera_point, rotation) = (transform(pose, point), pose.rotation);
             let projection = model.project(observation, &camera_point).ok_or(
                 MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,
@@ -432,10 +430,8 @@ fn evaluate_model(
 
         for observation in range.clone() {
             let camera = model.camera(observation);
-            let (camera_point, rotation) =
-                model.with_observation_pose(observation, poses, |pose| {
-                    (transform(pose, point), pose.rotation)
-                });
+            let pose = model.observation_pose(observation, poses);
+            let (camera_point, rotation) = (transform(pose, point), pose.rotation);
             let projection = model.project(observation, &camera_point).ok_or(
                 MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,

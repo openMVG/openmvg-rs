@@ -1,56 +1,66 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Packed symmetric block algebra and pose-to-intrinsic coupling shared by retained Schur
+//! Packed symmetric block algebra and the off-diagonal couplings shared by retained Schur
 //! backends.
 
 use super::super::super::schur::add_scaled_pair;
 
-/// Storage of one pose block's coupling with an intrinsic-group block: at most 6 pose rows by
-/// 3 intrinsic columns.
-const MAXIMUM_EDGE_STORAGE: usize = 6 * 3;
-
-/// The coupling of one camera's pose block with its intrinsic group's block, row-major over the
-/// pose coordinates.
+/// The off-diagonal coupling of two blocks that observations see together, row-major: the
+/// lower-index block's coordinates (at most 6) by the other's (at most `COLUMNS`), in
+/// `STORAGE = 6 * COLUMNS` values.
 #[derive(Clone, Copy)]
-pub(crate) struct PoseIntrinsicEdge {
-    pub(crate) pose_block: usize,
-    pub(crate) intrinsic_block: usize,
-    pub(crate) values: [f64; MAXIMUM_EDGE_STORAGE],
+pub(crate) struct BlockEdge<const COLUMNS: usize, const STORAGE: usize> {
+    pub(crate) row_block: usize,
+    pub(crate) column_block: usize,
+    pub(crate) values: [f64; STORAGE],
 }
 
-impl PoseIntrinsicEdge {
-    pub(crate) const fn new(pose_block: usize, intrinsic_block: usize) -> Self {
+/// A camera pose's coupling with an intrinsic group it is seen through: at most 6 pose rows by 3
+/// intrinsic columns.
+pub(crate) type PoseIntrinsicEdge = BlockEdge<3, { 6 * 3 }>;
+
+/// A pose's or an intrinsic group's coupling with a free sensor seen with it: at most 6 rows by
+/// the sensor's 6 columns, its rotation then its translation.
+pub(crate) type SensorEdge = BlockEdge<6, { 6 * 6 }>;
+
+impl<const COLUMNS: usize, const STORAGE: usize> BlockEdge<COLUMNS, STORAGE> {
+    pub(crate) const fn new(row_block: usize, column_block: usize) -> Self {
         Self {
-            pose_block,
-            intrinsic_block,
-            values: [0.0; MAXIMUM_EDGE_STORAGE],
+            row_block,
+            column_block,
+            values: [0.0; STORAGE],
         }
     }
 
     #[inline]
-    pub(crate) fn add(&mut self, pose_local: usize, intrinsic_local: usize, value: f64) {
-        self.values[pose_local * 3 + intrinsic_local] += value;
+    pub(crate) fn add(&mut self, row_local: usize, column_local: usize, value: f64) {
+        self.values[row_local * COLUMNS + column_local] += value;
     }
 
-    /// Add `pose[0][i] * intrinsic[0][j]` and then `pose[1][i] * intrinsic[1][j]`
-    /// at `(pose_start + i, intrinsic_start + j)`.
+    #[inline]
+    pub(crate) fn get(&self, row_local: usize, column_local: usize) -> f64 {
+        self.values[row_local * COLUMNS + column_local]
+    }
+
+    /// Add `rows[0][i] * columns[0][j]` and then `rows[1][i] * columns[1][j]`
+    /// at `(row_start + i, column_start + j)`.
     #[inline]
     pub(crate) fn add_gram(
         &mut self,
-        pose_start: usize,
-        intrinsic_start: usize,
-        pose: [&[f64]; 2],
-        intrinsic: [&[f64]; 2],
+        row_start: usize,
+        column_start: usize,
+        rows: [&[f64]; 2],
+        columns: [&[f64]; 2],
     ) {
-        let (pose_rows, _) = self.values.as_chunks_mut::<3>();
-        for ((row, &first), &second) in pose_rows[pose_start..].iter_mut().zip(pose[0]).zip(pose[1])
+        let (value_rows, _) = self.values.as_chunks_mut::<COLUMNS>();
+        for ((row, &first), &second) in value_rows[row_start..].iter_mut().zip(rows[0]).zip(rows[1])
         {
             add_scaled_pair(
-                &mut row[intrinsic_start..],
-                intrinsic[0],
+                &mut row[column_start..],
+                columns[0],
                 first,
-                intrinsic[1],
+                columns[1],
                 second,
             );
         }

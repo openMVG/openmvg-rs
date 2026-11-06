@@ -12,6 +12,7 @@
 //!                baseline     δu = Bᵀ (σ t − R τ) / b   (chart t ← b · S²-step of t/b along B δu)
 //!                point        δX = σ X + φ × X + τ
 //!                lens         0
+//!                sensor       δω_s = 0,  δt_s = σ t_s       (a free mounting's lever arm scales)
 //! ```
 //!
 //! When every camera and point is free, the residuals do not change to first order along these
@@ -27,9 +28,10 @@ use crate::kernel::RelativePose;
 /// Three rotations about the world axes, three translations along them, and one scale.
 pub(in crate::kernel::multi_view) const SIMILARITY_GENERATORS: usize = 7;
 
-/// Write the camera rows of the seven generators at `poses` into `generators`, column-major,
-/// one column of the reduced dimension per generator, in the chart of `layout` and `gauge`.
-/// Fixed coordinates have no row, and intrinsic rows are zero.
+/// Write the camera rows of the seven generators at `poses` and `sensors` into `generators`,
+/// column-major, one column of the reduced dimension per generator, in the chart of `layout` and
+/// `gauge`. Fixed coordinates have no row, intrinsic rows are zero, and a free sensor has its
+/// lever arm in the scale's column.
 ///
 /// A camera whose translation is held keeps only its rotation rows, and one whose rotation is
 /// held only its translation rows: the motion they cannot follow is left out.
@@ -37,6 +39,7 @@ pub(in crate::kernel::multi_view) fn camera_generators(
     layout: VariableLayout<'_>,
     gauge: GaugeState,
     poses: &[RelativePose],
+    sensors: &[RelativePose],
     generators: &mut [f64],
 ) {
     generators.fill(0.0);
@@ -80,6 +83,12 @@ pub(in crate::kernel::multi_view) fn camera_generators(
             } else {
                 column[translation_offset..translation_offset + 3].copy_from_slice(&change);
             }
+        }
+    }
+    let scale = &mut generators[(SIMILARITY_GENERATORS - 1) * dimension..];
+    for (index, sensor) in sensors.iter().enumerate() {
+        if let Some((offset, _)) = layout.sensor(index) {
+            scale[offset + 3..offset + 6].copy_from_slice(&sensor.translation);
         }
     }
 }
@@ -164,7 +173,7 @@ mod tests {
         let gauge = GaugeState::new(ScaleGauge::Free, &poses);
         let dimension = 6 * poses.len();
         let mut generators = vec![0.0; SIMILARITY_GENERATORS * dimension];
-        camera_generators(layout, gauge, &poses, &mut generators);
+        camera_generators(layout, gauge, &poses, &[], &mut generators);
         let before = projections(&poses, &points);
         let step = 1e-6;
         for generator in 0..SIMILARITY_GENERATORS {
@@ -223,7 +232,7 @@ mod tests {
         let gauge = GaugeState::new(ScaleGauge::FixedBaseline { camera: 1 }, &poses);
         let dimension = 14;
         let mut generators = vec![f64::NAN; SIMILARITY_GENERATORS * dimension];
-        camera_generators(layout, gauge, &poses, &mut generators);
+        camera_generators(layout, gauge, &poses, &[], &mut generators);
         let (free_offsets, free_dimensions) = free_layout(poses.len());
         let free_gauge = GaugeState::new(ScaleGauge::Free, &poses);
         let mut free = vec![0.0; SIMILARITY_GENERATORS * 24];
@@ -231,6 +240,7 @@ mod tests {
             VariableLayout::calibrated(&free_offsets, &free_dimensions),
             free_gauge,
             &poses,
+            &[],
             &mut free,
         );
         for generator in 0..SIMILARITY_GENERATORS {

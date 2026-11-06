@@ -197,6 +197,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut poses,
         &mut estimated_points,
+        &mut [],
         problem.measurements(),
         problem.gauge(),
         fixed,
@@ -238,6 +239,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let warm_report = refine_ba_multi_view_sparse_with_factors(
         &mut warm_poses,
         &mut warm_points,
+        &mut [],
         problem.measurements(),
         problem.gauge(),
         fixed,
@@ -254,6 +256,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let fresh_report = refine_ba_multi_view_sparse_with_factors(
         &mut fresh_poses,
         &mut fresh_points,
+        &mut [],
         problem.measurements(),
         problem.gauge(),
         fixed,
@@ -274,6 +277,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let rollback_error = refine_ba_multi_view_sparse_with_factors(
         &mut rollback_poses,
         &mut rollback_points,
+        &mut [],
         MultiViewMeasurements::FixedPerspective {
             observations: &invalid_observations,
             point_offsets: &offsets,

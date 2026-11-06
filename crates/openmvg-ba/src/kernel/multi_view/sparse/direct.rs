@@ -299,13 +299,20 @@ const RANK_TOLERANCE_FACTOR: f64 = 64.0;
 /// on a system with an exact null direction its last pivot is rounding of either sign, so it can
 /// report full rank.
 ///
-/// An expected scale null is lifted first, by adding the largest diagonal to the camera
-/// translation coordinate of largest magnitude. The certificate works on the values in place and
-/// restores their diagonal bit for bit; it runs on one thread, in the scratch reserved at
-/// construction. A failed certificate then searches for its near-null direction
-/// ([`near_null_cameras`]) in the same scratch and factor, with the certificate's scaling and
-/// bound; it allocates at most the list of cameras, and leaves the factor discarded, as the failed
-/// factorization left it.
+/// Each coordinate is scaled by its own diagonal, floored at 64·ε times the coordinate's
+/// unreduced curvature: the workspace's damping diagonal, the curvature before point elimination,
+/// floored within its block of one unit. Elimination subtracts from that curvature, so a
+/// remainder below its rounding gives no scale of its own. Floor and diagonal share the
+/// coordinate's units, so `S A S`, and with it the verdict, does not depend on the units of the
+/// scene. An expected scale null is lifted first, by adding the unreduced curvature of the camera
+/// translation coordinate of largest magnitude to that coordinate.
+///
+/// The certificate works on the values in place and restores their diagonal bit for bit; it runs
+/// on one thread, in the scratch reserved at construction. A failed certificate then searches for
+/// its near-null direction ([`near_null_cameras`]) in the same scratch and factor, with the
+/// certificate's scaling and bound; it allocates at most the lists of cameras and free sensors,
+/// and leaves the factor discarded, as the failed factorization left it. A certificate that
+/// passes leaves the factor of its shifted system, which [`sensor_marginals`] reads.
 pub(super) fn certify_camera_rank(
     workspace: &mut SparseWorkspaceCore,
     poses: &[RelativePose],
@@ -313,6 +320,7 @@ pub(super) fn certify_camera_rank(
 ) -> SparseCameraRankAssessment {
     use SparseCameraRankAssessment::{FullRank, OnlyExpectedScaleGauge, RankDeficientOrIndefinite};
     workspace.rank_deficient_cameras.clear();
+    workspace.rank_deficient_sensors.clear();
     let dimension = workspace.layout.dimension();
     if dimension == 0 {
         return FullRank;
@@ -332,6 +340,7 @@ pub(super) fn certify_camera_rank(
         diagonal,
         layout,
         rank_deficient_cameras,
+        rank_deficient_sensors,
         ..
     } = workspace;
     let Some(cholesky) = cholesky.as_mut() else {
@@ -351,8 +360,11 @@ pub(super) fn certify_camera_rank(
                     cutoff,
                     camera_offsets: layout.camera_offsets(),
                     camera_dimensions: layout.camera_dimensions(),
+                    sensor_offsets: layout.sensor_offsets(),
+                    sensor_dimensions: layout.sensor_dimensions(),
                 },
                 rank_deficient_cameras,
+                rank_deficient_sensors,
             );
             RankDeficientOrIndefinite
         }
@@ -514,6 +526,33 @@ fn fill_start_vector(x: &mut [f64]) {
     }
 }
 
+/// Compute `y = A x` for the symmetric `A` whose lower triangle `values` lies on the compressed
+/// columns `column_pointers` and `row_indices`; entries above the diagonal are ignored. It is the
+/// inner loop of the marginal refinement, so it is always inlined.
+#[inline(always)]
+fn symmetric_lower_product(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
+    y.fill(0.0);
+    for (column, &x_column) in x.iter().enumerate() {
+        let mut sum = 0.0;
+        for index in column_pointers[column]..column_pointers[column + 1] {
+            let row = row_indices[index];
+            if row > column {
+                y[row] += values[index] * x_column;
+                sum += values[index] * x[row];
+            } else if row == column {
+                sum += values[index] * x_column;
+            }
+        }
+        y[column] += sum;
+    }
+}
+
 fn scale_anchor(workspace: &SparseWorkspaceCore, poses: &[RelativePose]) -> Option<usize> {
     let mut best = None;
     let mut magnitude = 0.0;
@@ -583,10 +622,13 @@ struct NearNullSystem<'a> {
     cutoff: Cutoff,
     camera_offsets: &'a [usize],
     camera_dimensions: &'a [usize],
+    /// The free sensors' blocks, which follow the cameras in the participation ratio.
+    sensor_offsets: &'a [usize],
+    sensor_dimensions: &'a [usize],
 }
 
-/// Where a failed certificate's near-null direction lies: the cameras the direction moves,
-/// written to `cameras` in ascending order.
+/// Where a failed certificate's near-null direction lies: the cameras and the free sensors the
+/// direction moves, written to `cameras` and `sensors` in ascending order.
 ///
 /// The direction is the eigenvector of the smallest eigenvalue of `S A S`, the certificate's
 /// Jacobi-scaled system with its lift added. Inverse iteration finds it on `S A S + μ I`, with
@@ -600,15 +642,17 @@ struct NearNullSystem<'a> {
 /// The search starts from what the failed certificate left in `scratch`, the saved diagonal and
 /// the diagonal of `S`, and reuses τ and the bound; the rest of `scratch` holds the iterate and
 /// the camera energies. The diagonal of `values` is restored bit for bit, and the factor is
-/// discarded, as the failed certificate left it. `cameras` stays empty when no shift factors.
+/// discarded, as the failed certificate left it. Both lists stay empty when no shift factors.
 fn near_null_cameras(
     cholesky: &mut SparseCholesky,
     values: &mut [f64],
     scratch: &mut [f64],
     system: NearNullSystem<'_>,
     cameras: &mut Vec<usize>,
+    sensors: &mut Vec<usize>,
 ) {
     cameras.clear();
+    sensors.clear();
     let dimension = cholesky.pattern().dimension();
     if scratch.len() != rank_certificate_len(dimension) {
         return;
@@ -648,19 +692,28 @@ fn near_null_cameras(
     }
     if factored {
         locate_near_null_direction(cholesky, scale, vector, energy, &system, cameras);
+        // The blocks after the cameras are the free sensors.
+        let camera_count = system.camera_offsets.len();
+        let first_sensor = cameras.partition_point(|&block| block < camera_count);
+        sensors.extend(
+            cameras
+                .drain(first_sensor..)
+                .map(|block| block - camera_count),
+        );
     }
     cholesky.discard_factor();
 }
 
 /// Inverse iteration on the factor of `A + μ S⁻²` from [`fill_start_vector`] in `vector`, then
-/// the cameras that the iterate moves: as many as its participation ratio, largest first.
+/// the blocks that the iterate moves: as many as its participation ratio, largest first.
 ///
-/// With eᵢ the share of the iterate's energy on camera i, the participation ratio 1 / Σ eᵢ² is
-/// the effective number of cameras the direction moves: 1 when one camera holds all of it, k when
-/// k cameras hold equal shares, 1.6 for shares of 0.76 and 0.23. The list holds the cameras of
-/// largest share, as many as the ratio rounded to the nearest integer, and no camera without
-/// energy. Rounding up would add a camera for any tail, however small, such as a share of 1e-14.
-/// Each camera's share is kept in `energy` at its first coordinate. `cameras` stays empty when a
+/// The blocks are the cameras, then the free sensors, numbered after the cameras. With eᵢ the
+/// share of the iterate's energy on block i, the participation ratio 1 / Σ eᵢ² is the effective
+/// number of blocks the direction moves: 1 when one block holds all of it, k when k blocks hold
+/// equal shares, 1.6 for shares of 0.76 and 0.23. The list holds the blocks of largest share, as
+/// many as the ratio rounded to the nearest integer, and no block without energy. Rounding up
+/// would add a camera for any tail, however small, such as a share of 10⁻¹⁴ left by rounding.
+/// Each block's share is kept in `energy` at its first coordinate. `blocks` stays empty when a
 /// solve fails.
 fn locate_near_null_direction(
     cholesky: &mut SparseCholesky,
@@ -668,7 +721,7 @@ fn locate_near_null_direction(
     vector: &mut [f64],
     energy: &mut [f64],
     system: &NearNullSystem<'_>,
-    cameras: &mut Vec<usize>,
+    blocks: &mut Vec<usize>,
 ) {
     fill_start_vector(vector);
     for _ in 0..NEAR_NULL_ITERATIONS {
@@ -690,12 +743,19 @@ fn locate_near_null_direction(
     if !(total.is_finite() && total > 0.0) {
         return;
     }
-    for (camera, (&offset, &size)) in system
-        .camera_offsets
-        .iter()
-        .zip(system.camera_dimensions)
-        .enumerate()
-    {
+    let offsets = || {
+        system
+            .camera_offsets
+            .iter()
+            .chain(system.sensor_offsets)
+            .zip(
+                system
+                    .camera_dimensions
+                    .iter()
+                    .chain(system.sensor_dimensions),
+            )
+    };
+    for (block, (&offset, &size)) in offsets().enumerate() {
         if size == 0 {
             continue;
         }
@@ -704,35 +764,175 @@ fn locate_near_null_direction(
             .map(|value| value * value)
             .sum::<f64>()
             / total;
-        cameras.push(camera);
+        blocks.push(block);
     }
-    let share_of = |camera: usize| energy[system.camera_offsets[camera]];
-    let shares = cameras.iter().map(|&camera| share_of(camera)).sum::<f64>();
-    let squares = cameras
+    let camera_count = system.camera_offsets.len();
+    let share_of = |block: usize| {
+        energy[match block.checked_sub(camera_count) {
+            None => system.camera_offsets[block],
+            Some(sensor) => system.sensor_offsets[sensor],
+        }]
+    };
+    let shares = blocks.iter().map(|&block| share_of(block)).sum::<f64>();
+    let squares = blocks
         .iter()
-        .map(|&camera| share_of(camera) * share_of(camera))
+        .map(|&block| share_of(block) * share_of(block))
         .sum::<f64>();
     if !(shares.is_finite() && squares > 0.0) {
-        cameras.clear();
+        blocks.clear();
         return;
     }
     let count = (shares * shares / squares).round() as usize;
-    cameras.sort_by(|&left, &right| {
+    blocks.sort_by(|&left, &right| {
         share_of(right)
             .total_cmp(&share_of(left))
             .then(left.cmp(&right))
     });
-    let moved = cameras
+    let moved = blocks
         .iter()
-        .take_while(|&&camera| share_of(camera) > 0.0)
+        .take_while(|&&block| share_of(block) > 0.0)
         .count();
-    cameras.truncate(count.min(moved));
-    cameras.sort_unstable();
+    blocks.truncate(count.min(moved));
+    blocks.sort_unstable();
+}
+
+/// Write the marginal covariance of each free sensor's six coordinates, rotation then
+/// translation, to the workspace in sensor order, row-major.
+///
+/// The covariance is the sensor's diagonal block of `A⁻¹`, for the reduced camera system `A` in
+/// `values` that a certificate passed with no expected null; the driver calls it only then.
+///
+/// The certificate leaves the factor of the shifted `M = A − τ S⁻²`. Each column `x = A⁻¹ eₖ`
+/// starts at `M⁻¹ eₖ` and takes the iterative refinement `x ← x + M⁻¹ (eₖ − A x)`: as
+/// `A = M + τ S⁻²`, a step multiplies the error by `τ M⁻¹ S⁻²`, whose spectral radius
+/// ρ = τ / (λmin − τ) for the smallest eigenvalue λmin of `S A S` is small unless λmin lies near
+/// the certificate's cutoff τ. The first correction is the shift's own effect on the column,
+/// `−τ M⁻¹ S⁻² x₀`, which is `−ρ x₀` along the weakest direction: a column that it moves by more
+/// than half its length has ρ > 1/2, so λmin < 3τ, where the refinement need not converge, and
+/// then no covariance is reported. Otherwise the refinement stops at the first
+/// correction that does not shrink, the rounding level, and after at most 53 steps, the bits of
+/// an `f64`. The block is then symmetrized, `(C + Cᵀ) / 2`, and reported only when it is
+/// positive definite, which its Cholesky factorization tests: a covariance is never indefinite.
+///
+/// No factorization of the camera system runs: the solves reuse the certificate's factor, and
+/// the products read `values` on its pattern, in the certificate's scratch, on one thread. A
+/// failed first solve, a column too near the cutoff or a block that is not positive definite
+/// leaves no covariance at all; a correction solve that fails stops that column's refinement.
+pub(super) fn sensor_marginals(workspace: &mut SparseWorkspaceCore) {
+    let SparseWorkspaceCore {
+        cholesky,
+        values,
+        rank_certificate,
+        layout,
+        sensor_covariances,
+        ..
+    } = workspace;
+    sensor_covariances.clear();
+    let dimension = layout.dimension();
+    let Some(cholesky) = cholesky.as_mut() else {
+        return;
+    };
+    if rank_certificate.len() != rank_certificate_len(dimension)
+        || values.len() != cholesky.pattern().value_count()
+    {
+        return;
+    }
+    let (column, rest) = rank_certificate.split_at_mut(dimension);
+    let correction = &mut rest[..dimension];
+    for (&offset, &size) in layout
+        .sensor_offsets()
+        .iter()
+        .zip(layout.sensor_dimensions())
+    {
+        if size != 6 {
+            continue;
+        }
+        let mut block = [0.0; 36];
+        for coordinate in 0..6 {
+            let target = offset + coordinate;
+            column.fill(0.0);
+            column[target] = 1.0;
+            if !cholesky.solve_in_place(column) {
+                sensor_covariances.clear();
+                return;
+            }
+            // The first correction may be at most half the start, in length.
+            let mut previous = 0.25 * column.iter().map(|value| value * value).sum::<f64>();
+            for step in 0..f64::MANTISSA_DIGITS {
+                let pattern = cholesky.pattern();
+                symmetric_lower_product(
+                    pattern.column_pointers(),
+                    pattern.row_indices(),
+                    values,
+                    column,
+                    correction,
+                );
+                for value in correction.iter_mut() {
+                    *value = -*value;
+                }
+                correction[target] += 1.0;
+                if !cholesky.solve_in_place(correction) {
+                    break;
+                }
+                let size = correction.iter().map(|value| value * value).sum::<f64>();
+                // The solve checked that the correction is finite.
+                if size >= previous {
+                    if step == 0 {
+                        sensor_covariances.clear();
+                        return;
+                    }
+                    break;
+                }
+                previous = size;
+                for (value, &step) in column.iter_mut().zip(correction.iter()) {
+                    *value += step;
+                }
+            }
+            for row in 0..6 {
+                block[6 * row + coordinate] = column[offset + row];
+            }
+        }
+        for row in 0..6 {
+            for other in 0..row {
+                let mean = 0.5 * (block[6 * row + other] + block[6 * other + row]);
+                block[6 * row + other] = mean;
+                block[6 * other + row] = mean;
+            }
+        }
+        if !positive_definite(&block) {
+            sensor_covariances.clear();
+            return;
+        }
+        sensor_covariances.push(block);
+    }
+}
+
+/// Whether the symmetric row-major 6 × 6 `block` is positive definite: its Cholesky factorization
+/// meets only positive pivots.
+fn positive_definite(block: &[f64; 36]) -> bool {
+    let mut factor = [0.0; 36];
+    for row in 0..6 {
+        for column in 0..=row {
+            let sum = (0..column).fold(block[6 * row + column], |sum, k| {
+                sum - factor[6 * row + k] * factor[6 * column + k]
+            });
+            if row == column {
+                // A NaN pivot fails as a non-positive one.
+                if sum.is_nan() || sum <= 0.0 {
+                    return false;
+                }
+                factor[6 * row + row] = sum.sqrt();
+            } else {
+                factor[6 * row + column] = sum / factor[6 * column + column];
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RANK_TOLERANCE_FACTOR, RankCutoff, rank_cutoff};
+    use super::{RANK_TOLERANCE_FACTOR, RankCutoff, positive_definite, rank_cutoff};
     use crate::numerics::sparse::{SparseCholesky, SymmetricPattern};
     use nalgebra::{DMatrix, DVector};
 
@@ -1017,5 +1217,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sensor covariance is reported only when positive definite: a block with a negative
+    /// eigenvalue, which a refinement too near the certificate's cutoff could leave, or a NaN,
+    /// fails the test.
+    #[test]
+    fn only_a_positive_definite_sensor_block_counts_as_a_covariance() {
+        let mut block = [0.0; 36];
+        for index in 0..6 {
+            block[7 * index] = 1.0 + index as f64;
+        }
+        block[1] = 0.5;
+        block[6] = 0.5;
+        assert!(positive_definite(&block));
+        // Coordinates 0 and 1 correlated beyond their variances: eigenvalue 1.5 - sqrt(4.25) < 0.
+        let mut indefinite = block;
+        (indefinite[1], indefinite[6]) = (2.0, 2.0);
+        assert!(!positive_definite(&indefinite));
+        let mut not_a_number = block;
+        not_a_number[35] = f64::NAN;
+        assert!(!positive_definite(&not_a_number));
     }
 }

@@ -417,12 +417,11 @@ fn ray_intersection(
             continue;
         }
         let direction_camera = model.observation_bearing(observation)?;
-        let (direction_world, center) = model.with_observation_pose(observation, poses, |pose| {
-            (
-                normalize(&transpose_multiply(&pose.rotation, &direction_camera)),
-                transpose_multiply(&pose.rotation, &pose.translation.map(|value| -value)),
-            )
-        });
+        let pose = model.observation_pose(observation, poses);
+        let (direction_world, center) = (
+            normalize(&transpose_multiply(&pose.rotation, &direction_camera)),
+            transpose_multiply(&pose.rotation, &pose.translation.map(|value| -value)),
+        );
         let direction_world = direction_world?;
         let projector: [[f64; 3]; 3] = std::array::from_fn(|row| {
             std::array::from_fn(|column| {
@@ -462,9 +461,8 @@ fn linearize_track(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let (camera_point, rotation) = model.with_observation_pose(observation, poses, |pose| {
-            (transform(pose, point), pose.rotation)
-        });
+        let pose = model.observation_pose(observation, poses);
+        let (camera_point, rotation) = (transform(pose, point), pose.rotation);
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }
@@ -517,8 +515,7 @@ fn track_cost(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera_point =
-            model.with_observation_pose(observation, poses, |pose| transform(pose, point));
+        let camera_point = transform(model.observation_pose(observation, poses), point);
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }

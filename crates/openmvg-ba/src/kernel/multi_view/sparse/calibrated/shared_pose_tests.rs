@@ -317,6 +317,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         let zero = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -370,6 +371,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
                 refine_ba_multi_view_sparse_with_factors(
                     &mut poses,
                     &mut points,
+                    &mut [],
                     changed_measurements,
                     ScaleGauge::Free,
                     fixed,
@@ -386,6 +388,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,

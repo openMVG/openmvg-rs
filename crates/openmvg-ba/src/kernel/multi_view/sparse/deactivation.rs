@@ -72,14 +72,12 @@ use super::driver::ModelSource;
 use super::retained::RecomputedSchurContext;
 use super::stop::track_cost_floor;
 use crate::kernel::RelativePose;
-use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::model::{ObservationModel, SensorState};
 use crate::kernel::multi_view::schur;
 use crate::kernel::multi_view::self_calibration::RadialCamera;
 use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks};
 use crate::numerics::refine::{Loss, NoiseModel};
 
-/// The public weak-point bound on the ratio of a point block's smallest to largest eigenvalue.
-const WEAK_EIGENVALUE_RATIO: f64 = 1e-5;
 /// Fewest active points a deactivation leaves any free camera.
 const MINIMUM_CAMERA_SUPPORT: usize = 3;
 /// A camera without free coordinates, which needs no support.
@@ -134,25 +132,31 @@ pub(super) struct PointDeactivation {
     pub(super) seeded: Vec<usize>,
 }
 
-/// The poses, points and radial lens groups of a solve, copied into storage reserved for them.
+/// The poses, points, radial lens groups and sensors of a solve, with the view poses the sensors
+/// compose, copied into storage reserved for them.
 pub(super) struct SolveState {
     poses: Vec<RelativePose>,
     points: Vec<[f64; 3]>,
     lenses: Vec<RadialCamera>,
+    sensors: Vec<RelativePose>,
+    view_cameras: Vec<RelativePose>,
 }
 
 impl SolveState {
-    /// Storage for `camera_count` cameras, `point_count` points and `lens_count` radial lens
-    /// groups.
+    /// Storage for `camera_count` cameras, `point_count` points, `lens_count` radial lens groups,
+    /// and the views and sensors of `rig`, `(view_count, sensor_count)`.
     pub(super) fn with_capacity(
         camera_count: usize,
         point_count: usize,
         lens_count: usize,
+        (view_count, sensor_count): (usize, usize),
     ) -> Self {
         Self {
             poses: Vec::with_capacity(camera_count),
             points: Vec::with_capacity(point_count),
             lenses: Vec::with_capacity(lens_count),
+            sensors: Vec::with_capacity(sensor_count),
+            view_cameras: Vec::with_capacity(view_count),
         }
     }
 
@@ -167,11 +171,14 @@ impl SolveState {
             poses: reserved(state.poses.len())?,
             points: reserved(state.points.len())?,
             lenses: reserved(state.lenses.len())?,
+            sensors: reserved(state.sensors.len())?,
+            view_cameras: reserved(state.view_cameras.len())?,
         })
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.poses.capacity() * std::mem::size_of::<RelativePose>()
+        (self.poses.capacity() + self.sensors.capacity() + self.view_cameras.capacity())
+            * std::mem::size_of::<RelativePose>()
             + self.points.capacity() * std::mem::size_of::<[f64; 3]>()
             + self.lenses.capacity() * std::mem::size_of::<RadialCamera>()
     }
@@ -181,10 +188,13 @@ impl SolveState {
             poses: &self.poses,
             points: &self.points,
             lenses: &self.lenses,
+            sensors: &self.sensors,
+            view_cameras: &self.view_cameras,
         }
     }
 
-    /// Copy `state` in, within the reserved capacity.
+    /// Copy `state` in, within the reserved capacity; a sensor table longer than the reserved one
+    /// grows at its first solve.
     pub(super) fn copy_from(&mut self, state: StateView<'_>) {
         self.poses.clear();
         self.poses.extend_from_slice(state.poses);
@@ -192,6 +202,10 @@ impl SolveState {
         self.points.extend_from_slice(state.points);
         self.lenses.clear();
         self.lenses.extend_from_slice(state.lenses);
+        self.sensors.clear();
+        self.sensors.extend_from_slice(state.sensors);
+        self.view_cameras.clear();
+        self.view_cameras.extend_from_slice(state.view_cameras);
     }
 }
 
@@ -201,14 +215,24 @@ pub(super) struct StateView<'a> {
     pub(super) poses: &'a [RelativePose],
     pub(super) points: &'a [[f64; 3]],
     pub(super) lenses: &'a [RadialCamera],
+    /// The sensor transforms, and the view poses they compose; empty without sensors.
+    pub(super) sensors: &'a [RelativePose],
+    pub(super) view_cameras: &'a [RelativePose],
 }
 
 impl PointDeactivation {
     /// Storage for `point_count` points, the cameras whose free coordinate counts are
-    /// `camera_dimensions` and `lens_count` radial lens groups.
-    pub(super) fn new(point_count: usize, camera_dimensions: &[usize], lens_count: usize) -> Self {
+    /// `camera_dimensions`, `lens_count` radial lens groups, and the views and sensors of `rig`,
+    /// `(view_count, sensor_count)`.
+    pub(super) fn new(
+        point_count: usize,
+        camera_dimensions: &[usize],
+        lens_count: usize,
+        rig: (usize, usize),
+    ) -> Self {
         let budget = (point_count / 1000).max(16).min(point_count);
-        let state = || SolveState::with_capacity(camera_dimensions.len(), point_count, lens_count);
+        let state =
+            || SolveState::with_capacity(camera_dimensions.len(), point_count, lens_count, rig);
         Self {
             inactive: vec![false; point_count],
             deactivated: Vec::with_capacity(budget),
@@ -294,6 +318,8 @@ impl PointDeactivation {
                 poses: &[],
                 points: &[],
                 lenses: &[],
+                sensors: &[],
+                view_cameras: &[],
             };
             self.deactivate_selected(model, &mut inactive, none);
             self.inactive = inactive;
@@ -303,15 +329,12 @@ impl PointDeactivation {
     /// Select offender `point` when it may leave: free, without a prior, within the budget,
     /// leaving every free camera it observes at least three active points, and weak at the
     /// state of `context`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn offer(
         &mut self,
         point: usize,
         context: RecomputedSchurContext<'_>,
         fixed: FixedVariableBlocks<'_>,
         priors: BundleAdjustmentPriors<'_>,
-        layout: schur::VariableLayout<'_>,
-        scratch: PointStepScratch<'_>,
     ) {
         if self.deactivated.len() + self.selected.len() >= self.budget
             || is_set(context.inactive_points, point)
@@ -331,20 +354,14 @@ impl PointDeactivation {
         if !supported {
             return;
         }
-        let ratio = schur::point_block_eigenvalue_ratio(
+        if schur::point_is_weak(
             model,
             context.poses,
             &context.points[point],
             point,
-            context.gauge,
             context.loss,
             context.noise,
-            layout,
-            scratch.cross,
-            scratch.active_parameters,
-            scratch.parameter_marks,
-        );
-        if ratio <= WEAK_EIGENVALUE_RATIO {
+        ) {
             self.selected.push(point);
         }
     }
@@ -453,19 +470,7 @@ impl PointDeactivation {
                 },
             );
             match placed.filter(|position| {
-                schur::point_block_eigenvalue_ratio(
-                    model,
-                    poses,
-                    position,
-                    point,
-                    gauge,
-                    loss,
-                    noise,
-                    layout,
-                    cross,
-                    active_parameters,
-                    parameter_marks,
-                ) > WEAK_EIGENVALUE_RATIO
+                !schur::point_is_weak(model, poses, position, point, loss, noise)
             }) {
                 Some(position) => self.placed.push((point, position)),
                 None => {
@@ -561,11 +566,15 @@ impl PointDeactivation {
         poses: &mut [RelativePose],
         points: &mut [[f64; 3]],
         lenses: &mut [RadialCamera],
+        sensors: &mut [RelativePose],
+        view_cameras: &mut [RelativePose],
         inactive: &mut [bool],
     ) {
         poses.copy_from_slice(&self.before.poses);
         points.copy_from_slice(&self.before.points);
         lenses.copy_from_slice(&self.before.lenses);
+        sensors.copy_from_slice(&self.before.sensors);
+        view_cameras.copy_from_slice(&self.before.view_cameras);
         inactive.fill(false);
         self.deactivated.clear();
         for &point in &self.out_at_start {
@@ -585,7 +594,11 @@ pub(super) fn objective(
     noise: NoiseModel<'_>,
     priors: BundleAdjustmentPriors<'_>,
 ) -> f64 {
-    let model = source.model(state.lenses);
+    let sensors = SensorState {
+        sensors: state.sensors,
+        view_cameras: state.view_cameras,
+    };
+    let model = source.model(state.lenses).with_sensors(&sensors);
     schur::observation_cost(
         model,
         state.poses,
@@ -596,8 +609,8 @@ pub(super) fn objective(
 }
 
 /// Point `point` re-triangulated at `poses` from `start`, its cameras held: Gauss-Newton steps,
-/// each halved until it is admissible (projected by every observing camera, none on it, with
-/// parallax) and lowers the point's cost, until the point reaches its conditional minimum: the
+/// each halved until it is admissible (projected by every observing camera, none on it) and
+/// lowers the point's cost, until the point reaches its conditional minimum: the
 /// next step would lower the cost by at most [`RETRIANGULATION_TOLERANCE`] of it, or the cost is
 /// at most its floor, that of residuals at the rounding level of the point's measurements, below
 /// which a reduction is rounding. `None` unless the point reaches that minimum, admissible, within
@@ -706,7 +719,7 @@ mod tests {
             cameras: &cameras,
         });
         let dimensions = [0, 6];
-        let mut deactivation = PointDeactivation::new(point_count, &dimensions, 0);
+        let mut deactivation = PointDeactivation::new(point_count, &dimensions, 0, (0, 0));
         for (fixed_count, budget) in [(0, 20), (3_000, 17), (5_000, 16), (19_990, 16)] {
             let fixed: Vec<bool> = (0..point_count).map(|point| point < fixed_count).collect();
             let blocks = FixedVariableBlocks {

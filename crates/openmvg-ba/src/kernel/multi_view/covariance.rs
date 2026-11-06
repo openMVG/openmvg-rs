@@ -483,6 +483,8 @@ fn covariance_with_configured_model(
             pose_dimensions: &workspace.camera_pose_dimensions,
             intrinsic_offsets: &workspace.intrinsic_offsets,
             intrinsic_dimensions: &workspace.intrinsic_dimensions,
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
             pose_masks: &[],
             #[cfg(feature = "faer")]
             pose_variables: super::CameraPoseVariables::RotationAndTranslation,

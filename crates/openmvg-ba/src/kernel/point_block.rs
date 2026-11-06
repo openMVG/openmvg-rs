@@ -21,6 +21,31 @@ pub(crate) const POINT_BLOCK_RCOND_THRESHOLD: f64 = 64.0 * f64::EPSILON * 3.0;
 /// be factored at all.
 pub(crate) const POINT_BLOCK_QUARANTINE_RCOND: f64 = 1.0e-5;
 
+/// The ratio of the smallest to the largest eigenvalue of the symmetric point block `block`,
+/// zero without a positive finite spectrum: a NaN spectrum carries no more information than a
+/// singular one.
+///
+/// It measures how well a free point is determined; the weak-point rule
+/// ([`POINT_BLOCK_QUARANTINE_RCOND`]) and the candidate rule (`MIN_CANDIDATE_EIGENVALUE_RATIO`,
+/// below it) read it at nested bounds, so a point that no step can move is weak where it stands.
+/// A point that sits on a camera center, is seen without parallax, or whose observing cameras lie
+/// at very different distances has an ill-conditioned block: with two pinhole cameras of equal
+/// focal length at distances `d_1 <= d_2` whose rays meet at angle `θ`, the block's information
+/// along the near ray, `sin²θ / d_2²` up to the focal length and the weights, against its largest
+/// eigenvalue, at least `1 / d_1²`, bounds the ratio by `(d_1 / d_2)² sin²θ`. A distance ratio or
+/// a parallax angle only bounds the ratio; the block also counts the focal lengths, the lens, the
+/// observation weights and every camera of the track.
+pub(crate) fn point_block_eigenvalue_ratio(block: &[[f64; 3]; 3]) -> f64 {
+    let eigenvalues =
+        nalgebra::Matrix3::from_fn(|row, column| block[row][column]).symmetric_eigenvalues();
+    let (smallest, largest) = (eigenvalues.min(), eigenvalues.max());
+    if largest.is_finite() && largest > 0.0 && smallest.is_finite() {
+        (smallest / largest).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(feature = "faer")]
 const PACKED_DIMENSION: usize = 6;
 

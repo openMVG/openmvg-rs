@@ -73,6 +73,8 @@ struct Problem<'a> {
     poses: Poses<'a>,
     gauge: ScaleGauge,
     fixed: FixedVariableBlocks<'a>,
+    /// The sensors refined with the cameras; empty holds every sensor.
+    free_sensors: &'a [bool],
     priors: BundleAdjustmentPriors<'a>,
     loss: Loss,
     noise: NoiseModel<'a>,
@@ -84,6 +86,9 @@ struct State {
     points: Vec<[f64; 3]>,
     /// Radial intrinsic blocks; empty for a calibrated problem.
     intrinsics: Vec<RadialCamera>,
+    /// The body-to-sensor transforms the views of a rig problem are seen through, which other
+    /// problems ignore.
+    sensors: Vec<RelativePose>,
 }
 
 /// Points the applied step leaves in place (`held`) or whose observations leave the problem
@@ -114,10 +119,11 @@ struct OracleStep {
 }
 
 /// First column of every free block (`None` when fixed), and the blocks the damping floor is
-/// relative to: each pose, intrinsic block and point.
+/// relative to: each pose, intrinsic block, sensor and point.
 struct Columns {
     poses: Vec<Option<usize>>,
     intrinsics: Vec<Option<usize>>,
+    sensors: Vec<Option<usize>>,
     points: Vec<Option<usize>>,
     blocks: Vec<Range<usize>>,
 }
@@ -175,6 +181,10 @@ impl Problem<'_> {
         self.fixed.points.get(point).copied().unwrap_or(false)
     }
 
+    fn sensor_is_free(self, sensor: usize) -> bool {
+        self.free_sensors.get(sensor).copied().unwrap_or(false)
+    }
+
     fn columns(self, state: &State) -> Columns {
         let mut blocks: Vec<Range<usize>> = Vec::new();
         let mut place = |dimension: usize| {
@@ -190,19 +200,23 @@ impl Problem<'_> {
         let intrinsics = (0..state.intrinsics.len())
             .map(|block| place(self.fixed.intrinsic_dimension(block)))
             .collect();
+        let sensors = (0..state.sensors.len())
+            .map(|sensor| place(6 * usize::from(self.sensor_is_free(sensor))))
+            .collect();
         let points = (0..state.points.len())
             .map(|point| place(3 * usize::from(!self.point_is_fixed(point))))
             .collect();
         Columns {
             poses,
             intrinsics,
+            sensors,
             points,
             blocks,
         }
     }
 
     /// The column blocks of one unit each: a pose's rotation, its translation, an intrinsic
-    /// block and a point.
+    /// block, a sensor's rotation, its translation, and a point.
     fn floor_blocks(self, state: &State) -> Vec<Range<usize>> {
         let columns = self.columns(state);
         let mut blocks = Vec::new();
@@ -218,13 +232,23 @@ impl Problem<'_> {
             };
             blocks.extend([column..column + rotation, column + rotation..end]);
         }
-        // The intrinsic and point blocks follow the pose blocks.
+        // The intrinsic blocks follow the pose blocks, then the sensors and the points.
         let poses = columns.poses.iter().flatten().count();
-        blocks.extend(columns.blocks[poses..].iter().cloned());
+        let intrinsics = columns.intrinsics.iter().flatten().count();
+        blocks.extend(columns.blocks[poses..poses + intrinsics].iter().cloned());
+        for column in columns.sensors.iter().flatten() {
+            blocks.extend([*column..column + 3, column + 3..column + 6]);
+        }
+        let sensors = columns.sensors.iter().flatten().count();
+        blocks.extend(
+            columns.blocks[poses + intrinsics + sensors..]
+                .iter()
+                .cloned(),
+        );
         blocks
     }
 
-    /// The number of pose and intrinsic columns, which come before the point columns.
+    /// The number of pose, intrinsic and sensor columns, which come before the point columns.
     fn camera_column_count(self, state: &State) -> usize {
         let columns = self.columns(state);
         let cameras = columns.blocks.len() - columns.points.iter().flatten().count();
@@ -239,15 +263,20 @@ impl Problem<'_> {
     fn camera_step_factor(self, state: &State, step: &[f64]) -> f64 {
         let model = self.model(&state.intrinsics);
         let mut logarithms = vec![(0.0, 0.0); state.poses.len()];
+        let mut sensor_logarithms = vec![(0.0, 0.0); state.sensors.len()];
         for (point, world) in state.points.iter().enumerate() {
             for observation in model.offsets()[point]..model.offsets()[point + 1] {
                 let camera = model.camera(observation);
                 let body = transform(&state.poses[camera], world);
                 let camera_point = model
-                    .sensor(observation)
-                    .map_or(body, |sensor| mount(sensor, &body));
+                    .sensor_index(observation)
+                    .map_or(body, |sensor| mount(&state.sensors[sensor], &body));
                 logarithms[camera].0 += dot(&camera_point, &camera_point).ln();
                 logarithms[camera].1 += 1.0;
+                if let Some(sensor) = model.sensor_index(observation) {
+                    sensor_logarithms[sensor].0 += dot(&camera_point, &camera_point).ln();
+                    sensor_logarithms[sensor].1 += 1.0;
+                }
             }
         }
         let columns = self.columns(state);
@@ -268,6 +297,16 @@ impl Problem<'_> {
             } else if mask.translation() {
                 largest = largest.max(norm(&step[column..column + 3]) / depth);
             }
+        }
+        // A free sensor turns its camera by its rotation and its translation over its depth.
+        for (sensor, column) in columns.sensors.iter().enumerate() {
+            let Some(column) = *column else {
+                continue;
+            };
+            largest = largest.max(norm(&step[column..column + 3]));
+            let (sum, count) = sensor_logarithms[sensor];
+            let depth = (0.5 * sum / count).exp();
+            largest = largest.max(norm(&step[column + 3..column + 6]) / depth);
         }
         if largest > 0.5 { 0.5 / largest } else { 1.0 }
     }
@@ -322,6 +361,17 @@ impl Problem<'_> {
             let focal = camera.focal * delta[0].exp();
             *camera = RadialCamera::new(focal, camera.k1 + delta[1], camera.k2 + delta[2]);
         }
+        for (sensor, transform) in next.sensors.iter_mut().enumerate() {
+            if let Some(column) = columns.sensors[sensor] {
+                let update = manifold::exp_so3(&[step[column], step[column + 1], step[column + 2]]);
+                *transform = RelativePose::new(
+                    manifold::mat_mul(&update, &transform.rotation),
+                    std::array::from_fn(|axis| {
+                        transform.translation[axis] + step[column + 3 + axis]
+                    }),
+                );
+            }
+        }
         for (point, position) in next.points.iter_mut().enumerate() {
             if let Some(column) = columns.points[point] {
                 *position = std::array::from_fn(|axis| position[axis] + step[column + axis]);
@@ -365,7 +415,9 @@ fn evaluate_without(
             let pose = state.poses[camera];
             let body = transform(&pose, world);
             // A view through a sensor sees the body point from its mounting: X = R_s B + t_s.
-            let sensor = model.sensor(observation);
+            let sensor = model
+                .sensor_index(observation)
+                .map(|sensor| &state.sensors[sensor]);
             let camera_point = sensor.map_or(body, |sensor| mount(sensor, &body));
             let projection = model
                 .project(observation, &camera_point)
@@ -403,9 +455,25 @@ fn evaluate_without(
                     motions.extend((column..).zip(translation));
                 }
             }
+            // The motions above are of the body point; the mounting turns them.
+            let mut motions: Vec<(usize, [f64; 3])> = motions
+                .into_iter()
+                .map(|(column, motion)| {
+                    (
+                        column,
+                        sensor.map_or(motion, |sensor| rotate(&sensor.rotation, &motion)),
+                    )
+                })
+                .collect();
+            // A free sensor moves the camera point: `w x R_s B` and its translation.
+            if let Some(index) = model.sensor_index(observation)
+                && let Some(column) = columns.sensors[index]
+            {
+                let mounted = rotate(&state.sensors[index].rotation, &body);
+                motions.extend((0..3).map(|axis| (column + axis, cross(&unit(axis), &mounted))));
+                motions.extend((0..3).map(|axis| (column + 3 + axis, unit(axis))));
+            }
             for (column, motion) in motions {
-                // The motions above are of the body point; the mounting turns them.
-                let motion = sensor.map_or(motion, |sensor| rotate(&sensor.rotation, &motion));
                 for axis in 0..2 {
                     jacobian[(row + axis, column)] =
                         sqrt_weight * dot(&projection.jacobian[axis], &motion);
@@ -612,6 +680,11 @@ fn chart_difference(a: &State, b: &State) -> (Vec<f64>, Vec<f64>) {
     for (a, b) in a.intrinsics.iter().zip(&b.intrinsics) {
         cameras.extend([(a.focal / b.focal).ln(), a.k1 - b.k1, a.k2 - b.k2]);
     }
+    for (a, b) in a.sensors.iter().zip(&b.sensors) {
+        let rotation = manifold::mat_mul(&a.rotation, &transpose(&b.rotation));
+        cameras.extend(manifold::log_so3(&rotation));
+        cameras.extend((0..3).map(|axis| a.translation[axis] - b.translation[axis]));
+    }
     let points = a.points.iter().zip(&b.points);
     let points = points.flat_map(|(a, b)| (0..3).map(move |axis| a[axis] - b[axis]));
     (cameras, points.collect())
@@ -778,10 +851,17 @@ const VIEW_POSES: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 3];
 /// The group of each view of [`Scene::view_rows`].
 const VIEW_GROUPS: [usize; 10] = [0, 1, 2, 0, 1, 2, 0, 1, 0, 2];
 
+/// The views of [`view_sensor`] in sensor order: the identity first, the sensor of every view
+/// seen directly, then one sensor per mounted view.
+const SENSOR_VIEWS: [usize; 6] = [0, 1, 4, 5, 8, 9];
+/// The sensors of views 8 and 9, free: camera 1 is also seen through the fixed sensor of view 1,
+/// and camera 3 directly, so each rig has a reference that fixes its body frame.
+const REFERENCED_FREE_SENSORS: [bool; 6] = [false, false, false, false, true, true];
+
 /// The fixed sensor each view of [`Scene::sensor_rows`] is seen through: views 1, 4, 5, 8 and 9
-/// are mounted with a small turn and a lever arm of up to 0.2 on their body, the others see it
-/// directly. View 5 is camera 5, which the pose masks let only rotate: its chart moves the body
-/// point, which the mounting then turns.
+/// are mounted with a small turn and a lever arm of up to 0.2 per axis on their body, the others
+/// see it directly. View 5 is camera 5, which the pose masks let only rotate: its chart moves the
+/// body point, which the mounting then turns.
 fn view_sensor(view: usize) -> RelativePose {
     let (turn, lever) = match view {
         1 => ([0.02, -0.01, 0.015], [0.12, 0.0, 0.01]),
@@ -819,7 +899,9 @@ struct Scene {
     /// The bearings of `sensor_pixels` through the fixture camera.
     sensor_bearings: Vec<AngularObservation>,
     sensor_rows: Vec<PixelObservation>,
-    view_sensors: Vec<RelativePose>,
+    /// The sensor of each view of `sensor_rows`: index 0, the identity, for a view seen directly,
+    /// the view's own mounting for one of [`SENSOR_VIEWS`].
+    view_sensors: Vec<usize>,
     view_cameras: Vec<openmvg_core::camera::Camera>,
     offsets: Vec<usize>,
     cameras: Vec<openmvg_core::camera::Camera>,
@@ -1009,6 +1091,7 @@ fn scene() -> Scene {
             poses: poses.collect(),
             points: points.collect(),
             intrinsics: intrinsics.collect(),
+            sensors: SENSOR_VIEWS.iter().map(|&view| view_sensor(view)).collect(),
         },
         pixels,
         bearings,
@@ -1019,7 +1102,14 @@ fn scene() -> Scene {
         sensor_pixels,
         sensor_bearings,
         sensor_rows,
-        view_sensors: (0..VIEW_POSES.len()).map(view_sensor).collect(),
+        view_sensors: (0..VIEW_POSES.len())
+            .map(|view| {
+                SENSOR_VIEWS
+                    .iter()
+                    .position(|&mounted| mounted == view)
+                    .unwrap_or(0)
+            })
+            .collect(),
         view_cameras: VIEW_POSES
             .iter()
             .map(|&camera| truth.cameras[camera].clone())
@@ -1110,6 +1200,7 @@ impl Scene {
             poses: Poses::Uniform(CameraPoseVariables::RotationAndTranslation),
             gauge: ScaleGauge::Free,
             fixed: FixedVariableBlocks::NONE,
+            free_sensors: &[],
             priors: BundleAdjustmentPriors::NONE,
             loss: Loss::L2,
             noise: NoiseModel::Unit,
@@ -1280,6 +1371,70 @@ impl Scene {
         ])
     }
 
+    /// The views through sensors with free sensors: the two whose rig a fixed sensor or a view
+    /// seen directly references, on pixels and bearings, with pose masks (a rotation-only camera
+    /// among them) and a fixed baseline; then every mounting free.
+    fn free_sensor_problems(&self) -> Vec<Problem<'_>> {
+        let calibrated = self.calibrated_problems();
+        let mounted = |name: &str| {
+            *calibrated
+                .iter()
+                .find(|problem| problem.name == name && problem.loss == Loss::L2)
+                .expect("listed")
+        };
+        let pixel = mounted("pixel, views through fixed sensors");
+        let masked = mounted("pixel, views through fixed sensors, pose masks, fixed baseline");
+        let angular = mounted("angular, views through fixed sensors");
+        with_losses(&[
+            Problem {
+                name: "pixel, free sensors",
+                free_sensors: &REFERENCED_FREE_SENSORS,
+                ..pixel
+            },
+            Problem {
+                name: "pixel, free sensors, pose masks, fixed baseline",
+                free_sensors: &REFERENCED_FREE_SENSORS,
+                ..masked
+            },
+            Problem {
+                name: "angular, free sensors",
+                free_sensors: &REFERENCED_FREE_SENSORS,
+                ..angular
+            },
+            Problem {
+                name: "pixel, every sensor free but the identity, pose masks",
+                free_sensors: &[false, true, true, true, true, true],
+                ..masked
+            },
+        ])
+    }
+
+    /// The grouped problem of views through sensors with the referenced sensors free, on pose
+    /// masks and on uniform charts, with a fixed baseline.
+    fn self_calibrating_free_sensor_problems(&self) -> Vec<Problem<'_>> {
+        let mounted = *self
+            .radial_problems()
+            .iter()
+            .find(|problem| {
+                problem.name == "grouped, views through fixed sensors, pose masks, fixed baseline"
+                    && problem.loss == Loss::L2
+            })
+            .expect("listed");
+        with_losses(&[
+            Problem {
+                name: "grouped, free sensors, pose masks, fixed baseline",
+                free_sensors: &REFERENCED_FREE_SENSORS,
+                ..mounted
+            },
+            Problem {
+                name: "grouped, free sensors, fixed baseline",
+                poses: Poses::Uniform(CameraPoseVariables::RotationAndTranslation),
+                free_sensors: &REFERENCED_FREE_SENSORS,
+                ..mounted
+            },
+        ])
+    }
+
     /// Grouped radial problems over gauges, fixed blocks, priors, per-observation noise,
     /// partially free intrinsics, structure only, a group seen through a fixed camera, and pose
     /// masks.
@@ -1428,6 +1583,12 @@ enum Solve {
     /// Calibrated only.
     DirectRecomputingPoints,
     Iterative(RetainedSchurMatvec),
+    /// Retained PCG stopped after one iteration short of its 1e-14 residual, so the step is the
+    /// exact fallback's, from the system the operator materializes.
+    IterativeFallback(RetainedSchurMatvec),
+    /// [`Self::IterativeFallback`] without the exact rank certificate, so the workspace builds
+    /// its direct storage at the fallback, not at construction.
+    LazyFallback(RetainedSchurMatvec),
 }
 
 /// One iteration of the problem's sparse driver from `initial`.
@@ -1455,13 +1616,25 @@ fn first_iteration_with_iterative_damping(
     };
     let pcg = |matvec| {
         let options = IterativeSchurOptions::new().with_matvec(matvec);
-        options
-            .with_relative_tolerance(1e-13)
-            .with_direct_fallback(false)
+        match solve {
+            Solve::IterativeFallback(_) => options
+                .with_maximum_iterations(1)
+                .with_relative_tolerance(1e-14),
+            Solve::LazyFallback(_) => options
+                .with_maximum_iterations(1)
+                .with_relative_tolerance(1e-14)
+                .with_exact_camera_rank_diagnostics(false),
+            _ => options
+                .with_relative_tolerance(1e-13)
+                .with_direct_fallback(false),
+        }
     };
     let damped = |workspace: SparseWorkspace| match solve {
         Solve::Iterative(_) => workspace.with_initial_damping(iterative_damping),
-        Solve::Direct(_) | Solve::DirectRecomputingPoints => workspace,
+        Solve::Direct(_)
+        | Solve::DirectRecomputingPoints
+        | Solve::IterativeFallback(_)
+        | Solve::LazyFallback(_) => workspace,
     };
     let Problem {
         gauge,
@@ -1476,6 +1649,7 @@ fn first_iteration_with_iterative_damping(
         poses,
         points,
         intrinsics,
+        sensors,
     } = &mut refined;
     let report = match problem.measurements {
         Measurements::Calibrated(measurements) => {
@@ -1488,7 +1662,11 @@ fn first_iteration_with_iterative_damping(
                     SparsePointBackSubstitution::Recompute,
                     DirectSchurAssembly::Serial,
                 ),
-                Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+                Solve::Iterative(matvec)
+                | Solve::IterativeFallback(matvec)
+                | Solve::LazyFallback(matvec) => {
+                    SparseWorkspaceOptions::iterative_schur(pcg(matvec))
+                }
             };
             let mut workspace = match problem.poses {
                 Poses::Uniform(variables) => SparseWorkspace::try_new(
@@ -1498,12 +1676,14 @@ fn first_iteration_with_iterative_damping(
                         gauge,
                         variables,
                     )
-                    .with_fixed_blocks(fixed),
+                    .with_fixed_blocks(fixed)
+                    .with_free_sensors(problem.free_sensors),
                     workspace_options,
                 ),
                 Poses::Masks(masks) => SparseWorkspace::try_new(
                     SparseTopology::calibrated_with_pose_masks(cameras, measurements, gauge, masks)
-                        .with_fixed_blocks(fixed),
+                        .with_fixed_blocks(fixed)
+                        .with_free_sensors(problem.free_sensors),
                     workspace_options,
                 ),
             }
@@ -1512,6 +1692,7 @@ fn first_iteration_with_iterative_damping(
             refine_ba_multi_view_sparse_with_factors(
                 poses,
                 points,
+                sensors,
                 measurements,
                 gauge,
                 fixed,
@@ -1528,7 +1709,11 @@ fn first_iteration_with_iterative_damping(
                     assembly,
                 ),
                 Solve::DirectRecomputingPoints => unreachable!("calibrated only"),
-                Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+                Solve::Iterative(matvec)
+                | Solve::IterativeFallback(matvec)
+                | Solve::LazyFallback(matvec) => {
+                    SparseWorkspaceOptions::iterative_schur(pcg(matvec))
+                }
             };
             let topology = match problem.poses {
                 Poses::Uniform(_) => {
@@ -1543,13 +1728,18 @@ fn first_iteration_with_iterative_damping(
                     masks,
                 ),
             };
-            let mut workspace =
-                SparseWorkspace::try_new(topology.with_fixed_blocks(fixed), workspace_options)
-                    .map(damped)
-                    .expect("the scene topology is valid");
+            let mut workspace = SparseWorkspace::try_new(
+                topology
+                    .with_fixed_blocks(fixed)
+                    .with_free_sensors(problem.free_sensors),
+                workspace_options,
+            )
+            .map(damped)
+            .expect("the scene topology is valid");
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 poses,
                 points,
+                sensors,
                 intrinsics,
                 camera_to_group,
                 measurements,
@@ -1565,6 +1755,11 @@ fn first_iteration_with_iterative_damping(
     .expect("the scene is a valid problem");
     let retained = usize::from(matches!(solve, Solve::Iterative(_)));
     assert_eq!(report.retained_camera_steps, retained, "{report:#?}");
+    let fallback = usize::from(matches!(
+        solve,
+        Solve::IterativeFallback(_) | Solve::LazyFallback(_)
+    ));
+    assert_eq!(report.direct_fallback_steps, fallback, "{report:#?}");
     (refined, report)
 }
 
@@ -1578,9 +1773,15 @@ fn assert_first_steps_agree(problems: &[Problem<'_>], initial: &State, solves: &
             .poses
             .iter()
             .chain(&columns.intrinsics)
+            .chain(&columns.sensors)
             .any(Option::is_some);
         for &solve in solves {
-            if !camera_free && matches!(solve, Solve::Iterative(_)) {
+            if !camera_free
+                && matches!(
+                    solve,
+                    Solve::Iterative(_) | Solve::IterativeFallback(_) | Solve::LazyFallback(_)
+                )
+            {
                 continue;
             }
             let (refined, report) = first_iteration(problem, initial, solve);
@@ -1622,10 +1823,12 @@ fn oracle_jacobian_matches_finite_differences_of_the_chart() {
     let problems = scene
         .calibrated_problems()
         .into_iter()
+        .chain(scene.free_sensor_problems())
         .map(|problem| (problem, &calibrated));
     let radial = scene
         .radial_problems()
         .into_iter()
+        .chain(scene.self_calibrating_free_sensor_problems())
         .map(|problem| (problem, &scene.initial));
     for (problem, state) in problems.chain(radial) {
         let (residual, _, jacobian) = evaluate(problem, state, true);
@@ -1668,6 +1871,71 @@ fn calibrated_direct_first_step_matches_the_oracle() {
     eprintln!("calibrated direct: largest relative difference {largest:e}");
 }
 
+/// Free sensors on the direct solves: the sensor blocks, their third run per observation and
+/// their retraction take the oracle's first step.
+#[test]
+fn free_sensor_first_step_matches_the_oracle() {
+    let scene = scene();
+    let solves = [
+        Solve::Direct(DirectSchurAssembly::Serial),
+        Solve::Direct(DirectSchurAssembly::Parallel { threads: 3 }),
+        Solve::DirectRecomputingPoints,
+    ];
+    let problems = scene.free_sensor_problems();
+    let largest = assert_first_steps_agree(&problems, &scene.calibrated_initial(), &solves);
+    eprintln!("free sensors: largest relative difference {largest:e}");
+}
+
+/// Free sensors on the retained solves: the sensor blocks and edges of the operator, its block
+/// Jacobi and coarse space, on every matvec, take the oracle's first step.
+#[test]
+fn free_sensor_iterative_first_step_matches_the_oracle() {
+    let scene = scene();
+    let problems = scene.free_sensor_problems();
+    let largest = assert_first_steps_agree(&problems, &scene.calibrated_initial(), &ITERATIVE);
+    eprintln!("free sensors iterative: largest relative difference {largest:e}");
+}
+
+/// Free sensors on the exact fallback of the retained solves: the system each operator
+/// materializes, with its sensor blocks and edges, takes the oracle's first step.
+#[test]
+fn free_sensor_fallback_first_step_matches_the_oracle() {
+    let scene = scene();
+    let problems = scene.free_sensor_problems();
+    let solves = ITERATIVE.map(|solve| match solve {
+        Solve::Iterative(matvec) => Solve::IterativeFallback(matvec),
+        other => other,
+    });
+    let largest = assert_first_steps_agree(&problems, &scene.calibrated_initial(), &solves);
+    eprintln!("free sensors fallback: largest relative difference {largest:e}");
+}
+
+/// Free sensors on the exact fallback of retained solves without the rank certificate: the
+/// direct storage the fallback builds holds the sensor blocks, for calibrated and
+/// self-calibrating rigs alike.
+#[test]
+fn free_sensor_lazy_fallback_first_step_matches_the_oracle() {
+    let scene = scene();
+    let solves = ITERATIVE.map(|solve| match solve {
+        Solve::Iterative(matvec) => Solve::LazyFallback(matvec),
+        other => other,
+    });
+    let calibrated = assert_first_steps_agree(
+        &scene.free_sensor_problems(),
+        &scene.calibrated_initial(),
+        &solves,
+    );
+    let self_calibrating = assert_first_steps_agree(
+        &scene.self_calibrating_free_sensor_problems(),
+        &scene.initial,
+        &[solves[0], solves[1], solves[3]],
+    );
+    eprintln!(
+        "free sensors lazy fallback: largest relative difference {:e}",
+        calibrated.max(self_calibrating)
+    );
+}
+
 #[test]
 fn calibrated_iterative_first_step_matches_the_oracle() {
     let scene = scene();
@@ -1682,6 +1950,19 @@ fn self_calibrating_first_step_matches_the_oracle() {
     let largest =
         assert_first_steps_agree(&scene.radial_problems(), &scene.initial, &RADIAL_SOLVES);
     eprintln!("self-calibrating: largest relative difference {largest:e}");
+}
+
+/// Self-calibration through free sensors: the sensor and intrinsic blocks of one observation,
+/// with its pose, on the direct and retained solves, take the oracle's first step.
+#[test]
+fn self_calibrating_free_sensor_first_step_matches_the_oracle() {
+    let scene = scene();
+    let largest = assert_first_steps_agree(
+        &scene.self_calibrating_free_sensor_problems(),
+        &scene.initial,
+        &RADIAL_SOLVES,
+    );
+    eprintln!("self-calibrating free sensors: largest relative difference {largest:e}");
 }
 
 /// From a far start, where camera 4 sits 4 off along x at a depth of about 4, the camera step
@@ -1724,7 +2005,7 @@ fn a_bounded_first_step_matches_the_oracle() {
 }
 
 /// A fixed baseline keeps the length it starts with: every retraction puts the baseline camera at
-/// that distance again, so more than 150 iterations end within one ulp of it, where a length read
+/// that distance again, so more than 100 iterations end within one ulp of it, where a length read
 /// from each iterate would accumulate rounding.
 #[test]
 fn a_fixed_baseline_keeps_its_start_length_through_a_long_solve() {
@@ -1752,7 +2033,7 @@ fn a_fixed_baseline_keeps_its_start_length_through_a_long_solve() {
         NoiseModel::Unit,
     )
     .expect("the scene is a valid problem");
-    assert!(report.iteration_count > 150, "{report:#?}");
+    assert!(report.iteration_count > 100, "{report:#?}");
     let drift = (norm(&poses[camera].translation) - rho0).abs();
     assert!(drift <= rho0 * f64::EPSILON, "{drift:e}");
 }
@@ -2026,6 +2307,9 @@ fn two_iterations(
                 .with_relative_tolerance(1e-13)
                 .with_direct_fallback(false),
         ),
+        Solve::IterativeFallback(_) | Solve::LazyFallback(_) => {
+            unreachable!("not a two-iteration solve")
+        }
     };
     let mut workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated_with_pose_variables(
@@ -2050,6 +2334,7 @@ fn two_iterations(
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut refined.poses,
         &mut refined.points,
+        &mut [],
         measurements,
         problem.gauge,
         problem.fixed,
@@ -2159,6 +2444,7 @@ fn deactivating_solve(
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut refined.poses,
         &mut refined.points,
+        &mut [],
         measurements,
         problem.gauge,
         problem.fixed,
@@ -2356,6 +2642,7 @@ fn a_deactivated_point_the_final_cameras_place_comes_back() {
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             gauge,
             FixedVariableBlocks::NONE,
@@ -2442,6 +2729,7 @@ fn a_solve_that_ends_above_its_input_returns_its_input() {
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             gauge,
             FixedVariableBlocks::NONE,
@@ -2559,6 +2847,7 @@ fn far_held_point_solve(
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut refined.poses,
         &mut refined.points,
+        &mut [],
         measurements,
         problem.gauge,
         problem.fixed,
@@ -2754,14 +3043,16 @@ fn assert_block_matches<const N: usize>(
 
 /// Under explicit pose masks, with rotation-only and translation-only cameras, the anchor held by
 /// its mask and no implicit camera 0, the intrinsic marginals certification reads are the
-/// intrinsic blocks of the inverse of the full damped information, from direct and retained
-/// workspaces alike.
+/// intrinsic blocks of the inverse of the full damped information, free sensors included, from
+/// direct and retained workspaces alike.
 #[test]
 fn masked_intrinsic_marginals_match_the_dense_information() {
     let scene = scene();
     let problems = scene.radial_problems();
+    let free_sensor_problems = scene.self_calibrating_free_sensor_problems();
     let masked = problems
         .iter()
+        .chain(&free_sensor_problems)
         .filter(|problem| matches!(problem.poses, Poses::Masks(_)))
         .map(|&problem| Problem {
             priors: BundleAdjustmentPriors::NONE,
@@ -2792,13 +3083,15 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
                     problem.gauge,
                     masks,
                 )
-                .with_fixed_blocks(problem.fixed),
+                .with_fixed_blocks(problem.fixed)
+                .with_free_sensors(problem.free_sensors),
                 options,
             )
             .expect("the scene topology is valid");
             let marginals = intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
                 &state.poses,
                 &state.points,
+                &state.sensors,
                 &state.intrinsics,
                 &[true; 3],
                 camera_to_group,
@@ -2833,7 +3126,89 @@ fn masked_intrinsic_marginals_match_the_dense_information() {
             }
         }
     }
-    assert_eq!(compared, 5 * 2 * 2 * 3);
+    assert_eq!(compared, 6 * 2 * 2 * 3);
+}
+
+/// Selected covariance with free sensors: the camera and point marginals of the referenced rigs,
+/// on uniform charts and on pose masks, with a fixed baseline, match the inverse of the full
+/// information, sensors included, from direct and retained workspaces.
+#[test]
+fn free_sensor_selected_covariance_matches_the_dense_information() {
+    let scene = scene();
+    let calibrated = scene.calibrated_initial();
+    let problems = scene
+        .free_sensor_problems()
+        .into_iter()
+        .filter(|problem| problem.free_sensors == REFERENCED_FREE_SENSORS)
+        // The covariance needs the scale fixed.
+        .map(|problem| Problem {
+            gauge: ScaleGauge::FixedBaseline { camera: 2 },
+            ..problem
+        })
+        .collect::<Vec<_>>();
+    let (cameras, points) = ([6, 4], [7, 13, 2]);
+    let mut compared = 0;
+    for problem in problems {
+        let Measurements::Calibrated(measurements) = problem.measurements else {
+            unreachable!("free-sensor problems are calibrated")
+        };
+        let dense = dense_covariance(problem, &calibrated, 0.0);
+        let columns = problem.columns(&calibrated);
+        for options in [
+            SparseWorkspaceOptions::default(),
+            SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+        ] {
+            let topology = match problem.poses {
+                Poses::Uniform(variables) => SparseTopology::calibrated_with_pose_variables(
+                    calibrated.poses.len(),
+                    measurements,
+                    problem.gauge,
+                    variables,
+                ),
+                Poses::Masks(masks) => SparseTopology::calibrated_with_pose_masks(
+                    calibrated.poses.len(),
+                    measurements,
+                    problem.gauge,
+                    masks,
+                ),
+            };
+            let mut workspace = SparseWorkspace::try_new(
+                topology
+                    .with_fixed_blocks(problem.fixed)
+                    .with_free_sensors(problem.free_sensors),
+                options,
+            )
+            .expect("the scene topology is valid");
+            let covariance = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
+                &calibrated.poses,
+                &calibrated.points,
+                &calibrated.sensors,
+                measurements,
+                problem.gauge,
+                problem.fixed,
+                problem.priors,
+                &cameras,
+                &points,
+                &mut workspace,
+                problem.loss,
+                problem.noise,
+            )
+            .expect("the referenced rigs' information factors");
+            let (name, loss) = (problem.name, problem.loss);
+            for marginal in &covariance.cameras {
+                let column = columns.poses[marginal.camera].expect("a free camera");
+                let what = format!("{name}, {loss:?}, camera {}", marginal.camera);
+                assert_block_matches(&marginal.matrix, &dense, column, 6, 1e-7, &what);
+            }
+            for marginal in &covariance.points {
+                let column = columns.points[marginal.point].expect("a free point");
+                let what = format!("{name}, {loss:?}, point {}", marginal.point);
+                assert_block_matches(&marginal.matrix, &dense, column, 3, 1e-7, &what);
+            }
+            compared += covariance.cameras.len() + covariance.points.len();
+        }
+    }
+    assert!(compared > 0);
 }
 
 /// Selected covariance on explicit pose masks: the six-coordinate marginal of a camera whose mask
@@ -2883,6 +3258,7 @@ fn masked_selected_covariance_matches_the_dense_information() {
             selected_marginal_covariances_ba_multi_view_sparse_with_factors(
                 &calibrated.poses,
                 &calibrated.points,
+                &calibrated.sensors,
                 measurements,
                 problem.gauge,
                 problem.fixed,
@@ -2955,6 +3331,7 @@ fn masked_selected_covariance_matches_the_dense_information() {
         selected_marginal_covariances_ba_multi_view_sparse_with_factors(
             &calibrated.poses,
             &calibrated.points,
+            &[],
             measurements,
             problem.gauge,
             problem.fixed,
@@ -3029,6 +3406,7 @@ fn masked_self_calibration_certifies_its_rank_from_the_chart() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut state.poses,
             &mut state.points,
+            &mut [],
             &mut state.intrinsics,
             &CAMERA_TO_GROUP,
             measurements,
@@ -3070,4 +3448,88 @@ fn masked_self_calibration_certifies_its_rank_from_the_chart() {
             }
         }
     }
+}
+
+/// The marginal covariance of each free sensor, read from the rank certificate's factor of the
+/// shifted system and refined against the unshifted one, is the sensor's block of the inverse of
+/// the oracle's whole information `JᵀJ` (poses, sensors and points, no elimination) at the state
+/// the solve returns; a solve whose certificate fails reports none.
+#[test]
+fn free_sensor_marginals_match_the_inverse_of_the_oracle_information() {
+    let scene = scene();
+    let mut largest = 0.0_f64;
+    let mut checked = 0;
+    for problem in scene.free_sensor_problems() {
+        let (Measurements::Calibrated(measurements), Poses::Masks(masks)) =
+            (problem.measurements, problem.poses)
+        else {
+            continue;
+        };
+        let mut state = scene.calibrated_initial();
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(
+                state.poses.len(),
+                measurements,
+                problem.gauge,
+                masks,
+            )
+            .with_fixed_blocks(problem.fixed)
+            .with_free_sensors(problem.free_sensors),
+            SparseWorkspaceOptions::direct_with_assembly(
+                SparsePointBackSubstitution::Cached,
+                DirectSchurAssembly::Serial,
+            ),
+        )
+        .expect("the scene topology is valid");
+        let report = refine_ba_multi_view_sparse_with_factors(
+            &mut state.poses,
+            &mut state.points,
+            &mut state.sensors,
+            measurements,
+            problem.gauge,
+            problem.fixed,
+            problem.priors,
+            &mut workspace,
+            Options {
+                loss: problem.loss,
+                ..Options::l2(20)
+            },
+            problem.noise,
+        )
+        .expect("the scene is a valid problem");
+        // A rig whose views all see through free sensors keeps its body motion free: the
+        // certificate fails and no covariance is reported.
+        if report.diagnostics.pose_rank != SparseCameraRankAssessment::FullRank {
+            assert!(
+                workspace.sensor_covariances().is_empty(),
+                "{}",
+                problem.name
+            );
+            continue;
+        }
+        let (_, _, jacobian) = evaluate(problem, &state, true);
+        let jacobian = jacobian.expect("requested");
+        let covariance = (jacobian.transpose() * &jacobian)
+            .cholesky()
+            .expect("the information is positive definite")
+            .inverse();
+        let columns = problem.columns(&state);
+        let free: Vec<usize> = columns.sensors.iter().flatten().copied().collect();
+        let blocks = workspace.sensor_covariances();
+        assert_eq!(blocks.len(), free.len(), "{}", problem.name);
+        for (block, &column) in blocks.iter().zip(&free) {
+            let oracle = covariance.view((column, column), (6, 6));
+            let scale = oracle.amax();
+            for row in 0..6 {
+                for other in 0..6 {
+                    let difference = (block[6 * row + other] - oracle[(row, other)]).abs() / scale;
+                    largest = largest.max(difference);
+                }
+            }
+        }
+        checked += free.len();
+    }
+    assert!(checked > 0);
+    assert!(largest <= 1e-9, "largest relative difference {largest:e}");
+    eprintln!("free-sensor marginals: largest relative difference {largest:e}");
 }

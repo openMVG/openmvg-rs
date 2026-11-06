@@ -39,6 +39,7 @@ PENDING_ROOTS: tuple[str, ...] = ()
 REQUIRED_EXAMPLES = (
     "openmvg-ba/examples/native_bundle_adjustment.rs",
     "openmvg-ba/examples/robust_loss_and_gauge.rs",
+    "openmvg-ba/examples/rig_bundle_adjustment.rs",
     "openmvg-core/examples/camera_projection.rs",
     "openmvg-features/examples/detect_and_compare.rs",
     "openmvg-features/examples/match_and_filter.rs",

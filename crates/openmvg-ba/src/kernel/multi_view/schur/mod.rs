@@ -40,7 +40,7 @@ pub(super) use layout::{GaugeState, VariableLayout};
 pub(super) use point::linearize_point;
 #[cfg(feature = "faer")]
 pub(super) use point::{
-    add_scaled_pair, cross_row, held_point_terms, point_block_eigenvalue_ratio,
+    add_scaled_pair, cross_row, held_point_terms, point_is_weak,
     point_step_with_prior_and_damping_norm_translation_only, recompute_point_cross_rows,
     recompute_point_cross_rows_translation_only,
 };
@@ -63,6 +63,9 @@ const POINT_DIMENSION: usize = 3;
 const MAX_POSE_DIMENSION: usize = 6;
 
 const MAX_CAMERA_BLOCK_DIMENSION: usize = 9;
+/// An observation's camera coordinates through a free sensor: its pose, its sensor's six and its
+/// intrinsic group's.
+const MAX_RIG_BLOCK_DIMENSION: usize = MAX_CAMERA_BLOCK_DIMENSION + MAX_POSE_DIMENSION;
 
 /// `scale * row`, entry by entry.
 #[inline(always)]

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! block Jacobi   B = the diagonal blocks of S = U − W V̂⁻¹ Wᵀ, each factored by LLT
-//! coarse space   N = the 7 similarity generators at the current poses (D × 7)
+//! coarse space   N = the 7 similarity generators at the current poses and sensors (D × 7)
 //!                E = Nᵀ S N, from 7 products with S, equilibrated and factored by LLT,
 //!                    dropping dependent generators
 //! two levels     z = B⁻¹ r + N E⁻¹ Nᵀ r          (additive: symmetric, so plain PCG applies)
@@ -206,18 +206,19 @@ impl SimilarityCoarse {
         (self.generators.capacity() + self.products.capacity()) * std::mem::size_of::<f64>()
     }
 
-    /// Build the generators at `poses` in the chart of `layout` and `gauge`, take their
-    /// products with `S` through `apply_operator`, and factor `NᵀSN`, dropping the generators
-    /// that are zero or dependent on the previous ones.
+    /// Build the generators at `poses` and `sensors` in the chart of `layout` and `gauge`, take
+    /// their products with `S` through `apply_operator`, and factor `NᵀSN`, dropping the
+    /// generators that are zero or dependent on the previous ones.
     #[allow(clippy::needless_range_loop)] // The symmetric 7×7 matrix pairs row and column indices.
     pub(super) fn prepare(
         &mut self,
         layout: VariableLayout<'_>,
         gauge: GaugeState,
         poses: &[RelativePose],
+        sensors: &[RelativePose],
         mut apply_operator: impl FnMut(&[f64], &mut [f64]),
     ) {
-        camera_generators(layout, gauge, poses, &mut self.generators);
+        camera_generators(layout, gauge, poses, sensors, &mut self.generators);
         let dimension = self.generators.len() / SIMILARITY_GENERATORS;
         let column = |generator: usize| generator * dimension..(generator + 1) * dimension;
         for generator in 0..SIMILARITY_GENERATORS {

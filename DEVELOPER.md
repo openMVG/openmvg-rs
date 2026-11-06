@@ -133,8 +133,9 @@ the same fixtures, and a full-Jacobian dense Levenberg-Marquardt oracle in the c
 objective. They do not certify memory or accuracy on external datasets.
 
 A change meant to leave every result bit-identical must leave the native adjuster's digests
-unchanged. This run, about 100 s, prints one digest per configuration, linear solver and thread
-count, and checks that 1, 2 and 7 threads agree; diff its output before and after the change:
+unchanged. This run, about two minutes, prints one digest per configuration, linear solver and
+thread count, and checks that 1, 2 and 7 threads agree; diff its output before and after the
+change:
 
 ```sh
 pixi run --locked cargo test --locked --release -p openmvg-ba --features parallel \

@@ -5,7 +5,7 @@
 
 use super::gauge::calibrated_gauge_plan;
 use super::lower::Lowered;
-use super::raise::raise;
+use super::raise::{raise, rank_deficient_poses, sensor_certificate, with_sensor_certificate};
 use super::reporting::map_native_error;
 use super::{check_workspace_budget, has_free_intrinsics, solver_options, workspace_options};
 use crate::kernel::multi_view::sparse::{
@@ -80,7 +80,8 @@ pub(super) fn solve_angular(
             lowered.gauge,
             &lowered.pose_masks,
         )
-        .with_fixed_blocks(fixed),
+        .with_fixed_blocks(fixed)
+        .with_free_sensors(&lowered.free_sensors),
         workspace_options(config),
     )
     .map_err(map_native_error)?
@@ -95,6 +96,7 @@ pub(super) fn solve_angular(
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut lowered.poses,
         &mut lowered.points,
+        &mut lowered.sensors,
         measurements,
         lowered.gauge,
         fixed,
@@ -104,13 +106,18 @@ pub(super) fn solve_angular(
         crate::numerics::refine::NoiseModel::Unit,
     )
     .map_err(map_native_error)?;
-    raise(
+    let solution = raise(
         problem,
         &lowered,
         &report,
         None,
         super::unobserved_free_intrinsics(problem),
-    )
+    )?
+    .with_rank_deficient_poses(rank_deficient_poses(&lowered, &workspace));
+    Ok(with_sensor_certificate(
+        solution,
+        sensor_certificate(problem, &lowered, &workspace),
+    ))
 }
 
 impl Lowered {

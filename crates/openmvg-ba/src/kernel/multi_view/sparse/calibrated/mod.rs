@@ -38,6 +38,7 @@ pub fn refine_ba_multi_view_sparse(
     refine_ba_multi_view_sparse_with_factors(
         poses,
         points,
+        &mut [],
         measurements,
         gauge,
         FixedVariableBlocks::NONE,
@@ -51,12 +52,15 @@ pub fn refine_ba_multi_view_sparse(
 /// Refine a calibrated sparse problem with fixed blocks and unary priors.
 ///
 /// The workspace must have been built with the same fixed-block masks. Prior
-/// values may change between solves without rebuilding the workspace. An
-/// error leaves `poses` and `points` unchanged.
+/// values may change between solves without rebuilding the workspace. `sensors`
+/// holds the body-to-sensor transforms the views of `measurements` are seen
+/// through, empty when no view has a sensor. An error leaves `poses`, `points`
+/// and `sensors` unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_ba_multi_view_sparse_with_factors(
     poses: &mut [RelativePose],
     points: &mut [[f64; 3]],
+    sensors: &mut [RelativePose],
     measurements: MultiViewMeasurements<'_>,
     gauge: ScaleGauge,
     fixed: FixedVariableBlocks<'_>,
@@ -70,6 +74,7 @@ pub fn refine_ba_multi_view_sparse_with_factors(
             poses,
             points,
             lenses: &mut [],
+            sensors,
         },
         SparseProblem {
             source: ModelSource::Calibrated(measurements),
@@ -151,6 +156,7 @@ mod calibrated_exact_final_information_tests {
             let _ = refine_ba_multi_view_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 measurements,
                 gauge,
                 fixed,
@@ -249,6 +255,7 @@ mod zero_dimension_point_major_tests {
             let report = refine_ba_multi_view_sparse_with_factors(
                 &mut run_poses,
                 &mut run_points,
+                &mut [],
                 measurements,
                 gauge,
                 fixed,

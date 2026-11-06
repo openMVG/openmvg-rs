@@ -251,6 +251,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         let initial_report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -303,6 +304,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
             let result = refine_ba_multi_view_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 wrong_family,
                 ScaleGauge::Free,
                 fixed,
@@ -328,6 +330,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
             let covariance = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
                 &truth_poses,
                 &truth_points,
+                &[],
                 measurements,
                 ScaleGauge::Free,
                 fixed,
@@ -350,6 +353,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,

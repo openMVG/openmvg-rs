@@ -56,13 +56,19 @@ impl WorldRebase {
     }
 
     /// A body-to-sensor transform in the native frame: the body moves with the world, so the
-    /// transform stays as it is. A rescale would also have to scale the lever arm, which the
-    /// solution returns unchanged, so the gauge plan refuses a rescale with an observed lever arm
-    /// and none is scaled here.
+    /// rotation stays as it is, and the lever arm takes `scale`, the requested rescale for a
+    /// sensor free in the problem and 1 for a fixed one, which the solution returns unchanged (the
+    /// gauge plan refuses a rescale that would move a fixed lever arm).
     pub(super) fn sensor_to_native(
         body_to_sensor: &WorldToCameraPose,
+        scale: f64,
     ) -> Result<RelativePose, SolveError> {
         let translation = body_to_sensor.translation();
+        let translation = if scale == 1.0 {
+            translation
+        } else {
+            translation * scale
+        };
         NativePose3::try_new(
             NativeRotation3::try_from_matrix(rows_from_matrix(body_to_sensor.rotation().matrix()))
                 .map_err(|error| SolveError::Internal(error.to_string()))?,
@@ -70,6 +76,24 @@ impl WorldRebase {
         )
         .map(RelativePose::from)
         .map_err(|error| SolveError::Internal(error.to_string()))
+    }
+
+    /// A refined body-to-sensor transform back from the native frame, where it is as it is.
+    pub(super) fn sensor_from_native(
+        sensor: RelativePose,
+    ) -> Result<WorldToCameraPose, SolveError> {
+        let rotation = Rotation3::from_matrix_unchecked(matrix_from_rows(&sensor.rotation));
+        let translation = Vector3::from(sensor.translation);
+        WorldToCameraPose::from_rotation_center(
+            rotation,
+            Point3::from(-(rotation.inverse() * translation)),
+        )
+        .map_err(|error| SolveError::Numerical(error.to_string()))
+    }
+
+    /// The requested physical scale of the native frame.
+    pub(super) const fn scale(&self) -> f64 {
+        self.scale
     }
 
     /// A world point in the native frame; refuse a non-finite one.

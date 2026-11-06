@@ -134,6 +134,7 @@ fn camera_problem_with_fixed(
         implicit_anchor,
     )?;
     validate_poses(poses)?;
+    model.validate_sensors()?;
     if implicit_anchor && !anchor_is_identity(&poses[0]) {
         return Err(MultiViewBundleAdjustmentError::AnchorCameraNotIdentity);
     }
@@ -180,7 +181,8 @@ pub(super) fn triangulation_problem(
         });
     }
     model.validate(poses.len(), point_count)?;
-    validate_poses(poses)
+    validate_poses(poses)?;
+    model.validate_sensors()
 }
 
 fn validate_poses(poses: &[RelativePose]) -> Result<(), MultiViewBundleAdjustmentError> {
@@ -250,8 +252,7 @@ pub(super) fn projection_domain(
         let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
         for observation in track {
             let camera = model.camera(observation);
-            let camera_point =
-                model.with_observation_pose(observation, poses, |pose| transform(pose, point));
+            let camera_point = transform(model.observation_pose(observation, poses), point);
             if model.project(observation, &camera_point).is_none() {
                 return Err(MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,

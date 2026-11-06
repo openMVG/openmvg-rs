@@ -32,14 +32,17 @@ names the poses its deficiency lies on.
 - Camera rigs: `BundleSensor::new(body_to_sensor, variables)` mounts a camera on a moving body,
   `BundleView::with_sensor` sees a view through it, `BundleProblemBuilder::with_sensors` adds the
   sensors and `BundleProblem::sensors` reads them back, and `Solution::sensors` and
-  `Solution::view_poses` return the mountings and each view's composed pose.
+  `Solution::view_poses` return the refined mountings and each view's composed pose.
   `ProblemError::ViewSensorOutOfBounds` and `SolutionError::FixedSensorChanged` report a bad
   sensor index and a moved fixed mounting.
-- The native adjuster solves rigs whose mountings are fixed, and returns
-  `SolveError::Unsupported` for a sensor that refines the mounting of an observed view.
-- `SolveReport::rank_deficient_poses` names the poses that the weakest direction of a
-  rank-deficient multi-view solve with fixed intrinsics moves. When the list is short, remove
-  those cameras with the points only they see and solve again.
+- The native adjuster solves rigs whose mountings are fixed or refined, reports each refined
+  mounting's covariance (`SolveReport::sensor_covariance`) and lists the free sensors no view sees
+  through (`SolveReport::unconstrained_sensors`); `Gauge` documents how a rig's frame and scale
+  are fixed and which holds it refuses.
+- `SolveReport::rank_deficient_poses`, with fixed intrinsics, and
+  `SolveReport::rank_deficient_sensors` name the poses and refined mountings that the weakest
+  direction of a rank-deficient native solve moves. When a list is short, remove those poses
+  with the points only they see and solve again.
 - Self-calibration accepts any mixture of pose masks, views that share one pose through different
   intrinsic blocks, and fixed lenses of every supported model next to the blocks it refines:
   pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye
@@ -77,9 +80,13 @@ names the poses its deficiency lies on.
 - Breaking: `StepRejections` is `#[non_exhaustive]`: read its fields, and build one with
   `Default` and `StepRejections::record` instead of a struct literal.
 - Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
-  every sparse workspace. `MultiViewMeasurements::FixedPerspectiveViews` and `AngularViews`
-  (replacing `FixedPerspectiveIndexed`) and `SelfCalibratingMeasurements::with_view_poses` and
-  `with_view_sensors` describe views that share poses or see through sensors.
+  every sparse workspace, and `refine_ba_multi_view_sparse_with_factors`,
+  `refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors` and
+  `selected_marginal_covariances_ba_multi_view_sparse_with_factors` take a `sensors` slice after
+  the points, empty without sensors. `MultiViewMeasurements::FixedPerspectiveViews` and
+  `AngularViews` (replacing `FixedPerspectiveIndexed`) and
+  `SelfCalibratingMeasurements::with_view_poses` and `with_view_sensors` describe views that
+  share poses or see through sensors.
 - `Gauge::FixedBaseline` with a free second center returns `SolveError::Unsupported` when
   something else already sets the scale: a held camera center away from the first pose's, an
   observed control point, or fixed rig sensors with different lever arms. Use `Gauge::Free` there.
@@ -168,6 +175,9 @@ names the poses its deficiency lies on.
 - Under an explicit workspace budget, `LinearSolver::Auto` prefers a solver that leaves room for
   the final rank check, so a larger budget never loses the check (`Observability::NotAssessed`,
   which `Solution::audit_for_commit` refuses) that a smaller one keeps.
+- Under an explicit workspace budget, `LinearSolver::Auto` counts the multi-threaded iterative
+  solver's workspace to the byte. With calibrated cameras it left out 16 bytes per point, so it
+  could take that solver under a budget its workspace exceeded.
 - Under an explicit workspace budget, a Cauchy solve counts the copy of its input that it
   returns to after its L2 warm-up before the budget check, where it added the copy after the
   check and could hold more than the budget. A budget that only just fit can now refuse the solve.

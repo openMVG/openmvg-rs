@@ -72,6 +72,6 @@ pub use fixed_rotation::{
     FixedRotationObservabilityProbeOptions, FixedRotationObservation, FixedRotationProbeReason,
     FixedRotationProbeStatus, FixedRotationProblem, probe_fixed_rotation_observability,
 };
-pub(crate) use point_block::POINT_BLOCK_QUARANTINE_RCOND;
+pub(crate) use point_block::{POINT_BLOCK_QUARANTINE_RCOND, point_block_eigenvalue_ratio};
 pub(crate) use point_geometry::{TrackGeometry, scene_length};
 pub(crate) use projection::{angular_projection, pixel_residual};

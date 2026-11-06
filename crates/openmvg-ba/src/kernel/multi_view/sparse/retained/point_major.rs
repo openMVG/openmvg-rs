@@ -23,6 +23,7 @@ use super::*;
 pub(super) struct ShardScratch {
     pub(super) blocks: Vec<PackedBlock>,
     pub(super) edges: Vec<PoseIntrinsicEdge>,
+    pub(super) sensor_edges: Vec<SensorEdge>,
     pub(super) gradient: Vec<f64>,
     pub(super) full_gradient: Vec<f64>,
     pub(super) diagonal: Vec<f64>,
@@ -33,12 +34,13 @@ pub(super) struct ShardScratch {
 impl ShardScratch {
     fn try_new(
         block_count: usize,
-        edge_topology: &[PoseIntrinsicEdge],
+        (edge_topology, sensor_edge_topology): (&[PoseIntrinsicEdge], &[SensorEdge]),
         dimension: usize,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         Ok(Self {
             blocks: vec![PackedBlock::default(); block_count],
             edges: edge_topology.to_vec(),
+            sensor_edges: sensor_edge_topology.to_vec(),
             gradient: vec![0.0; dimension],
             full_gradient: vec![0.0; dimension],
             diagonal: vec![0.0; dimension],
@@ -50,13 +52,15 @@ impl ShardScratch {
     fn retained_bytes(&self) -> usize {
         self.blocks.capacity() * std::mem::size_of::<PackedBlock>()
             + self.edges.capacity() * std::mem::size_of::<PoseIntrinsicEdge>()
+            + self.sensor_edges.capacity() * std::mem::size_of::<SensorEdge>()
             + (self.gradient.capacity() + self.full_gradient.capacity() + self.diagonal.capacity())
                 * std::mem::size_of::<f64>()
             + self.recomputed.retained_bytes()
     }
 }
 
-/// Bytes of one shard: its scratch and its partial product.
+/// Return the bytes of one shard: its scratch and its partial product; callers add its sensor
+/// edges.
 pub(super) fn shard_bytes(block_count: usize, edge_count: usize, dimension: usize) -> usize {
     let vector_bytes = dimension.saturating_mul(
         7 * std::mem::size_of::<f64>() + std::mem::size_of::<usize>() + std::mem::size_of::<bool>(),
@@ -90,6 +94,8 @@ struct ShardAssemblyContext<'a> {
     layout: schur::VariableLayout<'a>,
     dimension: usize,
     pose_edges: &'a [usize],
+    sensor_edge_starts: &'a [usize],
+    first_sensor_block: usize,
     parameter_blocks: &'a [usize],
     block_offsets: &'a [usize],
     camera_count: usize,
@@ -103,7 +109,7 @@ impl ShardWorkspace {
         threads: usize,
         logical_shards: usize,
         block_count: usize,
-        edge_topology: &[PoseIntrinsicEdge],
+        edge_topology: (&[PoseIntrinsicEdge], &[SensorEdge]),
         dimension: usize,
         point_work: &[usize],
     ) -> Result<Self, SparseBundleAdjustmentError> {
@@ -332,6 +338,12 @@ impl ShardWorkspace {
             blocks,
             edges,
             pose_edges,
+            sensors:
+                SensorEdgesMut {
+                    edges: sensor_edges,
+                    starts: sensor_edge_starts,
+                    first_block: first_sensor_block,
+                },
             parameter_blocks,
             block_offsets,
             camera_count,
@@ -343,6 +355,8 @@ impl ShardWorkspace {
             layout,
             dimension: reduced_layout.dimension(),
             pose_edges,
+            sensor_edge_starts,
+            first_sensor_block,
             parameter_blocks,
             block_offsets,
             camera_count,
@@ -386,6 +400,9 @@ impl ShardWorkspace {
         for edge in &mut *edges {
             edge.values.fill(0.0);
         }
+        for edge in &mut *sensor_edges {
+            edge.values.fill(0.0);
+        }
         gradient.fill(0.0);
         full_gradient.fill(0.0);
         diagonal.fill(0.0);
@@ -406,6 +423,11 @@ impl ShardWorkspace {
                     *target += source;
                 }
             }
+            for (target, source) in sensor_edges.iter_mut().zip(&scratch.sensor_edges) {
+                for (target, source) in target.values.iter_mut().zip(source.values) {
+                    *target += source;
+                }
+            }
             for (target, source) in gradient.iter_mut().zip(&scratch.gradient) {
                 *target += source;
             }
@@ -420,6 +442,11 @@ impl ShardWorkspace {
             blocks,
             edges,
             pose_edges,
+            sensors: SensorEdgesMut {
+                edges: sensor_edges,
+                starts: sensor_edge_starts,
+                first_block: first_sensor_block,
+            },
             parameter_blocks,
             block_offsets,
             camera_count,
@@ -520,6 +547,7 @@ fn assemble_shards(
         let ShardScratch {
             blocks,
             edges,
+            sensor_edges,
             gradient,
             full_gradient,
             diagonal,
@@ -530,6 +558,11 @@ fn assemble_shards(
             blocks,
             edges,
             pose_edges: context.pose_edges,
+            sensors: SensorEdgesMut {
+                edges: sensor_edges,
+                starts: context.sensor_edge_starts,
+                first_block: context.first_sensor_block,
+            },
             parameter_blocks: context.parameter_blocks,
             block_offsets: context.block_offsets,
             camera_count: context.camera_count,

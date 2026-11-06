@@ -395,13 +395,18 @@ impl DirectSchurAssemblyWorkspace {
             && layout.offsets.len() == problem.poses.len()
             && layout.pose_dimensions.len() == problem.poses.len()
             && layout.intrinsic_offsets.len() == layout.intrinsic_dimensions.len()
-            && problem.poses.len() + layout.intrinsic_dimensions.len() == scatter.block_count()
+            && layout.sensor_offsets.len() == layout.sensor_dimensions.len()
+            && problem.poses.len()
+                + layout.intrinsic_dimensions.len()
+                + layout.sensor_dimensions.len()
+                == scatter.block_count()
             && (fixed_points.is_empty() || fixed_points.len() == self.point_count);
         let valid_shape = valid_shape
             && layout
                 .pose_dimensions
                 .iter()
                 .chain(layout.intrinsic_dimensions)
+                .chain(layout.sensor_dimensions)
                 .all(|&dimension| dimension <= MAX_REDUCED_BLOCK_DIMENSION)
             && layout
                 .offsets
@@ -413,6 +418,7 @@ impl DirectSchurAssemblyWorkspace {
                         .iter()
                         .zip(layout.intrinsic_dimensions),
                 )
+                .chain(layout.sensor_offsets.iter().zip(layout.sensor_dimensions))
                 .all(|(&offset, &dimension)| offset.saturating_add(dimension) <= self.dimension)
             && point_cross_offsets.len() == self.point_count + 1
             && point_cross_offsets.last().copied() == Some(self.cross_count)

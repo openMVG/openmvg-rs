@@ -71,7 +71,7 @@ pub struct SelfCalibratingMeasurements<'a> {
     pub(super) point_offsets: &'a [usize],
     pub(super) fixed: &'a [Option<Camera>],
     pub(super) view_poses: &'a [usize],
-    pub(super) view_sensors: &'a [crate::kernel::RelativePose],
+    pub(super) view_sensors: &'a [usize],
 }
 
 impl<'a> SelfCalibratingMeasurements<'a> {
@@ -96,15 +96,18 @@ impl<'a> SelfCalibratingMeasurements<'a> {
         self
     }
 
-    /// See each view of [`Self::with_view_poses`] through the fixed body-to-sensor transform
-    /// `view_sensors[view]`, composed with its camera pose (the identity for a view without a
-    /// sensor); empty when no view has a sensor.
-    pub const fn with_view_sensors(
-        mut self,
-        view_sensors: &'a [crate::kernel::RelativePose],
-    ) -> Self {
+    /// See each view of [`Self::with_view_poses`] through the sensor `view_sensors[view]`, an
+    /// index into the sensor transforms of the solve's state, composed with its camera pose;
+    /// empty when no view has a sensor.
+    pub const fn with_view_sensors(mut self, view_sensors: &'a [usize]) -> Self {
         self.view_sensors = view_sensors;
         self
+    }
+
+    /// The sensor of each view; empty when no view has one.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) const fn view_sensors(self) -> &'a [usize] {
+        self.view_sensors
     }
 
     /// See some intrinsic groups through a fixed camera instead of their radial lens.

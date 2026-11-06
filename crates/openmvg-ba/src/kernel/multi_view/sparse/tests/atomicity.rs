@@ -130,6 +130,7 @@ fn grouped_self_calibration_exact_rank_failure_precedes_all_mutation() {
     let error = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut groups,
         &camera_to_group,
         measurements,
@@ -188,6 +189,7 @@ fn grouped_self_calibration_lazy_fallback_failure_is_a_rejected_attempt() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut groups,
         &camera_to_group,
         measurements,

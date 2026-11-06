@@ -353,6 +353,7 @@ fn self_calibrating_pool_takes_its_column_owned_fallback() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut groups,
             &camera_to_group,
             measurements,
@@ -441,6 +442,7 @@ fn a_solve_holds_no_more_than_the_budget_of_its_materializer() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut groups,
             &camera_to_group,
             measurements,
@@ -557,6 +559,7 @@ fn a_solve_holds_no_more_than_the_budget_of_its_direct_storage() {
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 &mut groups,
                 &camera_to_group,
                 grouped,

@@ -497,6 +497,7 @@ fn block_scatter_resolves_every_calibrated_and_grouped_scalar_entry() {
         ScaleGauge::FixedBaseline { camera: 1 },
         0,
         FixedVariableBlocks::NONE,
+        &[],
     )
     .unwrap();
     let offsets = calibrated_layout.camera_offsets();
@@ -526,6 +527,7 @@ fn block_scatter_resolves_every_calibrated_and_grouped_scalar_entry() {
         ScaleGauge::FixedBaseline { camera: 1 },
         2,
         FixedVariableBlocks::NONE,
+        &[],
     )
     .unwrap();
     let radial_columns = reduced_block_columns(

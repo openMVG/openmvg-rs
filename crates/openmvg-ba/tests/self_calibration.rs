@@ -142,6 +142,7 @@ fn self_calibration_contract_fixture_freezes_state_and_workspace_reuse() {
         refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             poses,
             points,
+            &mut [],
             cameras,
             camera_to_group,
             measurements,
@@ -336,6 +337,7 @@ fn shared_intrinsic_groups_recover_one_block_for_multiple_views() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut groups,
         &camera_to_group,
         measurements,
@@ -489,6 +491,7 @@ fn exact_report_with_options(
     refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         camera_to_group,
         measurements,
@@ -665,6 +668,7 @@ fn four_view_self_calibration_recovers_focal_lengths_and_radial_distortion() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,
@@ -769,6 +773,7 @@ fn self_calibration_rejects_nonpositive_focal_length() {
     let result = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         camera_to_group,
         measurements,

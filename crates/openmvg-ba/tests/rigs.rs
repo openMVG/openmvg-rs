@@ -426,15 +426,9 @@ fn an_identity_sensor_solves_to_the_bits_of_a_view_without_one() {
     }
 }
 
-/// A rig of a front and a back camera, half a meter ahead and behind the body origin, that share
-/// no point, on six bodies that only translate: the known distance between the cameras never
-/// reaches the scale, since scaling each camera's points about its own center changes no
-/// residual. The free gauge holds no baseline for such a rig, so the report shows the free scale
-/// and the audit rejects the result; holding one body and the center of another fixes it.
-#[test]
-fn a_rig_whose_cameras_share_no_point_and_only_translates_reports_the_free_scale() {
-    let lens = Lens::LEFT;
-    let bodies: Vec<_> = (0..6)
+/// The six bodies of [`front_and_back_rig`], which only translate.
+fn translating_bodies() -> Vec<WorldToCameraPose> {
+    (0..6)
         .map(|index| {
             let i = index as f64;
             WorldToCameraPose::from_rotation_center(
@@ -443,7 +437,15 @@ fn a_rig_whose_cameras_share_no_point_and_only_translates_reports_the_free_scale
             )
             .unwrap()
         })
-        .collect();
+        .collect()
+}
+
+/// A rig of a front and a back camera, half a meter ahead and behind the body origin, that share
+/// no point, on the six [`translating_bodies`]: each body's two views see through sensors 0 and
+/// 1, with the `sensors` variables. With `held`, body 0 is fixed and body 5's center held.
+fn front_and_back_rig(sensors: [PoseVariables; 2], held: bool) -> BundleProblem {
+    let lens = Lens::LEFT;
+    let bodies = translating_bodies();
     let mountings = [
         WorldToCameraPose::from_rotation_center(Rotation3::identity(), Point3::new(0.0, 0.0, 0.5))
             .unwrap(),
@@ -487,66 +489,72 @@ fn a_rig_whose_cameras_share_no_point_and_only_translates_reports_the_free_scale
         sides[row.point()][row.view() % 2] = true;
     }
     assert!(sides.iter().all(|&[front, back]| front != back));
-    let problem = |held: bool| {
-        let variables = |body: usize| match (held, body) {
-            (true, 0) => PoseVariables::FIXED,
-            (true, 5) => PoseVariables::FREE.with_translation(false),
-            _ => PoseVariables::FREE,
-        };
-        let poses = bodies
-            .iter()
-            .enumerate()
-            .map(|(body, pose)| {
-                let i = body as f64;
-                let variables = variables(body);
-                let rotation = if variables.rotation() {
-                    Rotation3::from_euler_angles(0.002 * i, -0.001 * i, 0.0015 * i)
-                        * pose.rotation()
-                } else {
-                    *pose.rotation()
-                };
-                let center = if variables.translation() {
-                    pose.center() + Vector3::new(0.01 * i, -0.005 * i, 0.004 * i)
-                } else {
-                    *pose.center()
-                };
-                BundlePose::new(
-                    WorldToCameraPose::from_rotation_center(rotation, center).unwrap(),
-                    variables,
-                )
-            })
-            .collect();
-        let intrinsic = BundleIntrinsic::try_new(
-            CameraIntrinsics::try_new(lens.camera(), 640, 480)
-                .unwrap()
-                .with_fixed(true),
-            FIXED_LENS,
-        )
-        .unwrap();
-        BundleProblem::builder(
-            poses,
-            vec![intrinsic],
-            views.clone(),
-            (points.iter().enumerate())
-                .map(|(index, point)| {
-                    let i = index as f64;
-                    let start = point + Vector3::new(0.01 * i.sin(), 0.01 * i.cos(), -0.01);
-                    BundlePoint::try_new(start).unwrap()
-                })
-                .collect(),
-            observations.clone(),
-        )
-        .with_sensors(
-            (mountings.iter())
-                .map(|mounting| BundleSensor::new(mounting.clone(), PoseVariables::FIXED))
-                .collect(),
-        )
-        .build()
-        .unwrap()
+    let variables = |body: usize| match (held, body) {
+        (true, 0) => PoseVariables::FIXED,
+        (true, 5) => PoseVariables::FREE.with_translation(false),
+        _ => PoseVariables::FREE,
     };
+    let poses = bodies
+        .iter()
+        .enumerate()
+        .map(|(body, pose)| {
+            let i = body as f64;
+            let variables = variables(body);
+            let rotation = if variables.rotation() {
+                Rotation3::from_euler_angles(0.002 * i, -0.001 * i, 0.0015 * i) * pose.rotation()
+            } else {
+                *pose.rotation()
+            };
+            let center = if variables.translation() {
+                pose.center() + Vector3::new(0.01 * i, -0.005 * i, 0.004 * i)
+            } else {
+                *pose.center()
+            };
+            BundlePose::new(
+                WorldToCameraPose::from_rotation_center(rotation, center).unwrap(),
+                variables,
+            )
+        })
+        .collect();
+    let intrinsic = BundleIntrinsic::try_new(
+        CameraIntrinsics::try_new(lens.camera(), 640, 480)
+            .unwrap()
+            .with_fixed(true),
+        FIXED_LENS,
+    )
+    .unwrap();
+    BundleProblem::builder(
+        poses,
+        vec![intrinsic],
+        views,
+        (points.iter().enumerate())
+            .map(|(index, point)| {
+                let i = index as f64;
+                let start = point + Vector3::new(0.01 * i.sin(), 0.01 * i.cos(), -0.01);
+                BundlePoint::try_new(start).unwrap()
+            })
+            .collect(),
+        observations,
+    )
+    .with_sensors(
+        (mountings.iter().zip(sensors))
+            .map(|(mounting, variables)| BundleSensor::new(mounting.clone(), variables))
+            .collect(),
+    )
+    .build()
+    .unwrap()
+}
+
+/// The front and back rig with fixed sensors: the known distance between the cameras never
+/// reaches the scale, since scaling each camera's points about its own center changes no
+/// residual. The free gauge holds no baseline for such a rig, so the report shows the free scale
+/// and the audit rejects the result; holding one body and the center of another fixes it.
+#[test]
+fn a_rig_whose_cameras_share_no_point_and_only_translates_reports_the_free_scale() {
+    let fixed = [PoseVariables::FIXED; 2];
     let config = config(LinearSolver::Direct);
 
-    let free = problem(false);
+    let free = front_and_back_rig(fixed, false);
     let solution = NativeBundleAdjuster::new().solve(&free, config).unwrap();
     assert_eq!(
         solution.report().diagnostics().observability(),
@@ -554,16 +562,41 @@ fn a_rig_whose_cameras_share_no_point_and_only_translates_reports_the_free_scale
     );
     assert!(solution.audit_for_commit(&free, &config).is_err());
 
-    let held = problem(true);
+    let held = front_and_back_rig(fixed, true);
     let solution = NativeBundleAdjuster::new().solve(&held, config).unwrap();
     solution.audit_for_commit(&held, &config).unwrap();
     assert_eq!(
         solution.report().diagnostics().observability(),
         Observability::FullRank
     );
-    for (body, truth) in bodies.iter().enumerate() {
+    for (body, truth) in translating_bodies().iter().enumerate() {
         assert!((solution.poses()[body].center() - truth.center()).norm() < 1e-7);
     }
+}
+
+/// The front and back rig with both mountings free and no view seen without a sensor: the solve
+/// holds sensor 0, the lowest, for the body frame, to the bits of the same rig with sensor 0
+/// fixed. The back camera shares no point with the front one, and the bodies never turn, so moving
+/// its lever arm moves its points with it and changes no residual: the certificate fails, and the
+/// weakest direction lies on sensor 1 alone.
+#[test]
+fn a_free_lever_arm_that_the_motion_cannot_reveal_is_named() {
+    let config = config(LinearSolver::Direct);
+    let solve = |sensors| {
+        let problem = front_and_back_rig(sensors, false);
+        NativeBundleAdjuster::new().solve(&problem, config).unwrap()
+    };
+    let held = solve([PoseVariables::FREE; 2]);
+    let fixed = solve([PoseVariables::FIXED, PoseVariables::FREE]);
+    assert_eq!(held, fixed);
+    let report = held.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::RankDeficient
+    );
+    assert_eq!(report.rank_deficient_sensors(), [1]);
+    assert!(report.rank_deficient_poses().is_empty());
+    assert_eq!(report.sensor_covariance(1), None);
 }
 
 /// `problem` with `poses`, `views`, `sensors`, `space` and `gauge` in place of its own.
@@ -714,6 +747,51 @@ fn a_sensor_no_view_sees_through_is_ignored() {
     assert!((solved - 1.5 * current).abs() < 1e-9 * current);
 }
 
+/// A free sensor no observed view is seen through has no information: next to the stereo rig's
+/// free right mounting it is returned unchanged, and the rig solves as without it.
+#[test]
+fn an_unused_free_sensor_is_returned_unchanged() {
+    let start = WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.006, -0.02 - 0.008, 0.004),
+        Point3::new(0.13, 0.006, -0.004),
+    )
+    .unwrap();
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(start.clone(), PoseVariables::FREE),
+    );
+    let unused = BundleSensor::new(right_mounting(), PoseVariables::FREE);
+    let with_unused = rebuilt(
+        &rig,
+        rig.poses().to_vec(),
+        rig.views().to_vec(),
+        vec![rig.sensors()[0].clone(), unused],
+        ResidualSpace::Pixels,
+        Gauge::Free,
+    );
+    for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = config(linear_solver);
+        let solution = NativeBundleAdjuster::new()
+            .solve(&with_unused, config)
+            .unwrap();
+        solution.audit_for_commit(&with_unused, &config).unwrap();
+        assert_eq!(
+            solution.report().diagnostics().observability(),
+            Observability::FullRank,
+            "{linear_solver:?}"
+        );
+        assert_eq!(solution.sensors()[1], right_mounting(), "{linear_solver:?}");
+        let alone = NativeBundleAdjuster::new().solve(&rig, config).unwrap();
+        assert_eq!(
+            solution.sensors()[0],
+            alone.sensors()[0],
+            "{linear_solver:?}"
+        );
+    }
+}
+
 /// One camera mounted with a lever arm on bodies that turn in place, all starting at one body
 /// origin: the camera centers move on a circle, but the baseline the adjuster holds runs between
 /// body origins, so there is none, and the solve says so.
@@ -754,8 +832,127 @@ fn a_one_camera_rig_turning_in_place_has_no_baseline() {
     }
 }
 
+/// The stereo rig with its right camera's mounting free, started a centimeter and 10 mrad off:
+/// the left camera, seen without a sensor, fixes the body frame, and the direct and the
+/// iterative solves recover the mounting. A free lever arm is no known distance, so the free
+/// gauge holds the start's baseline between body origins: the lever arm comes back at the scale
+/// of that baseline.
+#[test]
+fn a_free_sensor_recovers_its_mounting() {
+    let start = WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.006, -0.02 - 0.008, 0.004),
+        Point3::new(0.13, 0.006, -0.004),
+    )
+    .unwrap();
+    let problem = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(start, PoseVariables::FREE),
+    );
+    for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = config(linear_solver);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        solution.audit_for_commit(&problem, &config).unwrap();
+        assert_eq!(
+            solution.report().diagnostics().observability(),
+            Observability::FullRank
+        );
+        assert!(
+            solution.report().final_rmse() < 1e-6,
+            "{linear_solver:?}: {:?}",
+            solution.report()
+        );
+        let covariance = solution.report().sensor_covariance(0).unwrap();
+        assert!(covariance.cholesky().is_some(), "{linear_solver:?}");
+        let truth = right_mounting();
+        let solved = &solution.sensors()[0];
+        let turn = (solved.rotation() * truth.rotation().inverse()).angle();
+        assert!(
+            turn < 1e-8,
+            "{linear_solver:?}: mounting rotation off by {turn} rad"
+        );
+        let bodies = bodies();
+        let scale = (solution.poses()[5].center() - solution.poses()[0].center()).norm()
+            / (bodies[5].center() - bodies[0].center()).norm();
+        let lever = solved.center().coords - scale * truth.center().coords;
+        assert!(
+            lever.norm() < 1e-8,
+            "{linear_solver:?}: lever arm off by {lever:?}"
+        );
+    }
+}
+
+/// The stereo rig self-calibrating both lenses, from starts 4% off, through its right camera's
+/// free mounting, started a centimeter and 10 mrad off: the direct and the iterative solves
+/// recover the focal lengths and the mounting, its lever arm at the scale of the body baseline
+/// the free gauge holds.
+#[test]
+fn a_free_stereo_rig_self_calibrates_its_lenses_and_mounting() {
+    let start = WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.006, -0.02 - 0.008, 0.004),
+        Point3::new(0.13, 0.006, -0.004),
+    )
+    .unwrap();
+    let problem = stereo(
+        1.0,
+        (
+            Lens {
+                focal: 624.0,
+                ..Lens::LEFT
+            },
+            SELF_CALIBRATE,
+        ),
+        (
+            Lens {
+                focal: 790.0,
+                k1: 0.0,
+                ..Lens::RIGHT
+            },
+            SELF_CALIBRATE,
+        ),
+        BundleSensor::new(start, PoseVariables::FREE),
+    );
+    for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = config(linear_solver);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        solution.audit_for_commit(&problem, &config).unwrap();
+        assert!(
+            solution.report().final_rmse() < 1e-6,
+            "{linear_solver:?}: {:?}",
+            solution.report()
+        );
+        assert!(solution.report().unconstrained_intrinsics().is_empty());
+        let focal = |intrinsic: usize| solution.intrinsics()[intrinsic].camera().focal_lengths();
+        assert!(
+            (focal(0).unwrap().0 - 600.0).abs() < 1e-6,
+            "{linear_solver:?}"
+        );
+        assert!(
+            (focal(1).unwrap().0 - 760.0).abs() < 1e-6,
+            "{linear_solver:?}"
+        );
+        let truth = right_mounting();
+        let solved = &solution.sensors()[0];
+        let turn = (solved.rotation() * truth.rotation().inverse()).angle();
+        assert!(
+            turn < 1e-8,
+            "{linear_solver:?}: mounting rotation off by {turn} rad"
+        );
+        let bodies = bodies();
+        let scale = (solution.poses()[5].center() - solution.poses()[0].center()).norm()
+            / (bodies[5].center() - bodies[0].center()).norm();
+        let lever = solved.center().coords - scale * truth.center().coords;
+        assert!(
+            lever.norm() < 1e-8,
+            "{linear_solver:?}: lever arm off by {lever:?}"
+        );
+    }
+}
+
 /// What the native adjuster refuses for rigs: a fixed baseline when the fixed sensors already set
-/// the scale, and a sensor that refines the mounting of an observed view.
+/// the scale, a sensor that refines only part of its mounting, and a pose that holds part of its
+/// pose in a rig whose views all see through free sensors.
 #[test]
 fn rigs_the_native_adjuster_refuses() {
     let refusal = |problem: &BundleProblem| match NativeBundleAdjuster::new()
@@ -788,9 +985,209 @@ fn rigs_the_native_adjuster_refuses() {
     };
     let scaled = rebuild(fixed_sensor(), ResidualSpace::Pixels, baseline);
     assert!(refusal(&scaled).contains("different lever arms"));
-    let free = BundleSensor::new(right_mounting(), PoseVariables::FREE);
-    let free = rebuild(free, ResidualSpace::Pixels, Gauge::Free);
-    assert!(refusal(&free).contains("holds every sensor fixed"));
+    let rotation_only =
+        BundleSensor::new(right_mounting(), PoseVariables::FIXED.with_rotation(true));
+    let rotation_only = rebuild(rotation_only, ResidualSpace::Pixels, Gauge::Free);
+    assert!(refusal(&rotation_only).contains("whole mounting"));
+    // A fixed anchor and a pose that holds only its center, in a rig whose views all see through
+    // free sensors and with nothing else holding the world: a held sensor would tie that rig's
+    // body frame twice.
+    let mut poses = rig.poses().to_vec();
+    poses[0] = BundlePose::new(poses[0].pose().clone(), PoseVariables::FIXED);
+    poses[3] = BundlePose::new(
+        poses[3].pose().clone(),
+        PoseVariables::FREE.with_translation(false),
+    );
+    let partly_held = through_sensors(&rig, poses, [PoseVariables::FREE; 2]);
+    let message = refusal(&partly_held);
+    assert!(
+        message.contains("pose 0 anchors") && message.contains("pose 3"),
+        "{message}"
+    );
+}
+
+/// The stereo rig with every view seen through a sensor: the right cameras through sensor 0, the
+/// right mounting, and the left ones through sensor 1, the identity, with the `variables` of
+/// each, on `poses`. The free left mounting starts a few millimeters and milliradians off.
+fn through_sensors(
+    rig: &BundleProblem,
+    poses: Vec<BundlePose>,
+    variables: [PoseVariables; 2],
+) -> BundleProblem {
+    let views = (rig.views().iter())
+        .map(|view| {
+            BundleView::new(view.pose(), view.intrinsic())
+                .with_sensor(view.sensor().map_or(1, |_| 0))
+        })
+        .collect();
+    let left = if variables[1].is_fixed() {
+        WorldToCameraPose::identity()
+    } else {
+        WorldToCameraPose::from_rotation_center(
+            Rotation3::from_euler_angles(0.004, -0.003, 0.002),
+            Point3::new(0.005, -0.004, 0.003),
+        )
+        .unwrap()
+    };
+    rebuilt(
+        rig,
+        poses,
+        views,
+        vec![
+            BundleSensor::new(right_mounting(), variables[0]),
+            BundleSensor::new(left, variables[1]),
+        ],
+        ResidualSpace::Pixels,
+        Gauge::Free,
+    )
+}
+
+/// A rig whose views all see through free sensors has no reference for its body frame: the solve
+/// holds its lowest-index sensor, to the bits of the same rig with that sensor fixed, and refines
+/// the other. With one free sensor left the direct solver runs; when the held sensor was the only
+/// free one, the solve is the fixed rig's under any solver.
+#[test]
+fn a_rig_without_a_reference_holds_its_lowest_sensor() {
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        fixed_sensor(),
+    );
+    let (free, fixed) = (PoseVariables::FREE, PoseVariables::FIXED);
+    let solve = |variables, linear_solver| {
+        let problem = through_sensors(&rig, rig.poses().to_vec(), variables);
+        let config = config(linear_solver);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config);
+        (problem, config, solution)
+    };
+    let (problem, config, held) = solve([free, free], LinearSolver::Direct);
+    let held = held.unwrap();
+    assert_eq!(held, solve([fixed, free], LinearSolver::Direct).2.unwrap());
+    held.audit_for_commit(&problem, &config).unwrap();
+    let report = held.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert!(report.final_rmse() < 1e-6, "{report:?}");
+    assert_eq!(held.sensors()[0], right_mounting());
+    let turn = held.sensors()[1].rotation().angle();
+    assert!(turn < 1e-8, "the left mounting is off by {turn} rad");
+    assert!(report.sensor_covariance(0).is_none());
+    assert!(report.sensor_covariance(1).is_some());
+    // The iterative solve holds the same sensor, to the bits of its explicit hold.
+    assert_eq!(
+        solve([free, free], LinearSolver::Iterative).2.unwrap(),
+        solve([fixed, free], LinearSolver::Iterative).2.unwrap()
+    );
+    // The left cameras alone, through the right mounting: a one-sensor rig.
+    let left_views = (rig.views().iter())
+        .map(|view| BundleView::new(view.pose(), view.intrinsic()).with_sensor(0));
+    let mono = |variables| {
+        rebuilt(
+            &rig,
+            rig.poses().to_vec(),
+            left_views.clone().collect(),
+            vec![BundleSensor::new(right_mounting(), variables)],
+            ResidualSpace::Pixels,
+            Gauge::Free,
+        )
+    };
+    let (mono_free, mono_fixed) = (mono(free), mono(fixed));
+    for linear_solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let solve =
+            |problem| NativeBundleAdjuster::new().solve(problem, crate::config(linear_solver));
+        assert_eq!(solve(&mono_free).unwrap(), solve(&mono_fixed).unwrap());
+    }
+}
+
+/// A free sensor no observed view is seen through enters no residual: the solve holds it at its
+/// input, lists it as unconstrained, and certifies the rest of the rig.
+#[test]
+fn a_free_sensor_no_view_sees_through_is_held_and_listed() {
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(right_mounting(), PoseVariables::FREE),
+    );
+    let unused = BundleSensor::new(
+        WorldToCameraPose::from_rotation_center(Rotation3::identity(), Point3::new(0.0, 0.3, 0.0))
+            .unwrap(),
+        PoseVariables::FREE,
+    );
+    let problem = rebuilt(
+        &rig,
+        rig.poses().to_vec(),
+        rig.views().to_vec(),
+        vec![rig.sensors()[0].clone(), unused.clone()],
+        ResidualSpace::Pixels,
+        Gauge::Free,
+    );
+    let config = config(LinearSolver::Direct);
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    solution.audit_for_commit(&problem, &config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert_eq!(report.unconstrained_sensors(), [1]);
+    assert_eq!(solution.sensors()[1], *unused.body_to_sensor());
+    assert!(report.sensor_covariance(0).is_some());
+    assert!(report.sensor_covariance(1).is_none());
+}
+
+/// Next to a free sensor whose rig a view seen directly references, a pose may hold part of its
+/// pose, as without sensors: a body that holds its center and one that holds its rotation.
+#[test]
+fn a_referenced_rig_with_a_free_sensor_takes_pose_masks() {
+    let start = WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.006, -0.02 - 0.008, 0.004),
+        Point3::new(0.13, 0.006, -0.004),
+    )
+    .unwrap();
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(start, PoseVariables::FREE),
+    );
+    let bodies = bodies();
+    let mut poses = rig.poses().to_vec();
+    poses[0] = BundlePose::new(bodies[0].clone(), PoseVariables::FIXED);
+    poses[2] = BundlePose::new(
+        WorldToCameraPose::from_rotation_center(*poses[2].pose().rotation(), *bodies[2].center())
+            .unwrap(),
+        PoseVariables::FREE.with_translation(false),
+    );
+    poses[4] = BundlePose::new(
+        WorldToCameraPose::from_rotation_center(*bodies[4].rotation(), *poses[4].pose().center())
+            .unwrap(),
+        PoseVariables::FREE.with_rotation(false),
+    );
+    let problem = rebuilt(
+        &rig,
+        poses,
+        rig.views().to_vec(),
+        rig.sensors().to_vec(),
+        ResidualSpace::Pixels,
+        Gauge::Free,
+    );
+    let config = config(LinearSolver::Direct);
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    solution.audit_for_commit(&problem, &config).unwrap();
+    assert_eq!(
+        solution.report().diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert!(solution.report().final_rmse() < 1e-6);
+    // Two held centers set the scale: the mounting comes back at its true size.
+    let truth = right_mounting();
+    let solved = &solution.sensors()[0];
+    assert!((solved.rotation() * truth.rotation().inverse()).angle() < 1e-8);
+    assert!((solved.center() - truth.center()).norm() < 1e-8);
 }
 
 /// The problem checks each view's sensor index and each sensor's transform, and a solution must
@@ -835,4 +1232,241 @@ fn sensors_are_checked_by_the_problem_and_the_solution() {
         Solution::try_new(&rig, state, report).map(|_| ()),
         Err(SolutionError::FixedSensorChanged { sensor: 0 })
     );
+}
+
+/// One camera on fixed `bodies`, a known trajectory, seen through sensor 0, free, which starts a
+/// few millimeters and milliradians off the right mounting; every point in every view.
+fn known_trajectory(bodies: &[WorldToCameraPose]) -> BundleProblem {
+    let points = points();
+    let views = (0..bodies.len())
+        .map(|body| BundleView::new(body, 0).with_sensor(0))
+        .collect();
+    let observations = (points.iter().enumerate())
+        .flat_map(|(point, position)| {
+            bodies.iter().enumerate().map(move |(view, body)| {
+                let pixel = Lens::LEFT.project(&mounted(&right_mounting(), body), position);
+                BundleObservation::try_new(view, point, pixel).unwrap()
+            })
+        })
+        .collect();
+    let start = WorldToCameraPose::from_rotation_center(
+        Rotation3::from_euler_angles(0.004, -0.02 - 0.003, 0.002),
+        Point3::new(0.125, 0.004, -0.003),
+    )
+    .unwrap();
+    let intrinsic = BundleIntrinsic::try_new(
+        CameraIntrinsics::try_new(Lens::LEFT.camera(), 640, 480)
+            .unwrap()
+            .with_fixed(true),
+        FIXED_LENS,
+    )
+    .unwrap();
+    BundleProblem::builder(
+        (bodies.iter())
+            .map(|body| BundlePose::new(body.clone(), PoseVariables::FIXED))
+            .collect(),
+        vec![intrinsic],
+        views,
+        (points.iter().enumerate())
+            .map(|(index, point)| {
+                let i = index as f64;
+                BundlePoint::try_new(point + Vector3::new(0.01 * i.sin(), -0.01, 0.01 * i.cos()))
+                    .unwrap()
+            })
+            .collect(),
+        observations,
+    )
+    .with_sensors(vec![BundleSensor::new(start, PoseVariables::FREE)])
+    .build()
+    .unwrap()
+}
+
+/// Fixed bodies are a known trajectory: the solve holds no sensor, and the motion decides what
+/// the observations reveal of the mounting. Bodies that turn about several axes determine it,
+/// hand-eye calibration with the points; bodies that only turn about the vertical and move in the
+/// horizontal plane leave the camera's height on the body free, which raises the camera and its
+/// points together, and the certificate names the sensor.
+#[test]
+fn a_known_trajectory_holds_no_sensor() {
+    let config = config(LinearSolver::Direct);
+    let general = known_trajectory(&bodies());
+    let solution = NativeBundleAdjuster::new().solve(&general, config).unwrap();
+    solution.audit_for_commit(&general, &config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::FullRank
+    );
+    let (truth, solved) = (right_mounting(), &solution.sensors()[0]);
+    assert!((solved.rotation() * truth.rotation().inverse()).angle() < 1e-8);
+    assert!((solved.center() - truth.center()).norm() < 1e-8);
+    let covariance = report.sensor_covariance(0).unwrap();
+    assert!(covariance.cholesky().is_some());
+
+    let planar: Vec<_> = (0..6)
+        .map(|index| {
+            let angle = -0.3 + 0.12 * index as f64;
+            let center = Point3::new(4.5 * angle.sin(), 0.0, 4.5 - 4.5 * angle.cos());
+            WorldToCameraPose::from_rotation_center(
+                Rotation3::from_euler_angles(0.0, angle, 0.0),
+                center,
+            )
+            .unwrap()
+        })
+        .collect();
+    let planar = known_trajectory(&planar);
+    let solution = NativeBundleAdjuster::new().solve(&planar, config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::RankDeficient
+    );
+    assert_eq!(report.rank_deficient_sensors(), [0]);
+    assert!(report.sensor_covariance(0).is_none());
+
+    // Two fixed bodies, the others free: the motion between two poses is one screw, which leaves
+    // the turn about its axis and the slide along it, and the certificate names the sensor.
+    let two = known_trajectory(&bodies());
+    let poses = (two.poses().iter().enumerate())
+        .map(|(body, pose)| {
+            let variables = if body < 2 {
+                PoseVariables::FIXED
+            } else {
+                PoseVariables::FREE
+            };
+            BundlePose::new(pose.pose().clone(), variables)
+        })
+        .collect();
+    let two = rebuilt(
+        &two,
+        poses,
+        two.views().to_vec(),
+        two.sensors().to_vec(),
+        ResidualSpace::Pixels,
+        Gauge::Free,
+    );
+    let solution = NativeBundleAdjuster::new().solve(&two, config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::RankDeficient
+    );
+    assert!(report.rank_deficient_sensors().contains(&0), "{report:?}");
+}
+
+/// A fixed baseline that rescales the start moves a refined lever arm with the scene: the right
+/// mounting comes back at the requested scale, here 1.5 times the truth's.
+#[test]
+fn a_fixed_baseline_rescales_a_free_lever_arm() {
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(right_mounting(), PoseVariables::FREE),
+    );
+    let bodies = bodies();
+    let distance = 1.5 * (bodies[5].center() - bodies[0].center()).norm();
+    let problem = rebuilt(
+        &rig,
+        rig.poses().to_vec(),
+        rig.views().to_vec(),
+        rig.sensors().to_vec(),
+        ResidualSpace::Pixels,
+        Gauge::FixedBaseline {
+            first: 0,
+            second: 5,
+            distance,
+        },
+    );
+    let config = config(LinearSolver::Direct);
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    solution.audit_for_commit(&problem, &config).unwrap();
+    assert!(solution.report().final_rmse() < 1e-6);
+    let (truth, solved) = (right_mounting(), &solution.sensors()[0]);
+    assert!((solved.rotation() * truth.rotation().inverse()).angle() < 1e-8);
+    assert!((solved.center().coords - 1.5 * truth.center().coords).norm() < 1e-8);
+}
+
+/// The stereo rig with the right mounting free, whose left views, seen directly, see only one
+/// private point each, seen once: the input has references, but the solve holds those points out
+/// before its first round, so the rig it solves has none. The gauge plan runs on the problem each
+/// round solves, and holds the right mounting for the body frame there.
+#[test]
+fn a_reference_lost_with_its_points_is_replaced_by_a_held_sensor() {
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(right_mounting(), PoseVariables::FREE),
+    );
+    let mut points = rig.points().to_vec();
+    let mut observations: Vec<_> = (rig.observations().iter())
+        .filter(|row| row.view() % 2 == 1)
+        .cloned()
+        .collect();
+    for (body, pose) in bodies().iter().enumerate() {
+        let private = pose.center() + pose.rotation().inverse() * Vector3::new(0.1, 0.05, 4.0);
+        let pixel = Lens::LEFT.project(pose, &private);
+        observations.push(BundleObservation::try_new(2 * body, points.len(), pixel).unwrap());
+        points.push(BundlePoint::try_new(private).unwrap());
+    }
+    let problem = BundleProblem::builder(
+        rig.poses().to_vec(),
+        rig.intrinsics().to_vec(),
+        rig.views().to_vec(),
+        points,
+        observations,
+    )
+    .with_sensors(rig.sensors().to_vec())
+    .build()
+    .unwrap();
+    let config = config(LinearSolver::Direct);
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    solution.audit_for_commit(&problem, &config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert_eq!(solution.quarantined_points(), [40, 41, 42, 43, 44, 45]);
+    assert_eq!(solution.sensors()[0], right_mounting());
+    assert!(report.sensor_covariance(0).is_none());
+}
+
+/// A view seen directly is a reference in structure only: with two observations it fixes four
+/// of the six directions of the body frame, and the rest stays free. The plan cannot see that;
+/// the rank certificate does, and names the mounting the free directions move.
+#[test]
+fn a_weak_reference_is_reported_by_the_certificate() {
+    let rig = stereo(
+        1.0,
+        (Lens::LEFT, FIXED_LENS),
+        (Lens::RIGHT, FIXED_LENS),
+        BundleSensor::new(right_mounting(), PoseVariables::FREE),
+    );
+    // The right views, through the free sensor, and body 3's left view, seen directly, with two
+    // observations.
+    let observations: Vec<_> = (rig.observations().iter())
+        .filter(|row| row.view() % 2 == 1 || (row.view() == 6 && row.point() < 2))
+        .cloned()
+        .collect();
+    let problem = BundleProblem::builder(
+        rig.poses().to_vec(),
+        rig.intrinsics().to_vec(),
+        rig.views().to_vec(),
+        rig.points().to_vec(),
+        observations,
+    )
+    .with_sensors(rig.sensors().to_vec())
+    .build()
+    .unwrap();
+    let config = config(LinearSolver::Direct);
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    let report = solution.report();
+    assert_eq!(
+        report.diagnostics().observability(),
+        Observability::RankDeficient
+    );
+    assert_eq!(report.rank_deficient_sensors(), [0]);
+    assert!(solution.audit_for_commit(&problem, &config).is_err());
 }

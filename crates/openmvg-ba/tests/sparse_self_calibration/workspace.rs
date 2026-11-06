@@ -133,6 +133,7 @@ fn grouped_sparse_workspace_rejects_a_changed_intrinsic_assignment() {
     let error = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut groups,
         &changed_assignment,
         measurements,

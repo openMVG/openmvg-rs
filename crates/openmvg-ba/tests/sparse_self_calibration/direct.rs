@@ -52,6 +52,7 @@ fn radial_structure_only_solve_supports_zero_reduced_dimension() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,
@@ -106,6 +107,7 @@ fn per_view_retained_solve_matches_the_direct_solve() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut cameras,
             &PER_VIEW,
             measurements,
@@ -255,6 +257,7 @@ fn grouped_parallel_direct_solve_with_fixed_blocks_and_priors_is_thread_count_id
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut groups,
             &camera_to_group,
             measurements,
@@ -343,6 +346,7 @@ fn grouped_prefix_intrinsic_dimensions_refine_only_the_declared_parameters() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut groups,
             &camera_to_group,
             measurements,

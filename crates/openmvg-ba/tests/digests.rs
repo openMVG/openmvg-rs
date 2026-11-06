@@ -11,15 +11,17 @@
 //! enter the digests; one of them adds weak points that block the steps of a calibrated solve,
 //! which takes them out of its objective. One self-calibration configuration holds one group at a
 //! calibration with unequal focal lengths, `k3` and tangential distortion next to three refined
-//! groups. One calibrated configuration sees the scene through a fixed fisheye camera. Two rig
-//! configurations add a second camera mounted on every body by a fixed sensor.
-//! `digests_are_thread_identical` prints one line per solve,
-//! `<config>/<linear solver> <threads> <fnv64>`, hashing the bits of the poses, points and
-//! intrinsics and the report's status, iteration count, final objective, observability, weak
-//! points, step counts, quarantined points and held groups, or the kind of a refusal; then it
-//! asserts that the three thread counts give the same digest. Diff the output of a parent and a
-//! child commit to show that a change is bit-identical. It uses the stable API only, so a change
-//! inside the kernel needs no change here. The run takes about 100 s in release:
+//! groups. One calibrated configuration sees the scene through a fixed fisheye camera. Six rig
+//! configurations mount a second camera on every body, through a fixed or a free sensor, with
+//! fixed or refined lenses; two of them see every view through a free sensor, so the adjuster
+//! holds one for the body frame. `digests_are_thread_identical` prints one line per solve,
+//! `<config>/<linear solver> <threads> <fnv64>`, hashing the bits of the poses, points,
+//! intrinsics and sensors and the report's status, iteration count, final objective,
+//! observability, weak points, step counts, quarantined points and held groups, or the kind of a
+//! refusal; then it asserts that the three thread counts give the same digest. Diff the output of
+//! a parent and a child commit to show that a change is bit-identical. It uses the stable API
+//! only, so a change inside the kernel needs no change here. The run takes about two minutes in
+//! release:
 //!
 //! ```sh
 //! pixi run --locked cargo test --locked --release -p openmvg-ba --features parallel \
@@ -144,6 +146,12 @@ struct Setup {
     /// through the same group; every other observation of a track is the second camera's, so the
     /// points both cameras see carry the metric scale of the mounting.
     rig: bool,
+    /// With `rig`, the mounting free, started 1 cm and 10 mrad off: the body's own camera fixes
+    /// the body frame.
+    free_mounting: bool,
+    /// With `free_mounting`, the body's own camera seen through a second free sensor, the
+    /// identity: the rig has no reference, and the adjuster holds its first sensor.
+    auto_hold: bool,
 }
 
 /// The second camera of a rig body: 0.3 to the right, turned 0.01 rad about each axis.
@@ -261,13 +269,33 @@ impl Setup {
             .flat_map(|pose| {
                 let view = BundleView::new(pose, (self.group_of_pose)(pose));
                 let mounted = self.rig.then(|| view.with_sensor(0));
-                std::iter::once(view).chain(mounted)
+                let own = if self.auto_hold {
+                    view.with_sensor(1)
+                } else {
+                    view
+                };
+                std::iter::once(own).chain(mounted)
             })
             .collect();
-        let sensors = if self.rig {
-            vec![BundleSensor::new(rig_mounting(), PoseVariables::FIXED)]
-        } else {
-            Vec::new()
+        let sensors = match (self.rig, self.free_mounting) {
+            (false, _) => Vec::new(),
+            (true, false) => vec![BundleSensor::new(rig_mounting(), PoseVariables::FIXED)],
+            (true, true) => {
+                let truth = rig_mounting();
+                let start = WorldToCameraPose::from_rotation_center(
+                    Rotation3::from_euler_angles(0.006, 0.004, -0.008) * truth.rotation(),
+                    truth.center() + Vector3::new(0.006, -0.004, 0.008),
+                )
+                .unwrap();
+                let mut sensors = vec![BundleSensor::new(start, PoseVariables::FREE)];
+                if self.auto_hold {
+                    sensors.push(BundleSensor::new(
+                        WorldToCameraPose::identity(),
+                        PoseVariables::FREE,
+                    ));
+                }
+                sensors
+            }
         };
         BundleProblem::builder(poses, intrinsics, views, points, observations)
             .with_sensors(sensors)
@@ -300,6 +328,8 @@ fn calibrated(scene: Scene, masks: Vec<PoseVariables>, gauge: Gauge) -> Setup {
         rough: false,
         far_points: 0,
         rig: false,
+        free_mounting: false,
+        auto_hold: false,
     }
 }
 
@@ -474,9 +504,51 @@ fn configurations() -> Vec<(&'static str, Setup)> {
             },
         ),
         (
+            "rig-free-sensor",
+            Setup {
+                rig: true,
+                free_mounting: true,
+                ..calibrated(
+                    scene(CAMERAS, POINTS, TRACK),
+                    vec![PoseVariables::FREE; CAMERAS],
+                    Gauge::Free,
+                )
+            },
+        ),
+        (
             "rig-self-cal-required",
             Setup {
                 rig: true,
+                ..self_calibrating(IntrinsicCertification::Required)
+            },
+        ),
+        (
+            "rig-free-sensor-self-cal-required",
+            Setup {
+                rig: true,
+                free_mounting: true,
+                ..self_calibrating(IntrinsicCertification::Required)
+            },
+        ),
+        (
+            "rig-auto-hold",
+            Setup {
+                rig: true,
+                free_mounting: true,
+                auto_hold: true,
+                ..calibrated(
+                    scene(CAMERAS, POINTS, TRACK),
+                    vec![PoseVariables::FREE; CAMERAS],
+                    Gauge::Free,
+                )
+            },
+        ),
+        (
+            "rig-auto-hold-self-cal-required",
+            Setup {
+                rig: true,
+                free_mounting: true,
+                auto_hold: true,
                 ..self_calibrating(IntrinsicCertification::Required)
             },
         ),
@@ -582,6 +654,10 @@ fn digest(result: &Result<Solution, SolveError>) -> u64 {
                 tangential.p2(),
             ]);
         }
+    }
+    for sensor in solution.sensors() {
+        hash.values(sensor.rotation().matrix().iter().copied());
+        hash.values(sensor.center().coords.iter().copied());
     }
     let report = solution.report();
     hash.word(match report.status() {

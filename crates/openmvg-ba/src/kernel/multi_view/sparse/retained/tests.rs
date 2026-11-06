@@ -321,7 +321,7 @@ fn point_major_operator_matches_fused_operator() {
         3,
         3,
         workspace.core.signature.camera_count(),
-        &[],
+        (&[], &[]),
         workspace.core.layout.dimension(),
         model.offsets(),
     )
@@ -548,7 +548,7 @@ fn f32_retained_rows_match_across_fused_and_point_major_operators() {
         3,
         3,
         workspace.core.signature.camera_count(),
-        &[],
+        (&[], &[]),
         workspace.core.layout.dimension(),
         model.offsets(),
     )
@@ -980,6 +980,7 @@ fn the_coarse_correction_solves_the_system_on_the_similarity_motions() {
         core.layout.variable_layout(&core.signature),
         context.gauge,
         context.poses,
+        &[],
         |input, output| matvec_retained.apply_reduced_system(context, core, input, output),
     );
     let dimension = core.layout.dimension();
@@ -1011,6 +1012,7 @@ fn the_coarse_correction_solves_the_system_on_the_similarity_motions() {
         core.layout.variable_layout(&core.signature),
         context.gauge,
         context.poses,
+        &[],
         &mut generators,
     );
     for generator in generators.chunks_exact(dimension) {
@@ -1074,7 +1076,7 @@ fn auto_policy_uses_the_measured_observation_gate() {
         RetainedSchurMatvec::Auto,
         model.observation_count(),
         workspace.core.signature.camera_count(),
-        &[],
+        (&[], &[]),
         workspace.core.layout.dimension(),
         model.offsets(),
     )
@@ -1092,6 +1094,7 @@ fn auto_policy_uses_the_measured_observation_gate() {
         assert!(matches!(
             automatic_recomputed_matvec(
                 workspace.core.signature.camera_count(),
+                0,
                 workspace.core.layout.dimension(),
                 model.observation_count(),
             ),
@@ -1102,6 +1105,7 @@ fn auto_policy_uses_the_measured_observation_gate() {
         assert_eq!(
             automatic_recomputed_matvec(
                 workspace.core.signature.camera_count(),
+                0,
                 workspace.core.layout.dimension(),
                 model.observation_count(),
             ),
@@ -1133,7 +1137,7 @@ fn calibrated_auto_matvec_is_bitwise_stable_across_executor_widths() {
                 RetainedSchurMatvec::Auto,
                 model.observation_count(),
                 workspace.core.signature.camera_count(),
-                &[],
+                (&[], &[]),
                 dimension,
                 model.offsets(),
             )
@@ -1182,7 +1186,7 @@ fn an_explicit_point_major_matvec_runs_the_topology_shards_at_any_requested_widt
             RetainedSchurMatvec::PointMajorParallel { threads },
             model.observation_count(),
             workspace.core.signature.camera_count(),
-            &[],
+            (&[], &[]),
             dimension,
             model.offsets(),
         )
@@ -1269,23 +1273,69 @@ fn calibrated_auto_solve_is_bitwise_stable_across_executor_widths() {
     }
 }
 
+/// Auto's two shard estimates equal the bytes a built workspace allocates for its shards and its
+/// candidate metrics, at two problem sizes and shard counts.
 #[cfg(feature = "parallel")]
 #[test]
-fn the_point_major_estimate_counts_one_candidate_metric_per_point() {
-    // Only the candidate metrics grow with the point count; the operator and linearization
-    // shards follow the observations.
-    const POINT_COUNT: usize = 4_096;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .expect("test pool is constructible");
-    let estimate =
-        |points| pool.install(|| auto_point_major_bytes(32, 16, points, 138, 65_536, |_| 0));
-    assert!(estimate(POINT_COUNT) > POINT_COUNT * std::mem::size_of::<PointMetrics>());
-    assert_eq!(
-        estimate(POINT_COUNT + 1),
-        estimate(POINT_COUNT) + std::mem::size_of::<PointMetrics>()
-    );
+fn the_shard_estimates_match_the_shards_a_workspace_allocates() {
+    use crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements;
+    for (cameras, points, track_length, expected_shards) in [(24, 4_096, 9, 5), (40, 6_000, 12, 9)]
+    {
+        let fixture = fixture(cameras, points, track_length);
+        let observations = fixture.observations.len();
+        let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+        let calibrated = MultiViewMeasurements::FixedPerspective {
+            observations: &fixture.observations,
+            point_offsets: &fixture.offsets,
+            cameras: &fixture.cameras,
+        };
+        let grouped = SelfCalibratingMeasurements::new(&fixture.observations, &fixture.offsets);
+        let camera_to_group: Vec<usize> = (0..cameras).map(|camera| camera % 2).collect();
+        // The shard bytes of a built workspace and its reduced dimension.
+        let built = |topology| {
+            let matvec = RetainedSchurMatvec::PointMajorParallel { threads: 2 };
+            let options = IterativeSchurOptions::new().with_matvec(matvec);
+            let mut workspace = SparseWorkspace::try_new(
+                topology,
+                SparseWorkspaceOptions::iterative_schur(options),
+            )
+            .expect("the fixture topology is valid");
+            let metric_bytes = workspace.core.candidate_point_metric_bytes();
+            let dimension = workspace.reduced_dimension();
+            let retained = workspace.take_retained_for_test().expect("retained");
+            let shards = retained
+                .matvec
+                .shards()
+                .map_or(0, |shards| shards.point_ranges.len() - 1);
+            assert_eq!(shards, expected_shards);
+            let bytes = retained.matvec.retained_bytes() + metric_bytes;
+            (dimension, bytes, retained)
+        };
+
+        let (dimension, bytes, _) = built(SparseTopology::calibrated(cameras, calibrated, gauge));
+        // Below the parallel minimum the estimate has no shard term.
+        let estimate = |observations| {
+            estimated_calibrated_retained_bytes(
+                cameras,
+                0,
+                points,
+                dimension,
+                observations,
+                0,
+                false,
+                |_| 0,
+            )
+        };
+        assert_eq!(estimate(observations) - estimate(0), bytes);
+
+        let topology = SparseTopology::grouped(cameras, 2, &camera_to_group, grouped, gauge);
+        let (dimension, bytes, retained) = built(topology);
+        let (blocks, edges) = (retained.blocks.len(), retained.edges.len());
+        assert_eq!(
+            auto_point_major_bytes(blocks, edges, 0, points, dimension, observations, |_| 0),
+            bytes
+        );
+    }
 }
 
 /// Return the blocks, edges, offsets and dimensions of a self-calibrating reduced system: pose
@@ -1347,6 +1397,7 @@ fn split_reduction_and_block_solves_reproduce_the_whole_product_bitwise() {
     let reduced = ReducedBlocks {
         blocks: &blocks,
         edges: &edges,
+        sensor_edges: &[],
         offsets: &offsets,
         dimensions: &dimensions,
     };
@@ -1369,10 +1420,10 @@ fn split_reduction_and_block_solves_reproduce_the_whole_product_bitwise() {
         );
     }
     for edge in &edges {
-        let pose_offset = offsets[edge.pose_block];
-        let intrinsic_offset = offsets[edge.intrinsic_block];
-        for pose_local in 0..dimensions[edge.pose_block] {
-            for intrinsic_local in 0..dimensions[edge.intrinsic_block] {
+        let pose_offset = offsets[edge.row_block];
+        let intrinsic_offset = offsets[edge.column_block];
+        for pose_local in 0..dimensions[edge.row_block] {
+            for intrinsic_local in 0..dimensions[edge.column_block] {
                 let value = edge.values[pose_local * 3 + intrinsic_local];
                 expected[pose_offset + pose_local] +=
                     value * input[intrinsic_offset + intrinsic_local];

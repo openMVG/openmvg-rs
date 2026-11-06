@@ -441,6 +441,8 @@ pub(in crate::kernel::multi_view) fn assemble_problem(
         pose_dimensions: &workspace.camera_pose_dimensions,
         intrinsic_offsets: &workspace.intrinsic_offsets,
         intrinsic_dimensions: &workspace.intrinsic_dimensions,
+        sensor_offsets: &[],
+        sensor_dimensions: &[],
         pose_masks: &[],
         #[cfg(feature = "faer")]
         pose_variables: CameraPoseVariables::RotationAndTranslation,
@@ -776,8 +778,9 @@ pub(in crate::kernel::multi_view) fn finalize_assembly<H: HessianAccumulator>(
 }
 
 /// Floor the damping diagonal of every unit-homogeneous block: each camera's rotation and
-/// translation (or baseline sphere) coordinates apart, and each intrinsic block. A floor relative
-/// to a block that mixes radians with lengths would depend on the units of the scene.
+/// translation (or baseline sphere) coordinates apart, each intrinsic block, and each free
+/// sensor's rotation and translation apart. A floor relative to a block that mixes radians with
+/// lengths would depend on the units of the scene.
 pub(super) fn prepare_damping_diagonal(diagonal: &mut [f64], layout: VariableLayout<'_>) -> usize {
     let mut clamped = 0;
     for (camera, (&offset, &dimension)) in layout
@@ -800,6 +803,11 @@ pub(super) fn prepare_damping_diagonal(diagonal: &mut [f64], layout: VariableLay
         .zip(layout.intrinsic_dimensions)
     {
         clamped += clamp_damping_block(&mut diagonal[offset..offset + dimension]);
+    }
+    for (&offset, &dimension) in layout.sensor_offsets.iter().zip(layout.sensor_dimensions) {
+        let (rotation, translation) =
+            diagonal[offset..offset + dimension].split_at_mut(dimension.min(3));
+        clamped += clamp_damping_block(rotation) + clamp_damping_block(translation);
     }
     clamped
 }

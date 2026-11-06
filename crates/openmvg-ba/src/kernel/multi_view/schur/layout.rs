@@ -20,6 +20,10 @@ pub(in crate::kernel::multi_view) struct VariableLayout<'a> {
     pub pose_dimensions: &'a [usize],
     pub intrinsic_offsets: &'a [usize],
     pub intrinsic_dimensions: &'a [usize],
+    /// Each sensor's first coordinate and coordinate count: six for a free sensor, its rotation
+    /// then its translation, none for a fixed one; empty without free sensors.
+    pub sensor_offsets: &'a [usize],
+    pub sensor_dimensions: &'a [usize],
     pub pose_masks: &'a [crate::PoseVariables],
     #[cfg(feature = "faer")]
     pub pose_variables: CameraPoseVariables,
@@ -33,6 +37,8 @@ impl<'a> VariableLayout<'a> {
             pose_dimensions: dimensions,
             intrinsic_offsets: &[],
             intrinsic_dimensions: &[],
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
             pose_masks: &[],
             #[cfg(feature = "faer")]
             pose_variables: CameraPoseVariables::RotationAndTranslation,
@@ -57,6 +63,13 @@ impl<'a> VariableLayout<'a> {
     pub(in crate::kernel::multi_view) fn intrinsic(self, group: usize) -> Option<(usize, usize)> {
         let dimension = self.intrinsic_dimensions.get(group).copied().unwrap_or(0);
         (dimension > 0).then(|| (self.intrinsic_offsets[group], dimension))
+    }
+
+    /// The first coordinate and coordinate count of sensor `sensor`, `None` when it is fixed.
+    #[inline]
+    pub(in crate::kernel::multi_view) fn sensor(self, sensor: usize) -> Option<(usize, usize)> {
+        let dimension = self.sensor_dimensions.get(sensor).copied().unwrap_or(0);
+        (dimension > 0).then(|| (self.sensor_offsets[sensor], dimension))
     }
 }
 
@@ -236,7 +249,11 @@ impl<'a> ActiveParameterTracker<'a> {
 
     /// Register the parameter runs of an observation, each a whole variable
     /// block, and zero the cross rows of the new ones.
-    pub(super) fn register(&mut self, runs: [std::ops::Range<usize>; 2], cross: &mut [f64]) {
+    pub(super) fn register<const N: usize>(
+        &mut self,
+        runs: [std::ops::Range<usize>; N],
+        cross: &mut [f64],
+    ) {
         let (cross_rows, _) = cross.as_chunks_mut::<POINT_DIMENSION>();
         for run in runs.into_iter().filter(|run| !run.is_empty()) {
             // A block is new exactly when its first parameter is, so only that

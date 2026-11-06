@@ -93,6 +93,7 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
     let previous = [0.5, 0.0, 5.0];
     let candidate = |candidate_poses: &[RelativePose], stepped: [f64; 3]| {
         candidate_point(
+            None,
             model,
             &poses,
             candidate_poses,
@@ -102,6 +103,7 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
             Loss::L2,
             NoiseModel::Unit,
             5.0,
+            None,
         )
     };
 
@@ -118,6 +120,87 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
     // A camera step onto the previous position rejects the whole candidate.
     let collapsed = [at([0.0; 3]), at([0.5, 0.0, 5.0 - 1.0e-6])];
     assert!(candidate(&collapsed, [0.0, 0.0, 1.0e6]).is_none());
+}
+
+/// A point seen by a camera 5 units away and by a telephoto camera 10^5 times farther with a
+/// focal 10^5 times longer, along rays 30 degrees apart, is as well determined as with two
+/// equal cameras: its block, not the distance ratio of its cameras, decides whether it moves.
+#[cfg(feature = "faer")]
+#[test]
+fn candidate_point_moves_a_determined_point_whose_cameras_lie_at_very_different_distances() {
+    let point = [0.5, 0.0, 5.0];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |v: [f64; 3]| v.map(|value| value / norm(&v));
+    // The camera at `center` looking at the point, with its y axis in the world's x-z plane.
+    let look_at = |center: [f64; 3]| {
+        let axis = unit(std::array::from_fn(|index| point[index] - center[index]));
+        let side = unit(cross([0.0, 1.0, 0.0], axis));
+        let up = cross(axis, side);
+        let rotation = [side, up, axis];
+        RelativePose {
+            rotation,
+            translation: rotation
+                .map(|row| -(row[0] * center[0] + row[1] * center[1] + row[2] * center[2])),
+        }
+    };
+    let distance = 5.0e5;
+    let angle = 30.0_f64.to_radians();
+    let poses = [
+        look_at([0.0; 3]),
+        look_at([
+            point[0] + distance * angle.sin(),
+            0.0,
+            point[2] - distance * angle.cos(),
+        ]),
+    ];
+    let cameras = vec![
+        Camera::Pinhole(PinholeCamera::try_new(430.0, 430.0, 0.0, 0.0).unwrap()),
+        Camera::Pinhole(PinholeCamera::try_new(430.0e5, 430.0e5, 0.0, 0.0).unwrap()),
+    ];
+    let observations: Vec<_> = (0..2)
+        .map(|camera| {
+            let camera_point = transform(&poses[camera], &point);
+            let Camera::Pinhole(pinhole) = &cameras[camera] else {
+                unreachable!()
+            };
+            PixelObservation::new(
+                camera,
+                [
+                    pinhole.focal_x() * camera_point[0] / camera_point[2],
+                    pinhole.focal_y() * camera_point[1] / camera_point[2],
+                ],
+            )
+        })
+        .collect();
+    let offsets = [0, 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
+        observations: &observations,
+        point_offsets: &offsets,
+        cameras: &cameras,
+    });
+    let stepped = [0.51, 0.0, 5.0];
+    let candidate = candidate_point(
+        None,
+        model,
+        &poses,
+        &poses,
+        &point,
+        stepped,
+        0,
+        Loss::L2,
+        NoiseModel::Unit,
+        5.0,
+        None,
+    )
+    .expect("an admissible step");
+    assert!(candidate.moved, "the stepped point is held");
+    assert_eq!(candidate.position, stepped);
 }
 
 #[test]
@@ -205,6 +288,8 @@ fn tiny_global_normal_equations_match_dual_oracle() {
             pose_dimensions: &workspace.camera_pose_dimensions,
             intrinsic_offsets: &workspace.intrinsic_offsets,
             intrinsic_dimensions: &workspace.intrinsic_dimensions,
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
             pose_masks: &[],
             #[cfg(feature = "faer")]
             pose_variables: CameraPoseVariables::RotationAndTranslation,
@@ -947,6 +1032,8 @@ fn check_assembled_gradient(
                 pose_dimensions: &workspace.camera_pose_dimensions,
                 intrinsic_offsets: &workspace.intrinsic_offsets,
                 intrinsic_dimensions: &workspace.intrinsic_dimensions,
+                sensor_offsets: &[],
+                sensor_dimensions: &[],
                 pose_masks: &[],
                 #[cfg(feature = "faer")]
                 pose_variables: CameraPoseVariables::RotationAndTranslation,

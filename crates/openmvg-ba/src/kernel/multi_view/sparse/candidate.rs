@@ -98,6 +98,7 @@ impl SparseWorkspace {
             core,
             backend,
             lenses,
+            ..
         } = self;
         let lenses = lenses
             .as_ref()
@@ -244,7 +245,14 @@ pub(super) fn evaluate_point(
         return Some((*position, [cost, 0.0]));
     }
     let (step, damping_norm) = step()?;
+    let priors = inputs.priors.points;
+    // Point priors are validated strictly increasing.
+    let prior = priors
+        .binary_search_by_key(&point, |prior| prior.point)
+        .ok()
+        .map(|index| &priors[index]);
     let evaluated = schur::candidate_point(
+        current.model.sensor_state(),
         inputs.candidate_model,
         current.poses,
         candidate_poses,
@@ -254,6 +262,7 @@ pub(super) fn evaluate_point(
         current.loss,
         current.noise,
         current.gauge.scene_length,
+        prior,
     )?;
     let metrics = if evaluated.moved {
         [evaluated.cost, damping_norm]
@@ -606,12 +615,11 @@ fn evaluate_recomputed(
 
 /// Visit, in index order, every free active point that rejects the candidate of the camera step
 /// in `core.step`: its step fails or the candidate rule vetoes it. Serial, without stopping at
-/// the first; `visit` gets the recomputed-step scratch, free between points. Runs only after a
-/// candidate failed, to name its offenders.
+/// the first. Runs only after a candidate failed, to name its offenders.
 pub(super) fn visit_vetoing_points(
     core: &mut SparseWorkspaceCore,
     inputs: &CandidateInputs<'_>,
-    mut visit: impl FnMut(usize, VariableLayout<'_>, PointStepScratch<'_>),
+    mut visit: impl FnMut(usize),
 ) {
     let point_count = core.candidate_points.len();
     let SparseWorkspaceCore {
@@ -631,7 +639,6 @@ pub(super) fn visit_vetoing_points(
         parameter_marks,
         ..
     } = core;
-    let variable_layout = layout.variable_layout(signature);
     match point_back_substitution {
         SparsePointBackSubstitution::Cached => {
             let steps = CachedSteps {
@@ -646,15 +653,7 @@ pub(super) fn visit_vetoing_points(
             let mut scan = |step: &dyn Fn(usize) -> Option<([f64; 3], f64)>| {
                 for point in 0..point_count {
                     if evaluate_point(inputs, candidate_poses, point, || step(point)).is_none() {
-                        visit(
-                            point,
-                            variable_layout,
-                            PointStepScratch {
-                                cross,
-                                active_parameters,
-                                parameter_marks,
-                            },
-                        );
+                        visit(point);
                     }
                 }
             };
@@ -681,7 +680,7 @@ pub(super) fn visit_vetoing_points(
         SparsePointBackSubstitution::Recompute => {
             let steps = RecomputedSteps {
                 inputs: *inputs,
-                layout: variable_layout,
+                layout: layout.variable_layout(signature),
                 camera_step: step,
             };
             for point in 0..point_count {
@@ -696,15 +695,7 @@ pub(super) fn visit_vetoing_points(
                     )
                 });
                 if evaluated.is_none() {
-                    visit(
-                        point,
-                        variable_layout,
-                        PointStepScratch {
-                            cross,
-                            active_parameters,
-                            parameter_marks,
-                        },
-                    );
+                    visit(point);
                 }
             }
         }
@@ -712,36 +703,20 @@ pub(super) fn visit_vetoing_points(
 }
 
 /// Visit, in index order, every free active point the evaluated candidate in `core` keeps at its
-/// current position; `visit` gets the recomputed-step scratch.
+/// current position.
 pub(super) fn visit_held_points(
-    core: &mut SparseWorkspaceCore,
+    core: &SparseWorkspaceCore,
     inputs: &CandidateInputs<'_>,
-    mut visit: impl FnMut(usize, VariableLayout<'_>, PointStepScratch<'_>),
+    mut visit: impl FnMut(usize),
 ) {
-    let SparseWorkspaceCore {
-        signature,
-        layout,
-        candidate_points,
-        cross,
-        active_parameters,
-        parameter_marks,
-        ..
-    } = core;
     let current = inputs.current;
-    let variable_layout = layout.variable_layout(signature);
-    for (point, (candidate, position)) in candidate_points.iter().zip(current.points).enumerate() {
+    for (point, (candidate, position)) in
+        core.candidate_points.iter().zip(current.points).enumerate()
+    {
         let fixed = !inputs.fixed_points.is_empty() && inputs.fixed_points[point];
         let inactive = !current.inactive_points.is_empty() && current.inactive_points[point];
         if !fixed && !inactive && candidate == position {
-            visit(
-                point,
-                variable_layout,
-                PointStepScratch {
-                    cross,
-                    active_parameters,
-                    parameter_marks,
-                },
-            );
+            visit(point);
         }
     }
 }

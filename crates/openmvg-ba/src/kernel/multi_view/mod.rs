@@ -135,9 +135,10 @@
 //! Inside the loop, a non-finite assembly, an unfactorable point block, a
 //! Cholesky pivot at most `64 ε` times the largest diagonal, or a non-positive
 //! PCG curvature rejects the iteration and raises `λ`. A point whose step would
-//! put it on a camera center, without parallax, or outside a projection domain
-//! keeps its previous position; the iteration is rejected only when the camera
-//! step collapses a camera onto that position or leaves it unprojectable. A
+//! put it on a camera center or outside a projection domain, or leave its block
+//! with an eigenvalue ratio below that of a 1e-3 degree parallax, keeps its
+//! previous position; the iteration is rejected only when the camera step
+//! collapses a camera onto that position or leaves it unprojectable. A
 //! sparse workspace may let weak blocking points leave instead: a point that
 //! vetoes the step, or that a rejected step holds, and whose block's eigenvalue
 //! ratio is at most 1e-5 leaves the objective, and the iteration re-linearizes

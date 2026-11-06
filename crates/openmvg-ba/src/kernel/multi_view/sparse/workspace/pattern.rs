@@ -275,31 +275,39 @@ pub(super) fn analyze_reduced_pattern(
 }
 
 /// Analyze the reduced pattern of `core`, whose rows see through the intrinsic groups of
-/// `grouping` (none for calibrated cameras), and keep it with its entry count.
+/// `grouping` (none for calibrated cameras), and keep it with its entry count. The pattern covers
+/// the camera and intrinsic-group blocks, and the free sensor blocks of a rig.
 pub(super) fn analyze_direct_pattern(
     core: &mut SparseWorkspaceCore,
     grouping: Option<&SelfCalibrationSignature>,
 ) -> Result<(), SparseBundleAdjustmentError> {
-    let (camera_to_group, view_rows) = pattern_groups(grouping, core.signature.point_offsets());
-    let block_columns = reduced_block_columns(
-        core.signature.point_pose_offsets(),
-        core.signature.point_poses(),
-        camera_to_group,
-        view_rows,
-        core.layout.camera_dimensions(),
-        core.layout.intrinsic_dimensions(),
-        core.signature.fixed_points(),
-    );
-    let block_offsets = [
-        core.layout.camera_offsets(),
-        core.layout.intrinsic_offsets(),
-    ]
-    .concat();
-    let block_dimensions = [
-        core.layout.camera_dimensions(),
-        core.layout.intrinsic_dimensions(),
-    ]
-    .concat();
+    let block_offsets = core.layout.block_offsets();
+    let block_dimensions = core.layout.block_dimensions();
+    // A rig with free sensors has its pattern from its global blocks, as at construction.
+    let block_columns = if core.layout.has_free_sensors() {
+        let (global_offsets, globals) = core.group_runs.global_blocks();
+        rig_block_columns(
+            core.signature.point_pose_offsets(),
+            core.signature.point_poses(),
+            global_offsets,
+            globals,
+            core.layout.camera_dimensions().len(),
+            &block_dimensions,
+            &core.rig_block_edges,
+            core.signature.fixed_points(),
+        )
+    } else {
+        let (camera_to_group, view_rows) = pattern_groups(grouping, core.signature.point_offsets());
+        reduced_block_columns(
+            core.signature.point_pose_offsets(),
+            core.signature.point_poses(),
+            camera_to_group,
+            view_rows,
+            core.layout.camera_dimensions(),
+            core.layout.intrinsic_dimensions(),
+            core.signature.fixed_points(),
+        )
+    };
     let reduced_nonzero_count = reduced_nonzero_count(&block_columns, &block_dimensions);
     let (cholesky, scatter) = analyze_reduced_pattern(
         core.layout.dimension(),
@@ -314,53 +322,79 @@ pub(super) fn analyze_direct_pattern(
 }
 
 /// Where each point's cross rows start, over its observing cameras' pose blocks and the free
-/// blocks of their intrinsic groups, each counted once; and the number of free blocks the
-/// points reference, summed over the points. Fixed points have no row.
+/// blocks of their views' sensors and intrinsic groups, each counted once; and the number of free
+/// blocks the points reference, summed over the points. Fixed points have no row.
 pub(super) fn point_cross_offsets(
     model: ObservationModel<'_>,
     point_count: usize,
     camera_dimensions: &[usize],
     intrinsic_dimensions: &[usize],
+    sensor_dimensions: &[usize],
     fixed_points: &[bool],
 ) -> Result<(Vec<usize>, usize), MultiViewBundleAdjustmentError> {
     let camera_count = camera_dimensions.len();
+    let sensor_start = camera_count + intrinsic_dimensions.len();
     let mut offsets = Vec::with_capacity(point_count + 1);
-    let mut marks = vec![false; camera_count + intrinsic_dimensions.len()];
-    let mut touched = Vec::new();
-    let mut count = 0usize;
-    let mut active_block_references = 0usize;
+    let mut blocks = PointBlocks {
+        marks: vec![false; sensor_start + sensor_dimensions.len()],
+        touched: Vec::new(),
+        references: 0,
+        count: 0,
+    };
     offsets.push(0);
     for point in 0..point_count {
-        touched.clear();
         if fixed_points.is_empty() || !fixed_points[point] {
             for observation in model.offsets()[point]..model.offsets()[point + 1] {
                 let camera = model.camera(observation);
-                let blocks = [Some((camera, camera_dimensions[camera]))]
-                    .into_iter()
-                    .chain([model
-                        .observation_group(observation)
-                        .map(|group| (camera_count + group, intrinsic_dimensions[group]))]);
-                for (block, dimension) in blocks.flatten() {
-                    if dimension == 0 || marks[block] {
-                        continue;
-                    }
-                    marks[block] = true;
-                    touched.push(block);
-                    active_block_references = active_block_references
-                        .checked_add(1)
-                        .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-                    count = count
-                        .checked_add(dimension)
-                        .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+                blocks.visit(camera, camera_dimensions[camera])?;
+                if !sensor_dimensions.is_empty()
+                    && let Some(sensor) = model.sensor_index(observation)
+                {
+                    blocks.visit(sensor_start + sensor, sensor_dimensions[sensor])?;
+                }
+                if let Some(group) = model.observation_group(observation) {
+                    blocks.visit(camera_count + group, intrinsic_dimensions[group])?;
                 }
             }
         }
-        for &block in &touched {
-            marks[block] = false;
+        for &block in &blocks.touched {
+            blocks.marks[block] = false;
         }
-        offsets.push(count);
+        blocks.touched.clear();
+        offsets.push(blocks.count);
     }
-    Ok((offsets, active_block_references))
+    Ok((offsets, blocks.references))
+}
+
+/// The free blocks one point references, each counted once, and their summed dimension.
+struct PointBlocks {
+    marks: Vec<bool>,
+    touched: Vec<usize>,
+    references: usize,
+    count: usize,
+}
+
+impl PointBlocks {
+    fn visit(
+        &mut self,
+        block: usize,
+        dimension: usize,
+    ) -> Result<(), MultiViewBundleAdjustmentError> {
+        if dimension == 0 || self.marks[block] {
+            return Ok(());
+        }
+        self.marks[block] = true;
+        self.touched.push(block);
+        self.references = self
+            .references
+            .checked_add(1)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        self.count = self
+            .count
+            .checked_add(dimension)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        Ok(())
+    }
 }
 
 /// The rows of a self-calibrating topology whose rows name views: the rows of each point, the
@@ -412,8 +446,6 @@ pub(super) fn reduced_block_columns(
     intrinsic_dimensions: &[usize],
     fixed_points: &[bool],
 ) -> Vec<Vec<usize>> {
-    const MAX_BITMAP_BYTES: usize = 256 * 1024 * 1024;
-
     reduced_block_columns_with_bitmap_limit(
         point_offsets,
         observation_cameras,
@@ -441,20 +473,7 @@ pub(super) fn reduced_block_columns_with_bitmap_limit(
 ) -> Vec<Vec<usize>> {
     let camera_count = camera_dimensions.len();
     let block_count = camera_count + intrinsic_dimensions.len();
-    let words_per_column = block_count.div_ceil(u64::BITS as usize);
-    let mut columns = match block_count
-        .checked_mul(words_per_column)
-        .filter(|&len| len <= maximum_bitmap_bytes / std::mem::size_of::<u64>())
-    {
-        Some(bitmap_len) => BlockColumns::Bitmap {
-            bits: vec![0u64; bitmap_len],
-            words_per_column,
-        },
-        // Build the visibility graph at block granularity. Expanding every observation pair
-        // directly to scalar parameters performs up to 36 identical ordered-set insertions for
-        // each 6x6 block and dominates setup on multi-million-observation scenes.
-        None => BlockColumns::Sets(vec![BTreeSet::new(); block_count]),
-    };
+    let mut columns = BlockColumns::new(block_count, maximum_bitmap_bytes);
     let group = |camera: usize| {
         camera_to_group
             .get(camera)
@@ -530,7 +549,104 @@ pub(super) fn reduced_block_columns_with_bitmap_limit(
     columns.into_rows(block_count)
 }
 
+/// The blocks of each distinct view the rows of `model` name, besides points, coupled within one
+/// observation: its camera's pose block, its sensor's and its intrinsic group's, those with free
+/// coordinates in `block_dimensions` (cameras, then groups, then sensors). Each pair is returned
+/// once, the larger block first, ascending.
+pub(super) fn view_block_edges(
+    model: ObservationModel<'_>,
+    camera_count: usize,
+    group_count: usize,
+    block_dimensions: &[usize],
+) -> Vec<(usize, usize)> {
+    let mut edges = BTreeSet::new();
+    for observation in 0..model.observation_count() {
+        let blocks = [
+            Some(model.camera(observation)),
+            model
+                .sensor_index(observation)
+                .map(|sensor| camera_count + group_count + sensor),
+            model
+                .observation_group(observation)
+                .map(|group| camera_count + group),
+        ];
+        let free = blocks
+            .into_iter()
+            .flatten()
+            .filter(|&block| block_dimensions.get(block).is_some_and(|&d| d > 0));
+        let free: Vec<usize> = free.collect();
+        for (index, &row) in free.iter().enumerate() {
+            for &column in &free[..index] {
+                edges.insert((row.max(column), row.min(column)));
+            }
+        }
+    }
+    edges.into_iter().collect()
+}
+
+/// The block columns of the reduced pattern of a rig with free sensors: for each block, the
+/// ascending blocks of its lower triangle, itself included when it has free coordinates. A free
+/// point couples its free cameras of `point_poses` and its global blocks of `runs` (camera count
+/// plus each stored index); every block pair of `edges`, the pairs one observation couples, is
+/// coupled too, which covers the rows of fixed points.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rig_block_columns(
+    point_pose_offsets: &[usize],
+    point_poses: &[u32],
+    global_offsets: &[usize],
+    globals: &[u32],
+    camera_count: usize,
+    block_dimensions: &[usize],
+    edges: &[(usize, usize)],
+    fixed_points: &[bool],
+) -> Vec<Vec<usize>> {
+    let block_count = block_dimensions.len();
+    let mut columns = BlockColumns::new(block_count, MAX_BITMAP_BYTES);
+    for (block, &dimension) in block_dimensions.iter().enumerate() {
+        if dimension > 0 {
+            columns.insert(block, block);
+        }
+    }
+    for &(row, column) in edges {
+        columns.insert(column, row);
+    }
+    let mut active = Vec::new();
+    for point in 0..point_pose_offsets.len().saturating_sub(1) {
+        if !fixed_points.is_empty() && fixed_points[point] {
+            continue;
+        }
+        active.clear();
+        active.extend(
+            point_poses[point_pose_offsets[point]..point_pose_offsets[point + 1]]
+                .iter()
+                .map(|&camera| camera as usize)
+                .filter(|&camera| block_dimensions[camera] > 0),
+        );
+        if let Some(range) = global_offsets.get(point..point + 2) {
+            active.extend(
+                globals[range[0]..range[1]]
+                    .iter()
+                    .map(|&global| camera_count + global as usize),
+            );
+        }
+        active.sort_unstable();
+        active.dedup();
+        for (index, &row) in active.iter().enumerate() {
+            for &column in &active[..=index] {
+                columns.insert(column, row);
+            }
+        }
+    }
+    columns.into_rows(block_count)
+}
+
+/// The largest bitmap of block columns; larger patterns use ordered sets.
+const MAX_BITMAP_BYTES: usize = 256 * 1024 * 1024;
+
 /// The lower-triangle block rows of every block column, as a bitmap or as ordered sets.
+///
+/// The pattern is built per block, one insertion per block pair, where scalar parameters would
+/// repeat up to 36 identical insertions for each 6×6 block.
 enum BlockColumns {
     Bitmap {
         bits: Vec<u64>,
@@ -540,6 +656,22 @@ enum BlockColumns {
 }
 
 impl BlockColumns {
+    /// Empty columns of `block_count` blocks: a bitmap of at most `maximum_bitmap_bytes`, ordered
+    /// sets beyond.
+    fn new(block_count: usize, maximum_bitmap_bytes: usize) -> Self {
+        let words_per_column = block_count.div_ceil(u64::BITS as usize);
+        match block_count
+            .checked_mul(words_per_column)
+            .filter(|&len| len <= maximum_bitmap_bytes / std::mem::size_of::<u64>())
+        {
+            Some(bitmap_len) => Self::Bitmap {
+                bits: vec![0u64; bitmap_len],
+                words_per_column,
+            },
+            None => Self::Sets(vec![BTreeSet::new(); block_count]),
+        }
+    }
+
     fn insert(&mut self, column: usize, row: usize) {
         match self {
             Self::Bitmap {

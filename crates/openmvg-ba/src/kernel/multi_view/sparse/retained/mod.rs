@@ -5,7 +5,7 @@
 //!
 //! The reduced camera system `S = U − W V̂⁻¹ Wᵀ`, with `V̂` the damped point blocks, is never
 //! formed. The workspace retains `U` as one block per camera pose, then one per intrinsic
-//! group, with the pose-to-intrinsic edges between them.
+//! group, then one per free sensor, with the pose-to-intrinsic and sensor edges between them.
 //! Each product `S x` adds the point coupling `W V̂⁻¹ Wᵀ x` point by point, from cross rows cached
 //! at assembly or recomputed at the linearization state ([`RetainedSchurMatvec`] picks the
 //! operator). The parallel operators split the points into shards that the topology alone
@@ -28,7 +28,9 @@ mod preconditioner;
 mod recomputed;
 mod runs;
 
-pub(super) use block::{PackedCameraBlockFactor, PackedSymmetricCameraBlock, PoseIntrinsicEdge};
+pub(super) use block::{
+    BlockEdge, PackedCameraBlockFactor, PackedSymmetricCameraBlock, PoseIntrinsicEdge, SensorEdge,
+};
 pub(super) use common::{RejectedSchurSolve, SchurAttempt, SchurSolve};
 #[cfg(all(test, feature = "parallel"))]
 use parallel::AUTO_MAXIMUM_PARALLEL_AUXILIARY_BYTES;
@@ -71,7 +73,7 @@ use super::workspace::{PointCrossCache, SparseWorkspaceCore};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// The largest block: a full pose; an intrinsic group has at most 3 coordinates.
+/// The largest block: a full pose or sensor; an intrinsic group has at most 3 coordinates.
 const POSE_BLOCK_DIMENSION: usize = 6;
 const PACKED_BLOCK_STORAGE: usize = POSE_BLOCK_DIMENSION * (POSE_BLOCK_DIMENSION + 1) / 2;
 
@@ -152,12 +154,16 @@ fn pcg_iteration_limit(camera_dimension: usize, configured_maximum: usize) -> us
     configured_maximum.min(camera_dimension)
 }
 
-/// Bytes of a calibrated retained workspace that Auto estimates. Its shard term is a formula of
-/// its own, separate from [`estimated_self_calibrating_retained_bytes`]. Cached rows on a pool
-/// add `materializer_bytes` at the shard count: their column-owned materializer, which the exact
-/// steps and the exact final system build.
+/// Estimate the bytes of a calibrated retained workspace for Auto, over `block_count` blocks, the
+/// cameras then the sensors, and `sensor_edge_count` sensor edges.
+///
+/// A parallel operator adds the bytes its shards allocate ([`parallel_shard_bytes`]). Cached rows
+/// on a pool add `materializer_bytes` at the shard count: the column-owned materializer that the
+/// exact steps and the exact final system build.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn estimated_calibrated_retained_bytes(
-    camera_count: usize,
+    block_count: usize,
+    sensor_edge_count: usize,
     point_count: usize,
     dimension: usize,
     observation_count: usize,
@@ -165,22 +171,20 @@ pub(super) fn estimated_calibrated_retained_bytes(
     recomputed: bool,
     materializer_bytes: impl Fn(usize) -> usize,
 ) -> usize {
-    let base = camera_count
+    let sensor_edge_bytes = sensor_edge_count.saturating_mul(std::mem::size_of::<SensorEdge>());
+    let base = block_count
         .saturating_mul(2 * std::mem::size_of::<PackedBlock>() + std::mem::size_of::<BlockFactor>())
         .saturating_add(point_count.saturating_mul(std::mem::size_of::<PackedPointBlock>()))
         .saturating_add(dimension.saturating_mul(6 * std::mem::size_of::<f64>()))
         .saturating_add(SimilarityCoarse::bytes(dimension))
+        .saturating_add(sensor_edge_bytes)
         .saturating_add(point_cache_bytes);
-    let worker_bytes = shard_bytes(camera_count, 0, dimension);
+    let worker_bytes = calibrated_worker_bytes(block_count, sensor_edge_count, dimension);
     let parallel_threads = auto_parallel_threads(observation_count, worker_bytes);
     let parallel_shards = parallel_threads
         .and_then(|_| deterministic_point_major_shards(observation_count, worker_bytes));
     let parallel = parallel_shards.map_or(0, |shards| {
-        shards
-            .saturating_mul(
-                worker_bytes.saturating_add(dimension.saturating_mul(std::mem::size_of::<f64>())),
-            )
-            .saturating_add((shards + 1) * std::mem::size_of::<usize>())
+        parallel_shard_bytes(shards, point_count, worker_bytes)
     });
     if recomputed && parallel_threads.is_none() {
         base.saturating_add(dimension.saturating_mul(
@@ -199,26 +203,42 @@ pub(super) fn estimated_calibrated_retained_bytes(
     }
 }
 
-/// Return the recomputed operator Auto selects: parallel when the topology admits shards.
+/// Return the bytes of one calibrated shard over `block_count` blocks with `sensor_edge_count`
+/// sensor edges, as a workspace allocates it and [`estimated_calibrated_retained_bytes`] counts it.
+fn calibrated_worker_bytes(
+    block_count: usize,
+    sensor_edge_count: usize,
+    dimension: usize,
+) -> usize {
+    shard_bytes(block_count, 0, dimension)
+        .saturating_add(sensor_edge_count.saturating_mul(std::mem::size_of::<SensorEdge>()))
+}
+
+/// Return the recomputed operator Auto selects over `block_count` blocks with
+/// `sensor_edge_count` sensor edges: parallel when the topology admits shards of the size
+/// [`estimated_calibrated_retained_bytes`] counts.
 pub(super) fn automatic_recomputed_matvec(
-    camera_count: usize,
+    block_count: usize,
+    sensor_edge_count: usize,
     dimension: usize,
     observation_count: usize,
 ) -> RetainedSchurMatvec {
-    let worker_bytes = shard_bytes(camera_count, 0, dimension);
+    let worker_bytes = calibrated_worker_bytes(block_count, sensor_edge_count, dimension);
     auto_parallel_threads(observation_count, worker_bytes)
         .map_or(RetainedSchurMatvec::Recomputed, |threads| {
             RetainedSchurMatvec::RecomputedParallel { threads }
         })
 }
 
-/// Estimate the bytes of a self-calibrating retained workspace for Auto, with
+/// Estimate the bytes of a self-calibrating retained workspace for Auto, over `block_count`
+/// blocks, `edge_count` pose-to-group edges and `sensor_edge_count` sensor edges, with
 /// `materializer_bytes` at the shard count of a pool, as for
 /// [`estimated_calibrated_retained_bytes`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn estimated_self_calibrating_retained_bytes(
     block_count: usize,
-    active_edge_count: usize,
+    edge_count: usize,
+    sensor_edge_count: usize,
     point_count: usize,
     point_parameter_count: usize,
     dimension: usize,
@@ -228,7 +248,8 @@ pub(super) fn estimated_self_calibrating_retained_bytes(
 ) -> usize {
     let base = block_count
         .saturating_mul(2 * std::mem::size_of::<PackedBlock>() + std::mem::size_of::<BlockFactor>())
-        .saturating_add(active_edge_count.saturating_mul(std::mem::size_of::<PoseIntrinsicEdge>()))
+        .saturating_add(edge_count.saturating_mul(std::mem::size_of::<PoseIntrinsicEdge>()))
+        .saturating_add(sensor_edge_count.saturating_mul(std::mem::size_of::<SensorEdge>()))
         .saturating_add(block_count.saturating_mul(3 * std::mem::size_of::<usize>()))
         .saturating_add(point_count.saturating_mul(std::mem::size_of::<PackedPointBlock>()))
         .saturating_add(point_parameter_count.saturating_mul(std::mem::size_of::<u32>()))
@@ -238,7 +259,8 @@ pub(super) fn estimated_self_calibrating_retained_bytes(
         .saturating_add(point_cache_bytes);
     base.saturating_add(auto_point_major_bytes(
         block_count,
-        active_edge_count,
+        edge_count,
+        sensor_edge_count,
         point_count,
         dimension,
         observation_count,
@@ -246,65 +268,80 @@ pub(super) fn estimated_self_calibrating_retained_bytes(
     ))
 }
 
-/// Estimate the bytes of the point-major operator Auto selects for self-calibration: one partial
-/// product and one linearization scratch per shard, the candidate metrics its pool sums in point
-/// order, and `materializer_bytes` at the shard count; 0 when Auto keeps the fused operator.
+/// Estimate the bytes of the point-major operator Auto selects for self-calibration: its shards
+/// ([`parallel_shard_bytes`]) and `materializer_bytes` at the shard count; 0 when Auto keeps the
+/// fused operator.
 fn auto_point_major_bytes(
     block_count: usize,
-    active_edge_count: usize,
+    edge_count: usize,
+    sensor_edge_count: usize,
     point_count: usize,
     dimension: usize,
     observation_count: usize,
     materializer_bytes: impl Fn(usize) -> usize,
 ) -> usize {
-    let worker_bytes = dimension.saturating_mul(std::mem::size_of::<f64>());
+    let worker_bytes = shard_bytes(block_count, edge_count, dimension)
+        .saturating_add(sensor_edge_count.saturating_mul(std::mem::size_of::<SensorEdge>()));
     auto_parallel_threads(observation_count, worker_bytes)
         .and_then(|_| deterministic_point_major_shards(observation_count, worker_bytes))
         .map_or(0, |shards| {
-            let matvec = shards
-                .saturating_mul(worker_bytes)
-                .saturating_add((shards + 1) * std::mem::size_of::<usize>());
-            let linearization_worker_bytes = block_count
-                .saturating_mul(std::mem::size_of::<PackedBlock>())
-                .saturating_add(
-                    active_edge_count.saturating_mul(std::mem::size_of::<PoseIntrinsicEdge>()),
-                )
-                .saturating_add(dimension.saturating_mul(
-                    6 * std::mem::size_of::<f64>()
-                        + std::mem::size_of::<usize>()
-                        + std::mem::size_of::<bool>(),
-                ));
-            let linearization =
-                deterministic_point_major_shards(observation_count, linearization_worker_bytes)
-                    .map_or(0, |linearization_shards| {
-                        shards
-                            .min(linearization_shards)
-                            .saturating_mul(linearization_worker_bytes)
-                            .saturating_add(
-                                (linearization_shards + 1)
-                                    .saturating_mul(std::mem::size_of::<usize>()),
-                            )
-                    });
-            let candidate_point_metrics =
-                point_count.saturating_mul(std::mem::size_of::<super::candidate::PointMetrics>());
-            matvec
-                .saturating_add(linearization)
-                .saturating_add(candidate_point_metrics)
+            parallel_shard_bytes(shards, point_count, worker_bytes)
                 .saturating_add(materializer_bytes(shards))
         })
 }
 
+/// Return the bytes a parallel retained operator of `shards` shards, `worker_bytes` each,
+/// allocates over `point_count` points: the shards, which a short point list caps at one point
+/// each, their range boundaries, and the candidate metrics its pool sums in point order.
+fn parallel_shard_bytes(shards: usize, point_count: usize, worker_bytes: usize) -> usize {
+    let shards = shards.min(point_count);
+    shards
+        .saturating_mul(worker_bytes)
+        .saturating_add((shards + 1).saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(
+            point_count.saturating_mul(std::mem::size_of::<super::candidate::PointMetrics>()),
+        )
+}
+
 /// The retained blocks and edges as a Hessian accumulator: a value inside a block adds to it,
-/// one between a pose and an intrinsic group it is seen through to their edge, and any other
-/// coupling marks the assembly invalid, since the retained system cannot hold it.
+/// one between a pose and an intrinsic group it is seen through to their edge, one between a
+/// free sensor and a pose or group seen with it to their sensor edge, and any other coupling
+/// marks the assembly invalid, since the retained system cannot hold it.
 pub(super) struct RetainedHessian<'a> {
     blocks: &'a mut [PackedBlock],
     edges: &'a mut [PoseIntrinsicEdge],
     pose_edges: &'a [usize],
+    sensors: SensorEdgesMut<'a>,
     parameter_blocks: &'a [usize],
     block_offsets: &'a [usize],
     camera_count: usize,
     valid: bool,
+}
+
+/// The sensor edges of a retained system: ordered by sensor, each sensor's from `starts[s]` to
+/// the next sensor's start, and the block of the first sensor.
+pub(super) struct SensorEdgesMut<'a> {
+    edges: &'a mut [SensorEdge],
+    starts: &'a [usize],
+    first_block: usize,
+}
+
+impl SensorEdgesMut<'_> {
+    /// The edge between `block` and sensor block `sensor_block`, if any.
+    #[inline]
+    fn edge(&mut self, block: usize, sensor_block: usize) -> Option<&mut SensorEdge> {
+        let sensor = sensor_block.checked_sub(self.first_block)?;
+        let start = *self.starts.get(sensor)?;
+        let end = self
+            .starts
+            .get(sensor + 1)
+            .copied()
+            .unwrap_or(self.edges.len());
+        self.edges
+            .get_mut(start..end)?
+            .iter_mut()
+            .find(|edge| edge.row_block == block)
+    }
 }
 
 /// The edge of `edges` between pose block `pose_block` and intrinsic block `intrinsic_block`, if
@@ -324,7 +361,7 @@ fn pose_intrinsic_edge<'e>(
     edges
         .get_mut(start..end)?
         .iter_mut()
-        .find(|edge| edge.intrinsic_block == intrinsic_block)
+        .find(|edge| edge.column_block == intrinsic_block)
 }
 
 impl HessianAccumulator for RetainedHessian<'_> {
@@ -333,6 +370,9 @@ impl HessianAccumulator for RetainedHessian<'_> {
             block.values.fill(0.0);
         }
         for edge in &mut *self.edges {
+            edge.values.fill(0.0);
+        }
+        for edge in &mut *self.sensors.edges {
             edge.values.fill(0.0);
         }
         self.valid = true;
@@ -360,14 +400,12 @@ impl HessianAccumulator for RetainedHessian<'_> {
             } else if column_block < self.camera_count && row_block >= self.camera_count {
                 (column_block, column, row_block, row)
             } else {
-                self.valid = false;
-                return;
+                return self.add_sensor_symmetric(row, row_block, column, column_block, value);
             };
         let Some(edge) =
             pose_intrinsic_edge(self.edges, self.pose_edges, pose_block, intrinsic_block)
         else {
-            self.valid = false;
-            return;
+            return self.add_sensor_symmetric(row, row_block, column, column_block, value);
         };
         edge.add(
             pose_parameter - self.block_offsets[pose_block],
@@ -411,14 +449,22 @@ impl HessianAccumulator for RetainedHessian<'_> {
         } else if column_block < self.camera_count && row_block >= self.camera_count {
             (column_block, row_block)
         } else {
-            self.valid = false;
-            return;
+            return self.add_sensor_gram(
+                (row_block, row_local),
+                (column_block, column_local),
+                left,
+                right,
+            );
         };
         let Some(edge) =
             pose_intrinsic_edge(self.edges, self.pose_edges, pose_block, intrinsic_block)
         else {
-            self.valid = false;
-            return;
+            return self.add_sensor_gram(
+                (row_block, row_local),
+                (column_block, column_local),
+                left,
+                right,
+            );
         };
         if pose_rows {
             edge.add_gram(row_local, column_local, left, right);
@@ -430,11 +476,83 @@ impl HessianAccumulator for RetainedHessian<'_> {
     fn is_finite(&self) -> bool {
         self.valid
             && blocks_are_finite(self.blocks)
-            && self
-                .edges
-                .iter()
-                .all(|edge| edge.values.iter().all(|value| value.is_finite()))
+            && edges_are_finite(self.edges)
+            && edges_are_finite(self.sensors.edges)
     }
+}
+
+impl RetainedHessian<'_> {
+    /// Add `value` at `(row, column)`, coordinates of different blocks, to the sensor edge of the
+    /// pair; the assembly is invalid when the pair has none.
+    fn add_sensor_symmetric(
+        &mut self,
+        row: usize,
+        row_block: usize,
+        column: usize,
+        column_block: usize,
+        value: f64,
+    ) {
+        let ((block, parameter), (sensor_block, sensor_parameter)) = if row_block < column_block {
+            ((row_block, row), (column_block, column))
+        } else {
+            ((column_block, column), (row_block, row))
+        };
+        let (block_offset, sensor_offset) =
+            (self.block_offsets[block], self.block_offsets[sensor_block]);
+        match self.sensors.edge(block, sensor_block) {
+            Some(edge) => edge.add(
+                parameter - block_offset,
+                sensor_parameter - sensor_offset,
+                value,
+            ),
+            None => self.valid = false,
+        }
+    }
+
+    /// [`HessianAccumulator::add_gram`] of the runs `rows` and `columns`, each a block and its
+    /// first local coordinate, of different blocks, into the sensor edge of the pair; the
+    /// assembly is invalid when the pair has none.
+    fn add_sensor_gram(
+        &mut self,
+        rows: (usize, usize),
+        columns: (usize, usize),
+        left: [&[f64]; 2],
+        right: [&[f64]; 2],
+    ) {
+        let ((block, local), (sensor_block, sensor_local), terms, sensor_terms) =
+            if rows.0 < columns.0 {
+                (rows, columns, left, right)
+            } else {
+                (columns, rows, right, left)
+            };
+        match self.sensors.edge(block, sensor_block) {
+            Some(edge) => edge.add_gram(local, sensor_local, terms, sensor_terms),
+            None => self.valid = false,
+        }
+    }
+}
+
+/// Return where the edges of each of `count` keys start, for edges sorted by key; `key(edge)` is
+/// the key of edge `edge`, `None` past the last edge.
+fn edge_starts(count: usize, key: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    let mut starts = vec![0; count];
+    let mut next = 0;
+    for (index, start) in starts.iter_mut().enumerate() {
+        *start = next;
+        while key(next) == Some(index) {
+            next += 1;
+        }
+    }
+    starts
+}
+
+/// Return whether every value of `edges` is finite.
+pub(super) fn edges_are_finite<const COLUMNS: usize, const STORAGE: usize>(
+    edges: &[BlockEdge<COLUMNS, STORAGE>],
+) -> bool {
+    edges
+        .iter()
+        .all(|edge| edge.values.iter().all(|value| value.is_finite()))
 }
 
 /// The retained Schur operator of one workspace and its PCG solve.
@@ -442,7 +560,7 @@ impl HessianAccumulator for RetainedHessian<'_> {
 /// The reduced system is never formed; see the module docs for the operator and the
 /// preconditioner.
 pub(super) struct RetainedSchurWorkspace {
-    /// One block per camera pose, then one per intrinsic group.
+    /// One block per camera pose, then one per intrinsic group, then one per sensor.
     blocks: Vec<PackedBlock>,
     preconditioner: CameraPreconditioner,
     /// The pose-to-intrinsic coupling of every camera with every group it is seen through,
@@ -451,6 +569,13 @@ pub(super) struct RetainedSchurWorkspace {
     /// Where each camera's edges start in `edges`, which they fill to the next camera's start;
     /// empty for calibrated cameras.
     pose_edges: Vec<usize>,
+    /// The coupling of every free sensor with every free pose and group block seen with it,
+    /// ordered by sensor, then block; none without free sensors.
+    sensor_edges: Vec<SensorEdge>,
+    /// Where each sensor's edges start in `sensor_edges`; empty without free sensors.
+    sensor_edge_starts: Vec<usize>,
+    /// The block of the first sensor: the camera count plus the group count.
+    first_sensor_block: usize,
     point_hessians: Vec<PackedPointBlock>,
     /// The block of every reduced coordinate.
     parameter_blocks: Vec<usize>,
@@ -477,20 +602,24 @@ pub(super) struct RetainedSchurWorkspace {
 }
 
 impl RetainedSchurWorkspace {
-    /// The retained operator of the pose blocks in `camera_offsets` and `camera_dimensions`
-    /// and the intrinsic-group blocks in `intrinsic_offsets` and `intrinsic_dimensions`, of a
-    /// `self_calibrating` topology whose free cameras couple with the free groups of
-    /// `pose_group_edges`, ascending `(camera, group)` pairs, for `point_count` points and
-    /// `observation_count` observations; parallel operators balance their shards on
-    /// `point_work`, the prefix-summed work of each point.
+    /// Build the retained operator of the pose blocks in `camera_offsets` and
+    /// `camera_dimensions` and the global blocks in `global_offsets` and `global_dimensions`
+    /// (`group_count` intrinsic groups, then the sensors).
+    ///
+    /// In a `self_calibrating` topology, free cameras couple with the free groups of
+    /// `pose_group_edges`, ascending `(camera, group)` pairs. Free sensors couple with the blocks
+    /// of `sensor_block_edges`, ascending `(sensor block, block)` pairs. Parallel operators
+    /// balance their shards on `point_work`, the prefix sum of each point's work.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new(
         camera_offsets: &[usize],
         camera_dimensions: &[usize],
-        intrinsic_offsets: &[usize],
-        intrinsic_dimensions: &[usize],
+        global_offsets: &[usize],
+        global_dimensions: &[usize],
+        group_count: usize,
         self_calibrating: bool,
         pose_group_edges: &[(usize, usize)],
+        sensor_block_edges: &[(usize, usize)],
         point_count: usize,
         observation_count: usize,
         point_work: &[usize],
@@ -499,8 +628,8 @@ impl RetainedSchurWorkspace {
         relative_tolerance: f64,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         let camera_count = camera_offsets.len();
-        let block_offsets = [camera_offsets, intrinsic_offsets].concat();
-        let block_dimensions = [camera_dimensions, intrinsic_dimensions].concat();
+        let block_offsets = [camera_offsets, global_offsets].concat();
+        let block_dimensions = [camera_dimensions, global_dimensions].concat();
         let dimension = block_offsets
             .iter()
             .zip(&block_dimensions)
@@ -520,23 +649,30 @@ impl RetainedSchurWorkspace {
             for &(camera, group) in pose_group_edges {
                 edges.push(PoseIntrinsicEdge::new(camera, camera_count + group));
             }
-            pose_edges = vec![0; camera_count];
-            let mut next = 0;
-            for (camera, start) in pose_edges.iter_mut().enumerate() {
-                *start = next;
-                while pose_group_edges
-                    .get(next)
-                    .is_some_and(|&(edge_camera, _)| edge_camera == camera)
-                {
-                    next += 1;
-                }
-            }
+            pose_edges = edge_starts(camera_count, |edge| {
+                pose_group_edges.get(edge).map(|&(camera, _)| camera)
+            });
         }
+        // One start per sensor: the edges are ordered by sensor.
+        let first_sensor_block = camera_count + group_count;
+        let sensor_edges: Vec<_> = sensor_block_edges
+            .iter()
+            .map(|&(sensor_block, block)| SensorEdge::new(block, sensor_block))
+            .collect();
+        let sensor_edge_starts = if sensor_edges.is_empty() {
+            Vec::new()
+        } else {
+            edge_starts(global_offsets.len() - group_count, |edge| {
+                sensor_block_edges
+                    .get(edge)
+                    .map(|&(sensor_block, _)| sensor_block - first_sensor_block)
+            })
+        };
         let matvec = SchurMatvecWorkspace::try_new(
             matvec_policy,
             observation_count,
             block_offsets.len(),
-            &edges,
+            (&edges, &sensor_edges),
             dimension,
             point_work,
         )?;
@@ -557,6 +693,9 @@ impl RetainedSchurWorkspace {
             },
             edges,
             pose_edges,
+            sensor_edges,
+            sensor_edge_starts,
+            first_sensor_block,
             point_hessians: vec![PackedPointBlock::default(); point_count],
             parameter_blocks,
             block_offsets,
@@ -594,6 +733,9 @@ impl RetainedSchurWorkspace {
             blocks,
             edges,
             pose_edges,
+            sensor_edges,
+            sensor_edge_starts,
+            first_sensor_block,
             point_hessians,
             parameter_blocks,
             block_offsets,
@@ -605,6 +747,11 @@ impl RetainedSchurWorkspace {
                 blocks,
                 edges,
                 pose_edges,
+                sensors: SensorEdgesMut {
+                    edges: sensor_edges,
+                    starts: sensor_edge_starts,
+                    first_block: *first_sensor_block,
+                },
                 parameter_blocks,
                 block_offsets,
                 camera_count: *camera_count,
@@ -626,6 +773,9 @@ impl RetainedSchurWorkspace {
             blocks,
             edges,
             pose_edges,
+            sensor_edges,
+            sensor_edge_starts,
+            first_sensor_block,
             point_hessians,
             parameter_blocks,
             block_offsets,
@@ -638,6 +788,11 @@ impl RetainedSchurWorkspace {
             blocks,
             edges,
             pose_edges,
+            sensors: SensorEdgesMut {
+                edges: sensor_edges,
+                starts: sensor_edge_starts,
+                first_block: *first_sensor_block,
+            },
             parameter_blocks,
             block_offsets,
             camera_count: *camera_count,
@@ -651,6 +806,8 @@ impl RetainedSchurWorkspace {
             + self.preconditioner.retained_bytes()
             + self.edges.capacity() * std::mem::size_of::<PoseIntrinsicEdge>()
             + self.pose_edges.capacity() * std::mem::size_of::<usize>()
+            + self.sensor_edges.capacity() * std::mem::size_of::<SensorEdge>()
+            + self.sensor_edge_starts.capacity() * std::mem::size_of::<usize>()
             + self.point_hessians.capacity() * std::mem::size_of::<PackedPointBlock>()
             + (self.parameter_blocks.capacity()
                 + self.block_offsets.capacity()
@@ -738,7 +895,12 @@ impl RetainedSchurWorkspace {
             let base_block_edges: Vec<_> = self
                 .edges
                 .iter()
-                .map(|edge| (edge.intrinsic_block, edge.pose_block))
+                .map(|edge| (edge.column_block, edge.row_block))
+                .chain(
+                    self.sensor_edges
+                        .iter()
+                        .map(|edge| (edge.column_block, edge.row_block)),
+                )
                 .collect();
             self.fallback_materializer = Some(Box::new(DirectSchurAssemblyWorkspace::try_new(
                 threads,
@@ -882,6 +1044,7 @@ impl RetainedSchurWorkspace {
         let Self {
             blocks,
             edges,
+            sensor_edges,
             block_offsets,
             block_dimensions,
             preconditioner,
@@ -898,6 +1061,7 @@ impl RetainedSchurWorkspace {
         let blocks = ReducedBlocks {
             blocks,
             edges,
+            sensor_edges,
             offsets: block_offsets,
             dimensions: block_dimensions,
         };
@@ -906,6 +1070,10 @@ impl RetainedSchurWorkspace {
                 sparse.layout.variable_layout(&sparse.signature),
                 context.gauge,
                 context.poses,
+                context
+                    .model
+                    .sensor_state()
+                    .map_or(&[][..], |state| state.sensors),
                 |input, output| {
                     matvec.apply_reduced_system(
                         context,
@@ -1019,18 +1187,25 @@ impl RetainedSchurWorkspace {
                 }
             }
         }
-        for edge in &self.edges {
-            let pose_offset = self.block_offsets[edge.pose_block];
-            let intrinsic_offset = self.block_offsets[edge.intrinsic_block];
-            let pose_dimension = self.block_dimensions[edge.pose_block];
-            let intrinsic_dimension = self.block_dimensions[edge.intrinsic_block];
-            for pose_local in 0..pose_dimension {
-                for intrinsic_local in 0..intrinsic_dimension {
+        self.seed_materialized_edges(sparse, &self.edges)
+            && self.seed_materialized_edges(sparse, &self.sensor_edges)
+    }
+
+    fn seed_materialized_edges<const COLUMNS: usize, const STORAGE: usize>(
+        &self,
+        sparse: &mut SparseWorkspaceCore,
+        edges: &[BlockEdge<COLUMNS, STORAGE>],
+    ) -> bool {
+        for edge in edges {
+            let row_offset = self.block_offsets[edge.row_block];
+            let column_offset = self.block_offsets[edge.column_block];
+            for row_local in 0..self.block_dimensions[edge.row_block] {
+                for column_local in 0..self.block_dimensions[edge.column_block] {
                     if !add_sparse_symmetric(
                         sparse,
-                        pose_offset + pose_local,
-                        intrinsic_offset + intrinsic_local,
-                        edge.values[pose_local * 3 + intrinsic_local],
+                        row_offset + row_local,
+                        column_offset + column_local,
+                        edge.get(row_local, column_local),
                     ) {
                         return false;
                     }
@@ -1060,8 +1235,8 @@ impl RetainedSchurWorkspace {
                     signature.point_poses(),
                     layout.camera_offsets(),
                     layout.camera_dimensions(),
-                    layout.intrinsic_offsets(),
-                    layout.intrinsic_dimensions(),
+                    layout.global_offsets(),
+                    layout.global_dimensions(),
                 )
                 .for_each(
                     point,
@@ -1113,6 +1288,7 @@ impl RetainedSchurWorkspace {
         let operator = ReducedBlocks {
             blocks: &self.blocks,
             edges: &self.edges,
+            sensor_edges: &self.sensor_edges,
             offsets: &self.block_offsets,
             dimensions: &self.block_dimensions,
         };
@@ -1185,6 +1361,7 @@ impl RetainedSchurWorkspace {
         let Self {
             blocks,
             edges,
+            sensor_edges,
             block_offsets,
             block_dimensions,
             preconditioner,
@@ -1199,6 +1376,7 @@ impl RetainedSchurWorkspace {
         let blocks = ReducedBlocks {
             blocks,
             edges,
+            sensor_edges,
             offsets: block_offsets,
             dimensions: block_dimensions,
         };
@@ -1231,6 +1409,7 @@ impl RetainedSchurWorkspace {
         ReducedBlocks {
             blocks: &self.blocks,
             edges: &self.edges,
+            sensor_edges: &self.sensor_edges,
             offsets: &self.block_offsets,
             dimensions: &self.block_dimensions,
         }
@@ -1247,6 +1426,7 @@ impl RetainedSchurWorkspace {
         let Self {
             blocks,
             edges,
+            sensor_edges,
             block_offsets,
             block_dimensions,
             point_hessians,
@@ -1256,6 +1436,7 @@ impl RetainedSchurWorkspace {
         let blocks = ReducedBlocks {
             blocks,
             edges,
+            sensor_edges,
             offsets: block_offsets,
             dimensions: block_dimensions,
         };

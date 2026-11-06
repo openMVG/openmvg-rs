@@ -1,13 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pose-variable masks and the gauge anchor and scale choice.
+//! The gauge plan of each round: what the solve holds so that the camera system it certifies is
+//! determined.
+//!
+//! [`Gauge`] documents the policy for users; this module implements it on the problem a round
+//! solves. The observations fix the scene up to a similarity of the world, seven directions, and,
+//! for each rig whose views all see through free sensors, a rigid motion of its body frame, six
+//! more. The plan holds exactly those directions:
+//!
+//! 1. The anchor ([`world_gauge_plan`]): the first observed fixed pose, else the first held center,
+//!    else the first held rotation, else the first observed pose. The anchor is held whole when
+//!    the other holds leave the rotation or the translation free; observed control points with no
+//!    fixed pose fix the world alone.
+//! 2. The scale: nothing more when held centers, control points or fixed lever arms already set
+//!    it ([`scale_source`]); otherwise the distance from the anchor to the farthest free camera
+//!    ([`farthest_camera`]). [`fixed_baseline_plan`] replaces both steps for
+//!    [`Gauge::FixedBaseline`].
+//! 3. The rigs ([`BodyFrames`]): the sensor holds that settle each free rig's body frame.
+//!
+//! Distances compare against [`scale_margin`]: a center or a point closer to the anchor than that
+//! coincides with it.
 
 use nalgebra::Point3;
 
 use crate::kernel::multi_view::{CameraPoseVariables, ScaleGauge};
 use crate::{BundleProblem, Gauge, PoseVariables, SolveError};
 
+/// The pose variables shared by every free observed pose, which the preflight reads; refuse a pose
+/// that frees its rotation but not its center, and a mix of masks.
 pub(super) fn common_pose_variables(
     problem: &BundleProblem,
 ) -> Result<CameraPoseVariables, SolveError> {
@@ -85,20 +106,24 @@ pub(super) fn scale_margin(problem: &BundleProblem) -> f64 {
     margin * margin
 }
 
-/// What else sets the scale, measured from `center`, the camera center the gauge holds, with the
-/// scale `margin`: an observed pose that holds its center away from it, an observed control point
-/// away from it (one at it sets no scale), or fixed sensors ([`rig_sets_scale`]). `Some` names it,
-/// as the reason a fixed baseline on top of it is refused; the calibrated plan then holds no
-/// baseline.
+/// What else sets the scale, measured from `center`, the anchor's camera center: an observed held
+/// center farther than `margin` from it, among the poses whose holds count for the `world`
+/// ([`counts`]), an observed control point that far from it, or fixed sensors
+/// ([`rig_sets_scale`]). `Some` names the source, the reason a fixed baseline on top of it is
+/// refused; the free-gauge plan then holds no baseline.
 fn scale_source(
     problem: &BundleProblem,
     center: &Point3<f64>,
     margin: f64,
+    world: &[bool],
 ) -> Option<&'static str> {
     let distinct = |other: &Point3<f64>| (other - center).norm_squared() > margin;
     let observed = observed_cameras(problem);
-    if (problem.poses().iter().zip(&observed)).any(|(pose, &observed)| {
-        observed && !pose.variables().translation() && distinct(pose.pose().center())
+    if (problem.poses().iter().zip(&observed).enumerate()).any(|(index, (pose, &observed))| {
+        observed
+            && counts(world, index)
+            && !pose.variables().translation()
+            && distinct(pose.pose().center())
     }) {
         return Some(
             "a fixed baseline cannot also take a scale that held camera centers already set",
@@ -118,9 +143,8 @@ fn scale_source(
 }
 
 /// Whether fixed sensors are taken to set the scale: some observed pose is seen through two views
-/// whose camera centers on the body, the sensors' lever arms (the body origin for a view without
-/// a sensor), lie farther apart than the scale `margin`. A pose seen through one sensor only
-/// absorbs any scale, since its own pose is free.
+/// whose lever arms (the body origin for a view without a sensor) lie farther apart than the
+/// scale `margin`. A free sensor's lever arm is an unknown, not a known distance.
 ///
 /// The test is structural: different lever arms are necessary, not sufficient. Their known
 /// distance fixes the scale only through points both cameras see, or through a body that turns
@@ -130,11 +154,16 @@ pub(super) fn rig_sets_scale(problem: &BundleProblem, margin: f64) -> bool {
     if !problem.has_observed_sensors() {
         return false;
     }
+    // A free sensor's lever arm is an unknown: only fixed mountings carry a known distance.
     let mut lever_arms: Vec<Option<Point3<f64>>> = vec![None; problem.poses().len()];
     problem.observed_views().any(|view| {
-        let lever_arm = view.sensor().map_or_else(Point3::origin, |sensor| {
-            *problem.sensors()[sensor].body_to_sensor().center()
-        });
+        let lever_arm = match view.sensor() {
+            None => Point3::origin(),
+            Some(sensor) if problem.sensors()[sensor].variables().is_fixed() => {
+                *problem.sensors()[sensor].body_to_sensor().center()
+            }
+            Some(_) => return false,
+        };
         match lever_arms[view.pose()] {
             Some(first) => (lever_arm - first).norm_squared() > margin,
             None => {
@@ -182,12 +211,303 @@ pub(super) struct CalibratedGaugePlan {
     /// Each pose's variables in the solve: the input masks, with the anchor held whole when the
     /// other holds leave the frame free.
     pub(super) pose_masks: Vec<PoseVariables>,
+    /// Each sensor's variables in the solve ([`BodyFrames`]); empty without sensors.
+    pub(super) sensor_masks: Vec<PoseVariables>,
 }
 
-/// The gauge plan of every solve and its pose masks: the input masks, with the anchor held whole
-/// when nothing else fixes the frame. Under a fixed baseline it is [`fixed_baseline_plan`]'s.
+/// Whether the holds of pose `index` count for the world: every pose's when `world` is empty.
+fn counts(world: &[bool], index: usize) -> bool {
+    world.get(index).copied().unwrap_or(true)
+}
+
+/// The gauge plan of every solve: the world's anchor, scale and pose masks
+/// ([`world_gauge_plan`]), and the sensor masks that hold each rig's body frame
+/// ([`BodyFrames`]).
+///
+/// A rescale to a fixed baseline moves every lever arm with the scene: a free sensor starts at its
+/// scaled lever arm, the one held for a rig's body frame included, since it is free in the
+/// problem; a fixed one with a lever arm refuses the rescale.
 pub(super) fn calibrated_gauge_plan(
     problem: &BundleProblem,
+) -> Result<CalibratedGaugePlan, SolveError> {
+    if problem.sensors().is_empty() {
+        return world_gauge_plan(problem, &[]);
+    }
+    let frames = BodyFrames::new(problem);
+    let mut plan = if frames.has_free_rig() {
+        let (world, anchor_rig) = frames.world(problem)?;
+        let mut plan = world_gauge_plan(problem, &world)?;
+        plan.sensor_masks = frames.holds(problem, &plan, &world, anchor_rig)?;
+        plan
+    } else {
+        let mut plan = world_gauge_plan(problem, &[])?;
+        plan.sensor_masks = frames.masks;
+        plan
+    };
+    if plan.scale != 1.0
+        && problem
+            .observed_views()
+            .filter_map(|view| view.sensor())
+            .any(|sensor| {
+                let sensor = &problem.sensors()[sensor];
+                sensor.variables().is_fixed()
+                    && *sensor.body_to_sensor().center() != Point3::origin()
+            })
+    {
+        return Err(SolveError::Unsupported(
+            "fixed-baseline scaling would move fixed state".to_owned(),
+        ));
+    }
+    plan.sensor_masks.shrink_to_fit();
+    Ok(plan)
+}
+
+/// The rigs of a problem with sensors and what fixes their body frames; [`Gauge`] documents the
+/// policy.
+///
+/// A rig is a group of poses and sensors linked by observed views. Moving every body of a rig by
+/// one rigid motion `G`, and each of its sensors by `G⁻¹`, changes no camera: six free directions
+/// per rig unless a fixed sensor, or a view seen without a sensor, fixes its body frame (a
+/// *referenced* rig). A rig whose views all see through free sensors is *free*.
+///
+/// A held pose `T` of a free rig does not fix the world: `G = T W T⁻¹` absorbs any world
+/// similarity `W`, scale included, so it only ties the rig's body frame to a world fixed
+/// otherwise. Only control points, the holds of referenced rigs and known trajectories (two or
+/// more whole held poses of one rig) fix the world, so [`world_gauge_plan`] reads those holds
+/// only ([`BodyFrames::world`]). [`BodyFrames::holds`] then settles each free rig with the one
+/// sensor hold that removes exactly its six directions, or refuses it where no whole sensor does.
+/// A reference is structural: one with too few observations fixes only part of the body frame,
+/// which the rank certificate reports; no round re-solves with a sensor held.
+struct BodyFrames {
+    /// Each sensor's variables, with a sensor no observed view is seen through held.
+    masks: Vec<PoseVariables>,
+    /// The rig of each pose, then of each sensor: the root of its group.
+    rig: Vec<usize>,
+    /// Whether each rig is free: observed, with no fixed sensor and no view seen without one.
+    free: Vec<bool>,
+    observed_poses: Vec<bool>,
+}
+
+impl BodyFrames {
+    fn new(problem: &BundleProblem) -> Self {
+        let pose_count = problem.poses().len();
+        let mut masks: Vec<PoseVariables> = problem
+            .sensors()
+            .iter()
+            .map(|sensor| sensor.variables())
+            .collect();
+        let mut observed = vec![false; masks.len()];
+        for sensor in problem.observed_views().filter_map(|view| view.sensor()) {
+            observed[sensor] = true;
+        }
+        for (mask, &observed) in masks.iter_mut().zip(&observed) {
+            if !observed {
+                *mask = PoseVariables::FIXED;
+            }
+        }
+        // Union-find over the poses, then the sensors.
+        let mut parent: Vec<usize> = (0..pose_count + masks.len()).collect();
+        fn root(parent: &mut [usize], mut node: usize) -> usize {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        }
+        for view in problem.observed_views() {
+            if let Some(sensor) = view.sensor() {
+                let (pose, sensor) = (
+                    root(&mut parent, view.pose()),
+                    root(&mut parent, pose_count + sensor),
+                );
+                parent[pose] = sensor;
+            }
+        }
+        let rig: Vec<usize> = (0..parent.len())
+            .map(|node| root(&mut parent, node))
+            .collect();
+        let mut free = vec![false; rig.len()];
+        for view in problem.observed_views() {
+            free[rig[view.pose()]] = true;
+        }
+        for view in problem.observed_views() {
+            if view.sensor().is_none_or(|sensor| masks[sensor].is_fixed()) {
+                free[rig[view.pose()]] = false;
+            }
+        }
+        Self {
+            masks,
+            rig,
+            free,
+            observed_poses: observed_cameras(problem),
+        }
+    }
+
+    fn has_free_rig(&self) -> bool {
+        self.free.contains(&true)
+    }
+
+    /// Whether pose `pose` is observed and holds a coordinate.
+    fn held(&self, problem: &BundleProblem, pose: usize) -> bool {
+        self.observed_poses[pose] && problem.poses()[pose].variables() != PoseVariables::FREE
+    }
+
+    /// The whole held poses of each rig.
+    fn whole_holds(&self, problem: &BundleProblem) -> Vec<usize> {
+        let mut whole = vec![0; self.rig.len()];
+        for pose in 0..problem.poses().len() {
+            if self.held(problem, pose) && problem.poses()[pose].variables().is_fixed() {
+                whole[self.rig[pose]] += 1;
+            }
+        }
+        whole
+    }
+
+    /// Which poses' holds count for the world, and the free rig the world's anchor lies in.
+    ///
+    /// The holds of a referenced rig and of a known trajectory count. Under the free gauge, when
+    /// nothing else holds the world (no such hold and no observed control point), the free rig of
+    /// the pose [`world_gauge_plan`] would pick as the anchor becomes the anchor rig: its holds
+    /// count, and its sensor is held. That is exact only when the rig holds one pose; another hold
+    /// in it would tie its body frame twice, so it is refused. Under a fixed baseline the anchor
+    /// is `first`, and a free rig around it becomes the anchor rig on the same condition.
+    fn world(&self, problem: &BundleProblem) -> Result<(Vec<bool>, Option<usize>), SolveError> {
+        let pose_count = problem.poses().len();
+        let whole = self.whole_holds(problem);
+        let mut world: Vec<bool> = (0..pose_count)
+            .map(|pose| !self.free[self.rig[pose]] || whole[self.rig[pose]] >= 2)
+            .collect();
+        let held_in = |rig: usize| {
+            (0..pose_count).filter(move |&pose| self.rig[pose] == rig && self.held(problem, pose))
+        };
+        let anchor = match problem.gauge() {
+            Gauge::FixedBaseline { first, .. } => Some(first),
+            Gauge::Free => {
+                let has_controls = problem
+                    .observations()
+                    .iter()
+                    .any(|observation| problem.points()[observation.point()].is_fixed());
+                let world_held =
+                    (0..pose_count).any(|pose| world[pose] && self.held(problem, pose));
+                if has_controls || world_held {
+                    None
+                } else {
+                    let first = |holds: &dyn Fn(PoseVariables) -> bool| {
+                        (0..pose_count).find(|&pose| {
+                            self.held(problem, pose) && holds(problem.poses()[pose].variables())
+                        })
+                    };
+                    first(&|variables| variables.is_fixed())
+                        .or_else(|| first(&|variables| !variables.translation()))
+                        .or_else(|| first(&|variables| !variables.rotation()))
+                }
+            }
+        };
+        let Some(anchor) = anchor.filter(|&pose| self.free[self.rig[pose]] && !world[pose]) else {
+            return Ok((world, None));
+        };
+        let rig = self.rig[anchor];
+        if let Some(other) = held_in(rig).find(|&pose| pose != anchor) {
+            return Err(SolveError::Unsupported(format!(
+                "pose {anchor} anchors the world in a rig whose views all see through free \
+                 sensors, and pose {other} of that rig holds a coordinate too: with nothing else \
+                 holding the world, a held sensor would fix that rig's body frame twice; fix a \
+                 sensor of the rig, or free pose {other}"
+            )));
+        }
+        for (counts, &pose_rig) in world.iter_mut().zip(&self.rig) {
+            if pose_rig == rig {
+                *counts = true;
+            }
+        }
+        Ok((world, Some(rig)))
+    }
+
+    /// The sensor masks that settle each free rig, given the world `plan` made from the holds
+    /// that count for the `world`, and the free `anchor_rig`, whose sensor is held.
+    ///
+    /// The world is fixed unless control points alone hold it (no counting whole pose) and do not
+    /// fix it: fewer than three of them, or all on one line. A free rig that is not the anchor
+    /// rig and not a known trajectory then holds its lowest-index observed sensor when it holds
+    /// no pose, and holds nothing when it holds one whole pose and the world is fixed. It is
+    /// refused when it holds only part of a pose, or one whole pose next to a world that is not
+    /// fixed: the directions left are fewer than the six a held sensor removes.
+    fn holds(
+        mut self,
+        problem: &BundleProblem,
+        plan: &CalibratedGaugePlan,
+        world: &[bool],
+        anchor_rig: Option<usize>,
+    ) -> Result<Vec<PoseVariables>, SolveError> {
+        let pose_count = problem.poses().len();
+        let whole = self.whole_holds(problem);
+        let controls: Vec<&Point3<f64>> = problem
+            .observations()
+            .iter()
+            .map(|observation| &problem.points()[observation.point()])
+            .filter(|point| point.is_fixed())
+            .map(|point| point.position())
+            .collect();
+        let world_fixed = controls.is_empty()
+            || (0..pose_count).any(|pose| {
+                world[pose] && self.observed_poses[pose] && plan.pose_masks[pose].is_fixed()
+            })
+            || controls.first().is_some_and(|&origin| {
+                !points_on_one_line(controls.iter().copied(), origin, scale_margin(problem))
+            });
+        let mut settled = vec![false; self.rig.len()];
+        for sensor in 0..self.masks.len() {
+            let rig = self.rig[pose_count + sensor];
+            if self.masks[sensor].is_fixed() || !self.free[rig] || settled[rig] {
+                continue;
+            }
+            settled[rig] = true;
+            if Some(rig) == anchor_rig {
+                self.masks[sensor] = PoseVariables::FIXED;
+                continue;
+            }
+            if whole[rig] >= 2 {
+                continue;
+            }
+            let partial = (0..pose_count).find(|&pose| {
+                self.rig[pose] == rig
+                    && self.held(problem, pose)
+                    && !problem.poses()[pose].variables().is_fixed()
+            });
+            if whole[rig] == 0 {
+                if let Some(pose) = partial {
+                    return Err(SolveError::Unsupported(format!(
+                        "pose {pose} holds only its rotation or only its center in the rig of \
+                         sensor {sensor}, whose views all see through free sensors: that fixes \
+                         part of the rig's body frame, which no held sensor completes exactly; fix \
+                         sensor {sensor}, or hold pose {pose} whole"
+                    )));
+                }
+                self.masks[sensor] = PoseVariables::FIXED;
+            } else if !world_fixed {
+                let pose = (0..pose_count)
+                    .find(|&pose| self.rig[pose] == rig && self.held(problem, pose))
+                    .unwrap_or_default();
+                return Err(SolveError::Unsupported(format!(
+                    "pose {pose} is held in the rig of sensor {sensor}, whose views all see through \
+                     free sensors, but the control points do not fix the world: a held pose of \
+                     such a rig fixes only its body frame against the world; fix sensor {sensor}, \
+                     or add control points off one line"
+                )));
+            }
+        }
+        Ok(self.masks)
+    }
+}
+
+/// The world's gauge plan and its pose masks: the input masks, with the anchor held whole when
+/// nothing else fixes the frame. Under a fixed baseline it is [`fixed_baseline_plan`]'s.
+///
+/// Only the holds of the poses that count for the `world` ([`counts`]) choose the anchor, decide
+/// what the held centers and rotations fix, and set the scale.
+fn world_gauge_plan(
+    problem: &BundleProblem,
+    world: &[bool],
 ) -> Result<CalibratedGaugePlan, SolveError> {
     if let Gauge::FixedBaseline {
         first,
@@ -195,7 +515,7 @@ pub(super) fn calibrated_gauge_plan(
         distance,
     } = problem.gauge()
     {
-        return fixed_baseline_plan(problem, first, second, distance);
+        return fixed_baseline_plan(problem, first, second, distance, world);
     }
     let observed = observed_cameras(problem);
     let mut pose_masks = problem
@@ -208,35 +528,37 @@ pub(super) fn calibrated_gauge_plan(
         .iter()
         .position(|&value| value)
         .ok_or_else(|| SolveError::Internal("checked bundle has no observed pose".to_owned()))?;
+    let holds = |camera: usize| observed[camera] && counts(world, camera);
     let fixed_anchor = pose_masks
         .iter()
         .enumerate()
-        .find_map(|(camera, mask)| (observed[camera] && mask.is_fixed()).then_some(camera));
+        .find_map(|(camera, mask)| (holds(camera) && mask.is_fixed()).then_some(camera));
     let has_controls = problem
         .observations()
         .iter()
         .any(|observation| problem.points()[observation.point()].is_fixed());
 
-    // Survey controls establish world coordinates through their measurements. A frame
-    // conversion remains useful, but it must not additionally constrain camera zero.
+    // Observed control points fix the world: the plan adds no hold and no scale gauge, and the
+    // first observed pose only sets the frame the kernel solves in.
     if has_controls && fixed_anchor.is_none() {
         return Ok(CalibratedGaugePlan {
             anchor: first_observed,
             scale: 1.0,
             native: ScaleGauge::Free,
             pose_masks,
+            sensor_masks: Vec::new(),
         });
     }
 
     let held_centers = pose_masks
         .iter()
         .enumerate()
-        .filter_map(|(camera, mask)| (observed[camera] && !mask.translation()).then_some(camera))
+        .filter_map(|(camera, mask)| (holds(camera) && !mask.translation()).then_some(camera))
         .collect::<Vec<_>>();
     let known_rotation = pose_masks
         .iter()
         .enumerate()
-        .find_map(|(camera, mask)| (observed[camera] && !mask.rotation()).then_some(camera));
+        .find_map(|(camera, mask)| (holds(camera) && !mask.rotation()).then_some(camera));
     let anchor = fixed_anchor
         .or_else(|| held_centers.first().copied())
         .or(known_rotation)
@@ -262,18 +584,15 @@ pub(super) fn calibrated_gauge_plan(
     }
 
     if !has_controls && held_centers.is_empty() {
-        // Without held centers, translation is a symmetry. If a rotation is known,
-        // use that pose as the translation reference without locking another rotation.
-        // Otherwise the full reference pose removes the six rigid-frame freedoms.
+        // Without a held center, translation is free: hold the anchor whole, which is the pose of
+        // the known rotation when there is one, so no other rotation is held.
         pose_masks[anchor] = PoseVariables::FIXED;
     } else if !has_controls && known_rotation.is_none() && !distinct_held_center {
-        // All held centers coincide, to the scale margin, so global rotation about that
-        // center is still a symmetry. Distinct centers or known orientations invalidate
-        // this choice.
+        // The held centers coincide, to the scale margin, so rotation about them is free.
         pose_masks[anchor] = PoseVariables::FIXED;
     }
 
-    let native = if scale_source(problem, anchor_center, margin).is_some() {
+    let native = if scale_source(problem, anchor_center, margin, world).is_some() {
         ScaleGauge::Free
     } else {
         let camera = farthest_camera(
@@ -312,6 +631,7 @@ pub(super) fn calibrated_gauge_plan(
         scale: 1.0,
         native,
         pose_masks,
+        sensor_masks: Vec::new(),
     })
 }
 
@@ -323,10 +643,25 @@ fn centers_on_one_line(
     anchor_center: &Point3<f64>,
     margin: f64,
 ) -> bool {
-    let offset = |camera: usize| problem.poses()[camera].pose().center() - anchor_center;
-    let Some(farthest) = cameras
-        .iter()
-        .map(|&camera| offset(camera))
+    points_on_one_line(
+        cameras
+            .iter()
+            .map(|&camera| problem.poses()[camera].pose().center()),
+        anchor_center,
+        margin,
+    )
+}
+
+/// Whether `points` all lie within the squared distance `margin` of the line through `origin`
+/// and the point farthest from it; true when none is.
+fn points_on_one_line<'a>(
+    points: impl Iterator<Item = &'a Point3<f64>> + Clone,
+    origin: &Point3<f64>,
+    margin: f64,
+) -> bool {
+    let offsets = points.map(|point| point - origin);
+    let Some(farthest) = offsets
+        .clone()
         .max_by(|left, right| left.norm_squared().total_cmp(&right.norm_squared()))
     else {
         return true;
@@ -334,10 +669,9 @@ fn centers_on_one_line(
     let Some(direction) = farthest.try_normalize(0.0) else {
         return true;
     };
-    cameras.iter().all(|&camera| {
-        let offset = offset(camera);
-        (offset - direction * offset.dot(&direction)).norm_squared() <= margin
-    })
+    offsets
+        .into_iter()
+        .all(|offset| (offset - direction * offset.dot(&direction)).norm_squared() <= margin)
 }
 
 /// The gauge plan of a fixed baseline, whose scale also decides whether points can be held out:
@@ -349,6 +683,7 @@ fn fixed_baseline_plan(
     first: usize,
     second: usize,
     distance: f64,
+    world: &[bool],
 ) -> Result<CalibratedGaugePlan, SolveError> {
     let current =
         (problem.poses()[second].pose().center() - problem.poses()[first].pose().center()).norm();
@@ -362,7 +697,7 @@ fn fixed_baseline_plan(
     // refused. A held second center constrains nothing more.
     if problem.poses()[second].variables().translation() {
         let first_center = problem.poses()[first].pose().center();
-        if let Some(source) = scale_source(problem, first_center, scale_margin(problem)) {
+        if let Some(source) = scale_source(problem, first_center, scale_margin(problem), world) {
             return Err(SolveError::Unsupported(source.to_owned()));
         }
     }
@@ -379,13 +714,7 @@ fn fixed_baseline_plan(
             .iter()
             .enumerate()
             .any(|(index, camera)| index != first && !camera.variables().translation())
-            || problem.points().iter().any(|point| point.is_fixed())
-            || problem
-                .observed_views()
-                .filter_map(|view| view.sensor())
-                .any(|sensor| {
-                    *problem.sensors()[sensor].body_to_sensor().center() != Point3::origin()
-                }))
+            || problem.points().iter().any(|point| point.is_fixed()))
     {
         return Err(SolveError::Unsupported(
             "fixed-baseline scaling would move fixed state".to_owned(),
@@ -407,5 +736,6 @@ fn fixed_baseline_plan(
         scale,
         native,
         pose_masks,
+        sensor_masks: Vec::new(),
     })
 }

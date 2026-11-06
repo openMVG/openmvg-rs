@@ -49,6 +49,7 @@ fn calibrated_iterative_schur_supports_fixed_blocks_and_priors() {
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         measurements,
         gauge,
         fixed,

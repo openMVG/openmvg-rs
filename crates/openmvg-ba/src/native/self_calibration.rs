@@ -214,6 +214,7 @@ pub(super) fn solve_self_calibrating(
     lowered.hold_intrinsics(held);
     let options = solver_options(problem, config)?;
     let (mut report, mut workspace) = refine_self_calibrating(&mut lowered, config, options)?;
+    let sensor_certificate = super::raise::sensor_certificate(problem, &lowered, &workspace);
     // A free pose no observation sees was held at its input, so nothing determined it: the solve
     // reports it as the calibrated route reports one, rank deficient and named.
     let unobserved_poses = unobserved_free_poses(problem);
@@ -244,6 +245,7 @@ pub(super) fn solve_self_calibrating(
     reported.dedup();
     let solution = raise(problem, &lowered, &report, None, reported)?
         .with_rank_deficient_poses(unobserved_poses);
+    let solution = super::raise::with_sensor_certificate(solution, sensor_certificate);
     let requires_certificate =
         lowered
             .intrinsic_source_order
@@ -434,6 +436,7 @@ fn intrinsic_marginals(
     intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
         &lowered.poses,
         &lowered.points,
+        &lowered.sensors,
         &lowered.intrinsics,
         selected,
         &lowered.camera_to_intrinsic,
@@ -507,6 +510,7 @@ fn refine_self_calibrating(
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut lowered.poses,
         &mut lowered.points,
+        &mut lowered.sensors,
         &mut lowered.intrinsics,
         &lowered.camera_to_intrinsic,
         measurements,
@@ -536,7 +540,8 @@ fn self_calibration_workspace(
         lowered.gauge,
         &lowered.pose_masks,
     )
-    .with_fixed_blocks(lowered.fixed());
+    .with_fixed_blocks(lowered.fixed())
+    .with_free_sensors(&lowered.free_sensors);
     // Under Auto a self-calibrating solve keeps the default PCG tolerance, 1e-2 on `‖r‖/‖b‖`.
     let workspace_options = match config.linear_solver() {
         LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(

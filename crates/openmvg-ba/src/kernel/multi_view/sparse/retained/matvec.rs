@@ -17,12 +17,13 @@ pub(super) enum SchurMatvecWorkspace {
 
 impl SchurMatvecWorkspace {
     /// Build the operator `policy` selects for `observation_count` observations over
-    /// `block_count` blocks and `edge_topology`, with shards balanced on `point_work`.
+    /// `block_count` blocks and `edge_topology`, the pose-to-intrinsic and the sensor edges, with
+    /// shards balanced on `point_work`.
     pub(super) fn try_new(
         policy: RetainedSchurMatvec,
         observation_count: usize,
         block_count: usize,
-        edge_topology: &[PoseIntrinsicEdge],
+        edge_topology: (&[PoseIntrinsicEdge], &[SensorEdge]),
         dimension: usize,
         point_work: &[usize],
     ) -> Result<Self, SparseBundleAdjustmentError> {
@@ -39,7 +40,8 @@ impl SchurMatvecWorkspace {
         match RetainedMatvecPlan::compile(
             policy,
             observation_count,
-            shard_bytes(block_count, edge_topology.len(), dimension),
+            shard_bytes(block_count, edge_topology.0.len(), dimension)
+                .saturating_add(std::mem::size_of_val(edge_topology.1)),
         )? {
             RetainedMatvecPlan::Fused => Ok(Self::Fused),
             RetainedMatvecPlan::Recomputed => {

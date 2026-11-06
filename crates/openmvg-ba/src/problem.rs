@@ -34,7 +34,7 @@ impl PoseVariables {
         rotation: true,
         translation: true,
     };
-    /// Neither the rotation nor the center is optimized: the pose is fixed.
+    /// Neither the rotation nor the center is optimized.
     pub const FIXED: Self = Self {
         rotation: false,
         translation: false,
@@ -83,7 +83,9 @@ impl IntrinsicVariables {
     }
 }
 
-/// One indexed pose block.
+/// One pose block: a world-to-camera pose and the coordinates a solve may change.
+///
+/// For a view seen through a [`BundleSensor`], the pose is the world-to-body pose of the rig.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundlePose {
     pose: WorldToCameraPose,
@@ -116,7 +118,7 @@ impl BundlePose {
 /// A required block whose focal or distortion remains uncertain after the solve, or whose
 /// uncertainty cannot be evaluated, keeps its input values. A waived block moves wherever the
 /// observations take it, and its uncertainty is not evaluated. Either kind keeps its input values
-/// when its refined focal and distortion no longer unproject every pixel of its image. Waive a
+/// when its refined focal and distortion fail to unproject every pixel of its image. Waive a
 /// block only for values that are placeholders, such as a focal length guessed from the image
 /// size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,7 +189,7 @@ impl BundleIntrinsic {
     }
 }
 
-/// One indexed Euclidean landmark block.
+/// One 3D point block, in world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BundlePoint {
     position: Point3<f64>,
@@ -288,9 +290,14 @@ impl BundleView {
 /// The body-to-sensor transform is a [`WorldToCameraPose`] read with the body in place of the
 /// world: its rotation turns body axes into camera axes, and its center is the camera's center in
 /// body coordinates, the lever arm. A view seen through the sensor has the world-to-camera pose
-/// `sensor ∘ pose`. Its [`PoseVariables`] say which part of the mounting a solve may refine.
-/// The native adjuster accepts only [`PoseVariables::FIXED`] for a sensor an observed view is seen
-/// through, and refuses any other choice.
+/// `sensor ∘ pose`.
+///
+/// Its [`PoseVariables`] say which part of the mounting a solve may refine. The native adjuster
+/// refines a whole mounting ([`PoseVariables::FREE`]) or none of it ([`PoseVariables::FIXED`]),
+/// with any linear solver and with self-calibration; it refuses an observed sensor that frees
+/// only its rotation or only its lever arm. [`Gauge`] explains which sensor it holds to fix a
+/// rig's body frame, and [`SolveReport::sensor_covariance`](crate::SolveReport::sensor_covariance)
+/// how well the observations determine each refined mounting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleSensor {
     body_to_sensor: WorldToCameraPose,
@@ -298,8 +305,8 @@ pub struct BundleSensor {
 }
 
 impl BundleSensor {
-    /// A sensor mounted by `body_to_sensor`, whose coordinates `variables` exposes to
-    /// optimization.
+    /// Construct a sensor mounted by `body_to_sensor`, with the mounting coordinates `variables`
+    /// exposes to optimization.
     #[must_use]
     pub const fn new(body_to_sensor: WorldToCameraPose, variables: PoseVariables) -> Self {
         Self {
@@ -314,8 +321,8 @@ impl BundleSensor {
         &self.body_to_sensor
     }
 
-    /// Mounting coordinates exposed to optimization; the native adjuster accepts only
-    /// [`PoseVariables::FIXED`].
+    /// Mounting coordinates exposed to optimization: the native adjuster accepts
+    /// [`PoseVariables::FIXED`] and [`PoseVariables::FREE`].
     #[must_use]
     pub const fn variables(&self) -> PoseVariables {
         self.variables
@@ -326,8 +333,8 @@ impl BundleSensor {
 /// camera is mounted by `body_to_sensor`: rotation `R_s R_b`, center `c_b + R_bᵀ c_s`.
 ///
 /// Each rotation passed the 1e-8 orthonormality check, but their product can fall just outside
-/// it; such a product is brought back onto the rotations. `None` only when the center is not
-/// finite.
+/// it, so a rejected product is renormalized and checked again. `None` only when the center is
+/// not finite.
 fn compose_sensor(
     body_to_sensor: &WorldToCameraPose,
     body: &WorldToCameraPose,
@@ -346,8 +353,7 @@ fn compose_sensor(
 /// One independent pixel measurement of a point in a view.
 ///
 /// Several observations may measure the same point in one view, or in several views of one pose.
-/// Every row contributes separately to the objective and information; measurement identity
-/// belongs to the caller.
+/// Each one adds its own term to the objective: the adjuster does not merge duplicates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BundleObservation {
     view: usize,
@@ -386,19 +392,19 @@ impl BundleObservation {
     }
 }
 
-/// Residual domain used by every observation in one problem.
+/// Residual domain of every observation in a problem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResidualSpace {
     /// Reprojection error: projected point minus measured pixel, in pixels. Longitude is
     /// periodic, so a spherical camera's horizontal offset takes the shorter way around its image.
     Pixels,
-    /// Tangent-plane residual at the measured pixel's bearing whose norm is the angle, in
+    /// Tangent-plane residual at the measured pixel's bearing, whose norm is the angle, in
     /// radians, between that bearing and the direction to the point.
     Angular,
 }
 
-/// A positive robust-loss scale carrying its residual unit.
+/// A positive robust-loss scale and its residual unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ResidualScale {
@@ -428,7 +434,7 @@ impl ResidualScale {
     }
 }
 
-/// Robust objective applied uniformly to one problem's residuals.
+/// Robust loss applied to every residual of a problem.
 ///
 /// [`Huber`](Self::Huber) suits residuals that are noisy but rarely wrong: it keeps every
 /// observation and only caps how hard a large residual pulls, since beyond the scale the pull
@@ -481,7 +487,7 @@ impl RobustLoss {
         }
     }
 
-    /// The kernel loss applying this objective; a Cauchy scale maps to the kernel's `scale / √2`.
+    /// The kernel loss for this objective; a Cauchy scale maps to the kernel's `scale / √2`.
     pub(crate) fn kernel_loss(self) -> Loss {
         match self {
             Self::Squared => Loss::L2,
@@ -495,55 +501,120 @@ impl RobustLoss {
     }
 }
 
-/// Gauge constraint represented by the problem.
+/// Gauge constraint of a problem: what fixes the frame and the scale of the result.
 ///
 /// Moving, rotating or uniformly scaling every pose and point together changes no residual, so
 /// observations alone leave seven directions undetermined: three of position, three of
 /// orientation and one of scale. Fixing them picks one solution out of a family of equally good
-/// ones.
+/// ones. The crate documentation's [choosing the gauge](crate#choosing-the-gauge) table says
+/// which setup to use; this page says what the native adjuster holds and what it refuses.
+/// *Fixed* blocks are the ones your masks keep constant; *held* blocks are free blocks the
+/// native adjuster keeps at their start value to fix the gauge.
 ///
-/// - With [`Gauge::Free`], fixed poses, fixed camera centers and fixed world points fix what
-///   they can, and the native adjuster completes the rest from the starting values: it holds an
-///   anchor pose and, when nothing fixes the scale, the anchor's distance to the free camera
-///   farthest from it. The returned frame and scale then follow the start. Among the poses that
-///   have observations, the anchor is the first fixed pose, else the first that holds its
-///   center, else the first that holds its rotation, else the first one. When no pose holds its
-///   center, or every held center is one point and no pose holds its rotation, the anchor is held
-///   whole, rotation and center. One gap is not completed: held centers that all lie on one line,
-///   with no pose holding its rotation, leave the rotation about that line free, which no mask
-///   can hold, and the solve returns [`SolveError::Unsupported`](crate::SolveError::Unsupported);
-///   hold a rotation, or a center off the line. Observed fixed world points (control points) set
-///   the frame themselves: with fixed intrinsics and no fixed pose, no pose is held; with free
-///   intrinsics, the solve returns `Unsupported` unless an observed pose is fixed. Fixed sensors
-///   are taken to set the scale when one pose is seen by two cameras whose lever arms differ (a
-///   view without a sensor has its camera at the body origin), so no baseline is held. The known
-///   distance between the two cameras reaches the scale only through the observations: points
-///   seen by both cameras, or a body that turns while their lever arms are not parallel. Cameras
-///   that see no common point, on a body that only translates or turns about a point in line
-///   with their lever arms, leave the scale free; the report then reads
-///   [`Observability::RankDeficient`](crate::Observability::RankDeficient), which the audit
-///   rejects. Fix the scale of such a rig by holding one pose and the center of another, or with
-///   control points. The baseline the adjuster holds otherwise runs between body origins: a rig
-///   whose free poses all start at the anchor's body origin, a body turning in place, has none,
-///   and the solve returns `Unsupported`; give its cameras poses of their own.
-/// - [`Gauge::FixedBaseline`] holds pose `first` at its input value, whatever its
-///   [`PoseVariables`] say, and sets the distance between the centers of `first` and `second` to
-///   `distance`, which gives the result a known scale. The two are poses: on a rig, the distance
-///   is between body origins, not camera centers. When something else already sets the scale, a
-///   held camera center away from `first`'s, an observed control point or fixed sensors with
-///   different lever arms on one pose (see [`Gauge::Free`]; they count even where the
-///   observations leave their scale free), and `second`'s center is free, the requested distance
-///   would be a second scale that biases the result, and the solve returns
-///   [`SolveError::Unsupported`](crate::SolveError::Unsupported), even at the starting distance;
-///   use [`Gauge::Free`] there. When `distance` differs from the starting distance, the adjuster
-///   first rescales the whole start; that is unsupported when a pose other than `first` holds its
-///   center, a world point is fixed or an observed view's sensor has a lever arm, since rescaling
-///   would move them, and when the two cameras share one center. Pose `first` does not count: the
-///   gauge holds it anyway. The native adjuster also returns `Unsupported` for a rescale when it
-///   quarantines any point, since it cannot move a point it leaves at its input position. Far
-///   from the world origin, rounding can keep the solved distance from matching `distance`
-///   closely enough, and the solve fails with a numerical error; express the scene near the
-///   origin.
+/// # Free gauge
+///
+/// With [`Gauge::Free`], fixed poses, fixed camera centers and fixed world points fix what they
+/// can, and the native adjuster holds the rest at its starting value, so the returned frame and
+/// scale follow the start:
+///
+/// - It holds an *anchor* pose. Among the poses that have observations, the anchor is the first
+///   fixed pose, else the first that holds its center, else the first that holds its rotation,
+///   else the first one. When no pose holds its center, or every held center is one point and
+///   no pose holds its rotation, the anchor is held whole, rotation and center.
+/// - When nothing fixes the scale, it holds the anchor's distance to the free camera farthest
+///   from it. This baseline runs between body origins: a rig whose free poses all start at the
+///   anchor's body origin, a body turning in place, has none, and the solve returns
+///   [`SolveError::Unsupported`](crate::SolveError::Unsupported); give its cameras poses of their
+///   own.
+/// - Held centers that all lie on one line, with no pose holding its rotation, leave the rotation
+///   about that line free, which no mask can hold: the solve returns `Unsupported`. Hold a
+///   rotation, or a center off the line.
+/// - Observed fixed world points (control points) set the frame themselves: with fixed
+///   intrinsics and no fixed pose, no pose is held; with free intrinsics, the solve returns
+///   `Unsupported` unless an observed pose is fixed.
+///
+/// # Rigs with fixed sensors
+///
+/// Fixed sensors are taken to set the scale when one pose is seen by two cameras whose lever arms
+/// differ (a view without a sensor has its camera at the body origin), so no baseline is held.
+/// That known distance reaches the scale only through the observations: points seen by both
+/// cameras, or a body that turns while their lever arms are not parallel. Cameras that see no
+/// common point, on a body that only translates or turns about a point in line with their lever
+/// arms, leave the scale free; the report then reads
+/// [`Observability::RankDeficient`](crate::Observability::RankDeficient), which the audit
+/// rejects. Fix the scale of such a rig by holding one pose and the center of another, or with
+/// control points.
+///
+/// # Rigs with free sensors
+///
+/// A rig is the set of poses and sensors that observed views link. When its sensors are free,
+/// turning and moving every body of the rig by one rigid motion, and each mounting by the
+/// opposite one, changes no camera, so six more directions stay open per rig. The two common
+/// setups fix them:
+///
+/// - One fixed sensor, or one view seen without a sensor, whose camera is the body. Such a rig
+///   is *referenced*: its poses' holds fix the world as cameras' do, and its free mountings come
+///   back relative to that camera.
+/// - Neither, and no held pose in the rig: the native adjuster holds the rig's lowest-index
+///   observed sensor at its start, the same solve as with that sensor fixed; its other mountings
+///   come back relative to it.
+///
+/// A held pose of a rig whose views all see through free sensors fixes nothing of the world, not
+/// even the scale: it only ties that rig's body frame to a world fixed otherwise, by control
+/// points off one line, the holds of referenced rigs, or a known trajectory (two or more fixed
+/// poses of one rig). The native adjuster settles each such rig so that it holds exactly what is
+/// left:
+///
+/// - A rig with one fixed pose holds nothing more when the world is fixed otherwise.
+/// - When nothing else holds the world, the rig of the first held pose becomes the world's
+///   anchor, as a pose does without sensors: its sensor is held, and that one held pose, made
+///   whole, fixes the world. Another held pose in that rig is refused, since a held sensor would
+///   tie its frame twice.
+/// - A known trajectory holds nothing.
+///
+/// Two more holds leave fewer directions than a held sensor removes, so the native adjuster
+/// refuses them with [`SolveError::Unsupported`](crate::SolveError::Unsupported), which names
+/// the pose; fixing one sensor of the rig resolves either:
+///
+/// - a pose that holds only its rotation or only its center, outside the anchor's rig;
+/// - a fixed pose next to control points that do not fix the world (fewer than three, or all on
+///   one line).
+///
+/// A motion too poor to reveal the mountings, such as bodies that all turn about parallel axes,
+/// reads as [`Observability::RankDeficient`](crate::Observability::RankDeficient) with the
+/// sensors in [`SolveReport::rank_deficient_sensors`](crate::SolveReport::rank_deficient_sensors).
+///
+/// The choice is made on the problem each round solves, after the points it cannot adjust are
+/// held out: a view seen directly whose points all leave does not count as a reference. A
+/// reference is necessary, not sufficient: a view seen directly with two observations fixes only
+/// part of the body frame, and the rank check of the solve's
+/// [certificate](crate#accepting-a-result) reports the rest. A free lever arm is no
+/// known distance: only fixed mountings set the scale, and the baseline the adjuster holds runs
+/// between body origins, which a held mounting places, so mountings compared across solves that
+/// hold different sensors differ by the scale.
+///
+/// # Fixed baseline
+///
+/// [`Gauge::FixedBaseline`] holds pose `first` at its input value, whatever its
+/// [`PoseVariables`] say, and sets the distance between the centers of `first` and `second` to
+/// `distance`, which gives the result a known scale. On a rig the distance is between body
+/// origins, not camera centers. The native adjuster returns
+/// [`SolveError::Unsupported`](crate::SolveError::Unsupported):
+///
+/// - When something else already sets the scale and `second`'s center is free, even at the
+///   starting distance: a held camera center away from `first`'s, an observed control point, or
+///   fixed sensors with different lever arms on one pose (these count even where the
+///   observations leave their scale free). The requested distance would be a second scale that
+///   biases the result; use [`Gauge::Free`] there.
+/// - When `distance` differs from the starting distance, so the adjuster must first rescale the
+///   whole start, and that would move something held: a pose other than `first` that holds its
+///   center, a fixed world point, the lever arm of an observed view's fixed sensor, or a point it
+///   quarantines and so leaves at its input position. The same holds when the two cameras share
+///   one center. The lever arm of a free sensor, refined or held for its rig's body frame, starts
+///   rescaled with the scene.
+///
+/// Far from the world origin, rounding can keep the solved distance from matching `distance`
+/// closely enough, and the solve fails with a numerical error; express the scene near the origin.
 ///
 /// The report's [`Observability`](crate::Observability) describes the camera system once the
 /// gauge is fixed.
@@ -630,33 +701,40 @@ pub struct BundleProblemBuilder {
 }
 
 impl BundleProblemBuilder {
-    /// Residual domain of every observation; [`ResidualSpace::Pixels`] by default.
+    /// Set the residual domain of every observation; [`ResidualSpace::Pixels`] by default.
     pub const fn with_residual_space(mut self, residual_space: ResidualSpace) -> Self {
         self.residual_space = residual_space;
         self
     }
 
-    /// Robust objective; [`RobustLoss::Squared`] by default.
+    /// Set the robust loss; [`RobustLoss::Squared`] by default.
     pub const fn with_robust_loss(mut self, robust_loss: RobustLoss) -> Self {
         self.robust_loss = robust_loss;
         self
     }
 
-    /// Gauge constraint; [`Gauge::Free`] by default.
+    /// Set the gauge constraint; [`Gauge::Free`] by default.
     pub const fn with_gauge(mut self, gauge: Gauge) -> Self {
         self.gauge = gauge;
         self
     }
 
-    /// The sensors views can be seen through ([`BundleView::with_sensor`]); none by default.
+    /// Set the sensors that views can be seen through ([`BundleView::with_sensor`]); none by
+    /// default.
     pub fn with_sensors(mut self, sensors: Vec<BundleSensor>) -> Self {
         self.sensors = sensors;
         self
     }
 
-    /// Validate and take ownership of one complete bundle adjustment problem.
+    /// Check every block, index and setting, and build the problem.
     ///
     /// Every check runs here, so the order of the `with_*` calls does not matter.
+    ///
+    /// # Errors
+    ///
+    /// The [`ProblemError`] of the first failed check: an empty list, an index out of range, a
+    /// robust-loss scale in another unit than the residual space, or an invalid
+    /// [`Gauge::FixedBaseline`].
     pub fn build(self) -> Result<BundleProblem, ProblemError> {
         let Self {
             poses,
@@ -1038,7 +1116,7 @@ impl BundleProblem {
     }
 }
 
-/// Invalid state at the checked bundle adjustment (BA) problem boundary.
+/// Reason a [`BundleProblem`] or one of its blocks is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProblemError {

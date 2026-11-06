@@ -15,12 +15,14 @@ pub(super) fn rejected(terms: usize, relative_residual: Option<f64>) -> SchurAtt
 
 pub(super) type BlockFactor = PackedCameraBlockFactor<POSE_BLOCK_DIMENSION, PACKED_BLOCK_STORAGE>;
 
-/// The retained reduced-system blocks without the point coupling: one block per pose and per
-/// intrinsic group, the pose-to-intrinsic edges, and where each block sits.
+/// The retained reduced-system blocks without the point coupling: one block per pose, per
+/// intrinsic group and per sensor, the pose-to-intrinsic and the sensor edges, and where each
+/// block sits.
 #[derive(Clone, Copy)]
 pub(super) struct ReducedBlocks<'a> {
     pub(super) blocks: &'a [PackedBlock],
     pub(super) edges: &'a [PoseIntrinsicEdge],
+    pub(super) sensor_edges: &'a [SensorEdge],
     pub(super) offsets: &'a [usize],
     pub(super) dimensions: &'a [usize],
 }
@@ -33,8 +35,8 @@ impl ReducedBlocks<'_> {
 
     /// Write the rows of `B input` that belong to the blocks `range` to `output`, whose first
     /// value is coordinate `parameter_start`: each block's product, then the edges that touch the
-    /// range, in edge order. Every coordinate sees the operations of the whole product in the
-    /// same order, so a split into ranges does not change a bit.
+    /// range, in edge order, then the sensor edges. Every coordinate sees the operations of the
+    /// whole product in the same order, so a split into ranges does not change a bit.
     fn apply_range(
         self,
         range: std::ops::Range<usize>,
@@ -53,26 +55,40 @@ impl ReducedBlocks<'_> {
                 dimension,
             );
         }
-        for edge in self.edges {
-            let pose_rows = range.contains(&edge.pose_block);
-            let intrinsic_rows = range.contains(&edge.intrinsic_block);
-            if !(pose_rows || intrinsic_rows) {
+        self.apply_edges(self.edges, range.clone(), parameter_start, input, output);
+        self.apply_edges(self.sensor_edges, range, parameter_start, input, output);
+    }
+
+    /// Add the products of `edges`, both ways, to the rows of `output` that belong to the blocks
+    /// `range`, as in [`Self::apply_range`].
+    fn apply_edges<const COLUMNS: usize, const STORAGE: usize>(
+        self,
+        edges: &[BlockEdge<COLUMNS, STORAGE>],
+        range: std::ops::Range<usize>,
+        parameter_start: usize,
+        input: &[f64],
+        output: &mut [f64],
+    ) {
+        for edge in edges {
+            let row_rows = range.contains(&edge.row_block);
+            let column_rows = range.contains(&edge.column_block);
+            if !(row_rows || column_rows) {
                 continue;
             }
-            let pose_offset = self.offsets[edge.pose_block];
-            let intrinsic_offset = self.offsets[edge.intrinsic_block];
-            let pose_dimension = self.dimensions[edge.pose_block];
-            let intrinsic_dimension = self.dimensions[edge.intrinsic_block];
-            for pose_local in 0..pose_dimension {
-                for intrinsic_local in 0..intrinsic_dimension {
-                    let value = edge.values[pose_local * 3 + intrinsic_local];
-                    if pose_rows {
-                        output[pose_offset - parameter_start + pose_local] +=
-                            value * input[intrinsic_offset + intrinsic_local];
+            let row_offset = self.offsets[edge.row_block];
+            let column_offset = self.offsets[edge.column_block];
+            let row_dimension = self.dimensions[edge.row_block];
+            let column_dimension = self.dimensions[edge.column_block];
+            for row_local in 0..row_dimension {
+                for column_local in 0..column_dimension {
+                    let value = edge.get(row_local, column_local);
+                    if row_rows {
+                        output[row_offset - parameter_start + row_local] +=
+                            value * input[column_offset + column_local];
                     }
-                    if intrinsic_rows {
-                        output[intrinsic_offset - parameter_start + intrinsic_local] +=
-                            value * input[pose_offset + pose_local];
+                    if column_rows {
+                        output[column_offset - parameter_start + column_local] +=
+                            value * input[row_offset + row_local];
                     }
                 }
             }

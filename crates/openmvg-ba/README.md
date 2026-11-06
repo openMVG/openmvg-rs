@@ -9,7 +9,8 @@ observed.
 openmvg-ba = "0.1"
 ```
 
-Two fixed cameras see nine points; refine the points from a start 5 cm off on each axis:
+Two fixed cameras see nine points; refine the points from a start 5 cm off on each axis, and
+check the result:
 
 ```rust
 use nalgebra::{Point3, Rotation3, Vector3};
@@ -22,6 +23,8 @@ use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let camera = Camera::try_pinhole(800.0, 800.0, 320.0, 240.0)?;
+    // A known calibration: `with_fixed(true)` marks it known, and `IntrinsicVariables::FIXED`
+    // below keeps the solve from changing it.
     let intrinsic = CameraIntrinsics::try_new(camera.clone(), 640, 480)?.with_fixed(true);
     let mut poses = Vec::new();
     for x in [0.0, 1.0] {
@@ -52,15 +55,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         observations,
     )
     .build()?;
-    let solution = NativeBundleAdjuster::new().solve(&problem, SolveConfig::default())?;
+    let config = SolveConfig::default();
+    let solution = NativeBundleAdjuster::new().solve(&problem, config)?;
+    solution.audit_for_commit(&problem, &config)?;
     assert!(solution.report().final_rmse() < 1e-6);
     Ok(())
 }
 ```
 
 The [crate documentation](https://docs.rs/openmvg-ba) explains the gauge, the robust losses,
-how the native adjuster solves a problem and which problems it supports, and how to read the
-report before using a result.
+camera rigs, how the native adjuster solves a problem and which problems it supports, and how to
+read the report before using a result.
 
 ## License
 

@@ -1,7 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lowering of the checked [`BundleProblem`] contract to this crate's native BA kernels.
+//! The native bundle adjuster: how a checked [`BundleProblem`] becomes kernel solves.
+//!
+//! [`NativeBundleAdjuster`] carries the method for users; this map is for contributors.
+//! [`solve_with_quarantine`] sets aside the points the input cannot place, then runs rounds.
+//! Each round:
+//!
+//! 1. `gauge` plans what the solve holds: the anchor, the scale gauge, the pose masks and each
+//!    rig's sensor holds.
+//! 2. `lower` moves the problem into the anchor's frame at the requested scale (`world_rebase`),
+//!    puts the anchor camera first, groups the observations by point and builds the calibration
+//!    tables.
+//! 3. The sparse Levenberg-Marquardt kernel solves it: `calibrated` for pixels or bearings with
+//!    fixed intrinsics, `self_calibration` when intrinsic groups are free.
+//! 4. `raise` writes the state back into the problem's frame; fixed blocks and masked components
+//!    keep their input values.
+//! 5. The certificate (`reporting`, and the intrinsic marginals of `self_calibration`) decides
+//!    whether the round stands, or whether the next round holds intrinsic groups or quarantines
+//!    weak points.
+//!
+//! Every round lowers the problem it solves afresh, so a hold or a quarantined point changes the
+//! gauge plan and the tables of the rounds after it.
 
 mod calibrated;
 mod fixed_rotation;
@@ -47,16 +67,10 @@ use self_calibration::solve_self_calibrating;
 /// it honors each pose's rotation and center masks. Fixed world points that cameras observe
 /// (control points) can set the reference frame without a fixed pose. What nothing fixes, it holds
 /// at its starting value, as [`Gauge`](crate::Gauge) explains, so the camera system it reports on
-/// is fully determined: a well-observed scene reports
-/// [`Observability::FullRank`](crate::Observability::FullRank) even with every pose free. A
-/// fixed center or control point closer to the anchor's center than 2⁻²⁰ times the scene depth
-/// (the typical camera-to-point distance) fixes no scale, and a free camera that close cannot
-/// hold the baseline.
-///
-/// The solver *quarantines* the points it cannot place and leaves them at their input
-/// position; the crate documentation's [weak and quarantined points](crate#weak-and-quarantined-points)
-/// section explains which, and [`Solution::quarantined_points`](crate::Solution::quarantined_points)
-/// lists them.
+/// is fully determined: a well-observed scene reports [`Observability::FullRank`] even with every
+/// pose free. A fixed center or control point closer to the anchor's center than 2⁻²⁰ times the
+/// scene depth (the typical camera-to-point distance) fixes no scale, and a free camera that close
+/// cannot hold the baseline.
 ///
 /// [`Gauge::FixedBaseline`](crate::Gauge::FixedBaseline) explains when a requested baseline
 /// distance is unsupported or too imprecise to reach.
@@ -87,15 +101,13 @@ use self_calibration::solve_self_calibrating;
 /// ┌──────────────────────────────────────────────────────────────────────┐
 /// │ Step 3: Certify, hold what fails, and re-solve                       │
 /// └──────────────────────────────────────────────────────────────────────┘
-/// Assess the rank of the camera system, the weak points left, the
-/// stationarity and the self-calibrated intrinsic groups. Hold the groups
-/// certification leaves uncertain or invalid, and solve again from the
-/// input. Otherwise, when weak points remain that the solver cannot eliminate,
-/// the rank falls short or a point vetoed a step, quarantine the weak points
-/// (Solution::weak_points) and warm-start a re-solve without them, for a few
-/// rounds at most; it runs at most eight iterations, or the full budget when
-/// the solve before it could not form or score a trial state, a point veto
-/// for example. Holds last to the end; the report counts every round's work.
+/// Check the rank, the weak points left, the stationarity and each refined
+/// intrinsic block. Hold the blocks that fail certification at their input
+/// values and solve again from the input. Otherwise, if the solve failed
+/// its own checks or rejected a trial state it could not score, quarantine
+/// the weak points and solve again from where it ended (eight iterations,
+/// or the full limit after a rejected trial state; at most six times). A
+/// hold stays for every later round; the report counts every round's work.
 ///   │
 ///   ▼
 /// Output: Solution (refined state, quarantined points) and its SolveReport
@@ -104,28 +116,49 @@ use self_calibration::solve_self_calibrating;
 /// ```
 ///
 /// The solver runs Levenberg-Marquardt with Nielsen's gain-ratio damping: each step solves the
-/// damped normal equations, keeps the step when the objective drops, and adapts the damping from
-/// how well the linear model predicted that drop. A Cauchy loss is not convex, so the solve first
-/// runs a few iterations of plain least squares to bring a far start near its basin. Descent bounds
-/// each loss on its own, and nothing across the switch: from a start already near the Cauchy
-/// minimum, those iterations can raise the Cauchy cost more than the Cauchy iterations win back. A
-/// solve whose end costs more than its input in its loss returns its input, with a status that says
-/// it did not converge. With fixed intrinsics, a weak point that blocks a step, because it vetoes
-/// the step or the step must leave it behind, leaves the objective during the solve; it comes back
-/// for the iterations the limit has left, at least eight, when the final cameras place it, and is
-/// quarantined with the others otherwise. Such a solve keeps its end only when the points still in
-/// its objective fit there no worse than at its input and than just before the first point left in
-/// its final loss stage; otherwise it returns that earlier state, with every point but those that
-/// left during the warm-up, or its input when that state fits worse. The points are eliminated
-/// first, so each step solves the reduced camera system chosen by [`LinearSolver`], with the
-/// deterministic sparse Cholesky factorization or with block-Jacobi preconditioned conjugate
-/// gradients. Each solve, re-solves included, builds its workspace once; the iterations after it do
-/// not allocate.
+/// damped normal equations, keeps the step when the objective drops, and adapts the damping
+/// from how well the linear model predicted that drop. The points are eliminated first, so each
+/// step solves the reduced camera system with the [`LinearSolver`] chosen: the deterministic
+/// sparse Cholesky factorization, or preconditioned conjugate gradients. Each solve, re-solves
+/// included, builds its workspace once; its iterations do not allocate. Step 3 checks the
+/// solve's [certificate](crate#accepting-a-result).
+///
+/// A Cauchy loss is not convex, so a solve from the input first runs the least-squares warm-up
+/// that [`RobustLoss`](crate::RobustLoss) describes; a re-solve after a quarantine continues in
+/// the Cauchy loss where the solve before it ended. Descent bounds each loss on its own, not the
+/// switch between them: from a start already near the Cauchy minimum, the least-squares
+/// iterations can raise the Cauchy cost more than the Cauchy iterations win back. A solve that
+/// ends above its input's cost, in its final loss, returns its input with
+/// [`SolveStatus::MaxIterations`] ([`SolveStatus::Stalled`] when its final loss stage accepted
+/// no step), which [`Solution::audit_for_commit`](crate::Solution::audit_for_commit) refuses.
+///
+/// # Weak and quarantined points
+///
+/// The crate documentation's [weak and quarantined points](crate#weak-and-quarantined-points)
+/// section defines both terms;
+/// [`Solution::quarantined_points`](crate::Solution::quarantined_points) lists the points the
+/// solver quarantines. A point is quarantined:
+///
+/// - before the solve, when the input already cannot place it (Step 1);
+/// - during a pixel solve with fixed intrinsics, when it blocks a step, because it vetoes the
+///   step or the step must leave it behind. It leaves the objective; when the final cameras place
+///   it, it comes back for one more round with the iterations the limit has left, at least eight,
+///   and otherwise it is quarantined. Solves that rescale to a fixed baseline, and
+///   translation-only solves of undistorted perspective cameras whose rank a track subset checks,
+///   keep every point;
+/// - after a solve that failed its own checks or rejected a trial state it could not form or
+///   score ([`StepRejection::Candidate`](crate::StepRejection::Candidate)), as Step 3 describes.
+///
+/// Taking a point out changes the objective, so a solve that took points out keeps its end only
+/// when the points still in the objective fit there no worse than at the input and than right
+/// before the first point left in the final loss stage. Otherwise it returns that earlier state,
+/// with every point back but those that left during the warm-up, or the input when that state
+/// fits worse, and does not report [`SolveStatus::Converged`].
 ///
 /// # Supported problems
 ///
 /// A combination outside this table returns [`SolveError::Unsupported`](crate::SolveError),
-/// and the problem can go to another [`BundleAdjuster`](crate::BundleAdjuster) unchanged.
+/// and the problem can go to another [`BundleAdjuster`] unchanged.
 ///
 /// | Problem | Native support |
 /// |---|---|
@@ -136,7 +169,16 @@ use self_calibration::solve_self_calibrating;
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
 /// | Pose masks | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture, with fixed or refined intrinsics; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
-/// | Rigs with fixed sensors | Views seen through fixed sensors, with pixel residuals through fixed or refined lenses or angular residuals through fixed ones, and any pose masks; a pose seen by two cameras with different lever arms is taken to set the scale, which the observations fix only through points both cameras see or a turning body (else the certificate reports the free scale), and [`Gauge::FixedBaseline`](crate::Gauge::FixedBaseline) is then refused, as is a baseline rescale with a lever arm; a rig whose free poses all start at the anchor's body origin is refused, as are sensors that refine the mounting of an observed view |
+/// | Rigs with fixed sensors | Views seen through fixed sensors, with pixel residuals through fixed or refined lenses or angular residuals through fixed ones, and any pose masks; [`Gauge`](crate::Gauge#rigs-with-fixed-sensors) lists the gauge setups it refuses |
+/// | Rigs with free sensors | Whole mountings refined, with pixel or angular residuals, fixed or refined intrinsics and either linear solver, next to fixed sensors and views seen directly; a sensor that frees only its rotation or only its lever arm is refused, and [`Gauge`](crate::Gauge#rigs-with-free-sensors) explains which sensor is held and which holds are refused |
+///
+/// # References
+///
+/// - B. Triggs, P. F. McLauchlan, R. I. Hartley, A. W. Fitzgibbon. "Bundle Adjustment — A Modern
+///   Synthesis." Vision Algorithms: Theory and Practice, LNCS 1883, Springer, 2000, pp. 298-372.
+///   DOI 10.1007/3-540-44480-7_21.
+/// - H. B. Nielsen. "Damping parameter in Marquardt's method." Technical report IMM-REP-1999-05,
+///   Technical University of Denmark, 1999.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeBundleAdjuster;
 
@@ -232,9 +274,9 @@ impl NativeBundleAdjuster {
 const _: () =
     assert!(NativeBundleAdjuster::AUTO_WORKSPACE_BYTES == SparseWorkspaceMemoryBudget::AUTO_BYTES);
 
-/// The observability probe of a translation-only problem on the sparse path's lowered frame.
-/// It needs a scale coordinate, one camera model per pose and perspective cameras; without them
-/// it lets the solve proceed uncertified.
+/// Probe the observability of a translation-only problem in its lowered frame. The probe needs a
+/// scale coordinate, one camera model per pose and perspective cameras; without them it lets the
+/// solve proceed on its own rank assessment.
 fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, SolveError> {
     let lowered = Lowered::try_calibrated(problem)?;
     if matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
@@ -341,33 +383,29 @@ type SolveRound<'a> = dyn Fn(
     ) -> Result<Round, SolveError>
     + 'a;
 
-/// Solve `problem`, holding out the landmarks and intrinsic groups it cannot adjust.
+/// Solve `problem`, holding out the points and intrinsic groups it cannot adjust.
 ///
 /// Free points seen fewer than twice, on a camera center, or without parallax are removed before
-/// the solve; when that leaves no point, the solve returns [`SolveError::Unsupported`]. Then rounds
-/// of solve and certificate run, each adding to the holds what its certificate rejects; a hold
-/// lasts to the end. The weak points a certified round's solve took out of its objective are held
-/// out first, from that round on:
+/// the first round; when that leaves no point, return [`SolveError::Unsupported`]. Each round then
+/// solves and certifies, and adds what its certificate rejects to the holds, which last to the
+/// end. The points a certified round's solve took out of its objective are held out from that
+/// round on. Then:
 ///
 /// - free intrinsic groups left uncertain or invalid are held, and the next round solves the same
-///   points with the full iteration budget from the input, so that every held group keeps its
-///   input values and the other blocks do not keep what its drift along its weak direction
-///   absorbed;
-/// - otherwise, when the solution fails its own certificate (points the solver cannot
-///   eliminate, a rank shortfall or a degenerate status) or the round could not form or score a
-///   trial state (a vetoing point its solve took out counts), the weak points it keeps
-///   ([`Solution::weak_points`]) are held out, and
-///   the next round starts from that solution without them, with
-///   [`quarantine::RESOLVE_ITERATIONS`] iterations, or the full budget when the round could not
-///   form or score a trial state and may have stalled on it. At most [`quarantine::MAX_RESOLVES`]
-///   such rounds run.
+///   points from the input with the full budget, so that every held group keeps its input values
+///   and the other blocks do not keep what its drift along its weak direction absorbed;
+/// - otherwise, when the solution fails its own certificate ([`needs_resolve`]) or the round
+///   rejected a trial state it could not form or score (a vetoing point its solve took out
+///   counts), its weak points ([`Solution::weak_points`]) are held out and the next round starts
+///   from that solution without them, with [`quarantine::RESOLVE_ITERATIONS`] iterations, or the
+///   full budget after a rejected trial state, on which the solve may have stalled. At most
+///   [`quarantine::MAX_RESOLVES`] such rounds run.
 ///
-/// The first round that adds no hold ends the loop, so for G free groups at most G +
-/// [`quarantine::MAX_RESOLVES`] + 1 rounds run. A failed round returns the last certified
-/// solution, or its error when no round was certified. Held-out points retain their input
-/// positions and explicit identities in [`Solution::quarantined_points`]. Initial and final
-/// metrics both use the final retained observations; rank and stationarity certify that same
-/// system.
+/// The first round that adds no hold ends the loop, so for G free groups at most
+/// G + [`quarantine::MAX_RESOLVES`] + 1 rounds run. A round that fails returns the last certified
+/// solution, or its error when no round was certified. Held-out points keep their input positions
+/// and are listed in [`Solution::quarantined_points`]. The initial and final metrics both cover the
+/// observations retained at the end, the system that rank and stationarity certify.
 fn solve_with_quarantine(
     problem: &BundleProblem,
     config: SolveConfig,
@@ -561,19 +599,21 @@ fn needs_resolve(solution: &Solution) -> bool {
         || matches!(solution.report().status(), SolveStatus::Degenerate)
 }
 
-/// Refuse an observed view seen through a sensor that refines its mounting: the native adjuster
-/// holds every mounting fixed. A sensor no observation sees through enters no residual and is
-/// returned unchanged.
+/// Refuse an observed sensor that refines only its rotation or only its lever arm: the native
+/// adjuster refines a sensor's whole mounting or none of it. Each round's gauge plan then refuses
+/// the rigs whose body frame it cannot hold exactly ([`gauge::calibrated_gauge_plan`]). A sensor
+/// no observed view sees through enters no residual and is returned unchanged.
 fn validate_sensors(problem: &BundleProblem) -> Result<(), SolveError> {
-    if problem
-        .observed_views()
-        .filter_map(|view| view.sensor())
-        .any(|sensor| !problem.sensors()[sensor].variables().is_fixed())
-    {
-        return Err(SolveError::Unsupported(
-            "native BA holds every sensor fixed: an observed view's sensor refines its mounting"
-                .to_owned(),
-        ));
+    let unsupported = |message: &str| Err(SolveError::Unsupported(message.to_owned()));
+    let observed_sensors = || problem.observed_views().filter_map(|view| view.sensor());
+    if observed_sensors().any(|sensor| {
+        let variables = problem.sensors()[sensor].variables();
+        variables.rotation() != variables.translation()
+    }) {
+        return unsupported(
+            "native BA refines a sensor's whole mounting or none of it: free both its rotation \
+             and its lever arm, or fix both",
+        );
     }
     Ok(())
 }
@@ -644,7 +684,8 @@ fn solve_calibrated(
             lowered.gauge,
             &lowered.pose_masks,
         )
-        .with_fixed_blocks(fixed),
+        .with_fixed_blocks(fixed)
+        .with_free_sensors(&lowered.free_sensors),
         workspace_options(config),
     )
     .map_err(map_native_error)?
@@ -675,6 +716,7 @@ fn solve_calibrated(
     let report = refine_ba_multi_view_sparse_with_factors(
         &mut lowered.poses,
         &mut lowered.points,
+        &mut lowered.sensors,
         measurements,
         lowered.gauge,
         fixed,
@@ -686,14 +728,10 @@ fn solve_calibrated(
     .map_err(map_native_error)?;
     // The workspace is the largest storage of the solve: release it before the solution and the
     // restricted problem are built, keeping only what they read from it.
-    let mut rank_deficient_poses: Vec<usize> = workspace
-        .rank_deficient_cameras()
-        .iter()
-        .filter_map(|&camera| lowered.camera_source_order.get(camera).copied())
-        .collect();
-    rank_deficient_poses.sort_unstable();
+    let rank_deficient_poses = raise::rank_deficient_poses(&lowered, &workspace);
     let deactivated_points = workspace.deactivated_points().to_vec();
     let vetoed = workspace.deactivated_a_vetoing_point();
+    let sensor_certificate = raise::sensor_certificate(problem, &lowered, &workspace);
     drop(workspace);
     let observability = if probes_observability {
         Some(probe_lowered(problem, &lowered)?)
@@ -708,6 +746,7 @@ fn solve_calibrated(
         unobserved_free_intrinsics(problem),
     )?
     .with_rank_deficient_poses(rank_deficient_poses);
+    let solution = raise::with_sensor_certificate(solution, sensor_certificate);
     let (solution, deactivated) = without_deactivated(problem, solution, &deactivated_points)?;
     let solved = deactivated
         .as_ref()
@@ -727,6 +766,8 @@ fn has_wide_angle_camera(cameras: &[Camera]) -> bool {
         .any(|camera| matches!(camera, Camera::Fisheye(_) | Camera::Spherical(_)))
 }
 
+/// Whether an observed view sees through a free intrinsic block, which makes the solve
+/// self-calibrating.
 pub(super) fn has_free_intrinsics(problem: &BundleProblem) -> bool {
     problem.observed_views().any(|view| {
         !problem.intrinsics()[view.intrinsic()]

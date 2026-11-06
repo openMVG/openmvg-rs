@@ -39,8 +39,8 @@
 //!
 //! The method, the damping rule and the residual models are those of the
 //! [multi-view kernel](super); this module holds the sparse implementation. Eliminating every point
-//! block `Vᵢ` (3×3) leaves the reduced camera system `S`, one block per camera pose and
-//! intrinsic group, coupled wherever a point sees two of them. `S` is small next to the
+//! block `Vᵢ` (3×3) leaves the reduced camera system `S`, one block per camera pose, intrinsic
+//! group and free sensor, coupled wherever a point sees two of them. `S` is small next to the
 //! full system and as sparse as the covisibility of the cameras, so it is factored, or applied,
 //! once per iteration; the points come back by back-substitution.
 //!
@@ -78,8 +78,8 @@
 //! # Point deactivation
 //!
 //! A point whose block is nearly singular can veto every camera step (its conditional step is
-//! inadmissible) or hold it back. With point deactivation, which the native adjuster enables,
-//! such a point leaves the objective instead of raising the damping, and the caller reads it from
+//! inadmissible) or hold it back. With [`SparseWorkspace::with_point_deactivation`], such a
+//! point leaves the objective instead of raising the damping, and the caller reads it from
 //! [`SparseWorkspace::deactivated_points`] to quarantine it (`deactivation`).
 
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::unwrap_used))]

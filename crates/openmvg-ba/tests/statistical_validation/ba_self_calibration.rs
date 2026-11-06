@@ -200,6 +200,7 @@ fn self_calibration_covariance_coverage_200_trials() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut cameras,
             &camera_to_group,
             measurements,

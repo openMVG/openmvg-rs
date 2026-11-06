@@ -10,9 +10,14 @@
 //! farther of the point's farthest camera and the [`scene_length`], so a cluster of cameras and
 //! points that collapses onto itself is caught even though its cameras stay at similar distances.
 //!
-//! Like a point behind the camera, such a point is an invalid evaluation. The Levenberg-Marquardt
-//! candidate keeps such a point at its previous position, and rejects the step only when the
-//! camera step collapses a camera onto that position; [`candidate_rule`] is that rule.
+//! [`TrackGeometry::is_degenerate`] is the geometric screen of the points the native adjuster
+//! quarantines, which needs no linearization. Inside a solve, where the point's block is at hand,
+//! the test is the block's conditioning
+//! ([`point_block_eigenvalue_ratio`](crate::kernel::point_block_eigenvalue_ratio)), which these
+//! distance and parallax conditions only bound, and the collapse onto a camera against the scene.
+//! The Levenberg-Marquardt candidate keeps a point whose step fails them at its previous position,
+//! and rejects the step only when the camera step collapses a camera onto that position;
+//! [`candidate_rule`] is that rule.
 
 /// Smallest admissible ratio of the nearest to the farthest observing camera distance.
 ///
@@ -23,6 +28,14 @@ pub(crate) const MIN_NEAR_FAR_RATIO: f64 = 1e-4;
 /// Smallest admissible sine of the angle between two observing rays of a point: about `1e-3`
 /// degrees, far below the parallax that any triangulation stage admits.
 pub(crate) const MIN_PARALLAX_SINE: f64 = 1.7e-5;
+
+/// Smallest eigenvalue ratio of a free point's block
+/// ([`point_block_eigenvalue_ratio`](crate::kernel::point_block_eigenvalue_ratio)) at which a
+/// candidate step may leave the point: the ratio of a point seen by two cameras at equal
+/// distances along rays `θ` apart, `(1 - cos θ) / 2 ≈ sin²θ / 4`, at the parallax
+/// [`MIN_PARALLAX_SINE`]. Below the weak-point bound, so a point that no step can move is weak.
+#[cfg(feature = "faer")]
+pub(crate) const MIN_CANDIDATE_EIGENVALUE_RATIO: f64 = 0.25 * MIN_PARALLAX_SINE * MIN_PARALLAX_SINE;
 
 /// Return the scene length that a camera must not collapse onto: the geometric mean of the
 /// camera-to-point distances of every observation, from their squares.
@@ -125,24 +138,29 @@ impl TrackGeometry {
 
 /// Which test, beyond a valid projection by every observing camera, admits a point evaluation.
 #[cfg(feature = "faer")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
     /// A valid projection alone.
     Projection,
     /// No observing camera on the point, against the scene length.
     Collapse,
-    /// Neither collapsed nor without parallax: [`TrackGeometry::is_degenerate`].
-    Geometry,
+    /// Not collapsed, and its block's eigenvalue ratio above [`MIN_CANDIDATE_EIGENVALUE_RATIO`].
+    Conditioned,
 }
 
 #[cfg(feature = "faer")]
 impl Admission {
-    /// Whether the observing cameras collected in `geometry` admit the point.
-    pub(crate) fn admits(self, geometry: &TrackGeometry) -> bool {
+    /// Whether the observing cameras collected in `geometry` admit the point, whose block is
+    /// `information`; only [`Self::Conditioned`] reads it.
+    pub(crate) fn admits(self, geometry: &TrackGeometry, information: &[[f64; 3]; 3]) -> bool {
         match self {
             Self::Projection => true,
             Self::Collapse => !geometry.is_collapsed(),
-            Self::Geometry => !geometry.is_degenerate(),
+            Self::Conditioned => {
+                !geometry.is_collapsed()
+                    && crate::kernel::point_block_eigenvalue_ratio(information)
+                        > MIN_CANDIDATE_EIGENVALUE_RATIO
+            }
         }
     }
 }
@@ -164,8 +182,9 @@ pub(crate) enum PointCandidate {
     Held(f64),
 }
 
-/// The candidate rule for one point: it moves to its stepped position unless that position is
-/// degenerate at the candidate cameras, and otherwise keeps its previous position, which the
+/// The candidate rule for one point: it moves to its stepped position unless the candidate
+/// cameras collapse onto that position or leave its block below
+/// [`MIN_CANDIDATE_EIGENVALUE_RATIO`] there, and otherwise keeps its previous position, which the
 /// candidate cameras must not collapse onto. A previous position the current cameras already
 /// collapse onto, or do not project, needs only a valid projection. `None` rejects the step.
 ///
@@ -177,7 +196,7 @@ pub(crate) fn candidate_rule(
     mut cost: impl FnMut(Iterate, Iterate, Admission) -> Option<f64>,
 ) -> Option<PointCandidate> {
     use Iterate::{Candidate, Current};
-    if let Some(moved) = cost(Candidate, Candidate, Admission::Geometry) {
+    if let Some(moved) = cost(Candidate, Candidate, Admission::Conditioned) {
         return Some(PointCandidate::Moved(moved));
     }
     let held = match cost(Candidate, Current, Admission::Collapse) {

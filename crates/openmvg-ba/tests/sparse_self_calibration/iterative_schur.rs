@@ -25,6 +25,7 @@ fn self_calibrating_iterative_initial_damping_override_is_reported() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,
@@ -108,6 +109,7 @@ fn iterative_self_calibration_is_bitwise_stable_across_thread_counts() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut cameras,
             &camera_to_group,
             measurements,
@@ -193,6 +195,7 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     let recomputed = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut recomputed_poses,
         &mut recomputed_points,
+        &mut [],
         &mut recomputed_cameras,
         &PER_VIEW,
         measurements,
@@ -227,6 +230,7 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,
@@ -286,6 +290,7 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     let guarded = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,
@@ -392,6 +397,7 @@ fn self_calibration_f32_cross_rows_halve_storage_and_preserve_the_solve() {
     let f64_report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut f64_poses,
         &mut f64_points,
+        &mut [],
         &mut f64_cameras,
         &PER_VIEW,
         measurements,
@@ -406,6 +412,7 @@ fn self_calibration_f32_cross_rows_halve_storage_and_preserve_the_solve() {
     let f32_report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut f32_poses,
         &mut f32_points,
+        &mut [],
         &mut f32_cameras,
         &PER_VIEW,
         measurements,
@@ -455,6 +462,7 @@ fn retained_self_calibration_confirms_cost_convergence_without_direct_fallback()
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
         &PER_VIEW,
         measurements,

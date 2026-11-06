@@ -31,6 +31,9 @@ pub(in crate::kernel::multi_view::sparse) struct SparseProblemSignature {
     explicit_pose_masks: bool,
     model_identity: Option<crate::kernel::multi_view::model::ObservationModelIdentity>,
     fixed_points: Vec<bool>,
+    /// The sensor of each view, and whether each sensor is free; empty without sensors.
+    view_sensors: Vec<usize>,
+    free_sensors: Vec<bool>,
 }
 
 impl SparseProblemSignature {
@@ -64,7 +67,34 @@ impl SparseProblemSignature {
             pose_masks: anchored_pose_masks(camera_count, pose_variables, fixed.camera_poses),
             explicit_pose_masks: false,
             model_identity: None,
+            view_sensors: Vec::new(),
+            free_sensors: Vec::new(),
         })
+    }
+
+    /// The same signature with views seen through the sensors `view_sensors` names, the ones
+    /// `free_sensors` marks free.
+    pub(in crate::kernel::multi_view::sparse) fn with_sensors(
+        mut self,
+        view_sensors: &[usize],
+        free_sensors: &[bool],
+    ) -> Self {
+        self.view_sensors = view_sensors.to_vec();
+        self.free_sensors = free_sensors.to_vec();
+        self
+    }
+
+    /// Whether views are seen through the sensors of `view_sensors`, as this signature's.
+    pub(in crate::kernel::multi_view::sparse) fn sensors_match(
+        &self,
+        view_sensors: &[usize],
+    ) -> bool {
+        self.view_sensors == view_sensors
+    }
+
+    /// Whether each sensor is free; empty without free sensors.
+    pub(in crate::kernel::multi_view::sparse) fn free_sensors(&self) -> &[bool] {
+        &self.free_sensors
     }
 
     pub(in crate::kernel::multi_view::sparse) fn with_pose_masks(
@@ -324,8 +354,10 @@ pub(in crate::kernel::multi_view::sparse) enum RowGroups<'a> {
 pub(in crate::kernel::multi_view::sparse) struct ReducedLayout {
     camera_offsets: Vec<usize>,
     camera_dimensions: Vec<usize>,
-    intrinsic_offsets: Vec<usize>,
-    intrinsic_dimensions: Vec<usize>,
+    /// The global blocks: the intrinsic groups, then the sensors.
+    global_offsets: Vec<usize>,
+    global_dimensions: Vec<usize>,
+    group_count: usize,
     dimension: usize,
 }
 
@@ -333,19 +365,23 @@ impl ReducedLayout {
     /// The reduced system's coordinates: each camera's free pose coordinates in `masks` order,
     /// three for a free rotation and three for a free translation, two on the baseline sphere for
     /// the gauge camera's, then the free leading parameters of each of the
-    /// `intrinsic_group_count` intrinsic groups.
+    /// `intrinsic_group_count` intrinsic groups, then the rotation and the translation of each
+    /// sensor `free_sensors` marks.
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         masks: &[crate::PoseVariables],
         gauge: ScaleGauge,
         intrinsic_group_count: usize,
         fixed: FixedVariableBlocks<'_>,
+        free_sensors: &[bool],
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
         let camera_count = masks.len();
+        let global_count = intrinsic_group_count + free_sensors.len();
         let mut layout = Self {
             camera_offsets: vec![0; camera_count],
             camera_dimensions: vec![0; camera_count],
-            intrinsic_offsets: vec![0; intrinsic_group_count],
-            intrinsic_dimensions: vec![0; intrinsic_group_count],
+            global_offsets: vec![0; global_count],
+            global_dimensions: vec![0; global_count],
+            group_count: intrinsic_group_count,
             dimension: 0,
         };
         for (camera, &mask) in masks.iter().enumerate() {
@@ -361,10 +397,12 @@ impl ReducedLayout {
                 .checked_add(dimension)
                 .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
         }
-        for group in 0..intrinsic_group_count {
-            let dimension = fixed.intrinsic_dimension(group);
-            layout.intrinsic_offsets[group] = layout.dimension;
-            layout.intrinsic_dimensions[group] = dimension;
+        let global_dimensions = (0..intrinsic_group_count)
+            .map(|group| fixed.intrinsic_dimension(group))
+            .chain(free_sensors.iter().map(|&free| 6 * usize::from(free)));
+        for (global, dimension) in global_dimensions.enumerate() {
+            layout.global_offsets[global] = layout.dimension;
+            layout.global_dimensions[global] = dimension;
             layout.dimension = layout
                 .dimension
                 .checked_add(dimension)
@@ -378,7 +416,7 @@ impl ReducedLayout {
     }
 
     /// The reduced system's blocks: one pose block per camera, with the pose chart `signature`
-    /// gives it, then the intrinsic-group blocks.
+    /// gives it, then the intrinsic-group blocks and the sensor blocks.
     pub(in crate::kernel::multi_view::sparse) fn variable_layout<'a>(
         &'a self,
         signature: &'a SparseProblemSignature,
@@ -386,8 +424,10 @@ impl ReducedLayout {
         VariableLayout {
             offsets: &self.camera_offsets,
             pose_dimensions: &self.camera_dimensions,
-            intrinsic_offsets: &self.intrinsic_offsets,
-            intrinsic_dimensions: &self.intrinsic_dimensions,
+            intrinsic_offsets: self.intrinsic_offsets(),
+            intrinsic_dimensions: self.intrinsic_dimensions(),
+            sensor_offsets: self.sensor_offsets(),
+            sensor_dimensions: self.sensor_dimensions(),
             pose_masks: signature.pose_masks(),
             pose_variables: signature.pose_variables(),
         }
@@ -402,11 +442,46 @@ impl ReducedLayout {
     }
 
     pub(in crate::kernel::multi_view::sparse) fn intrinsic_offsets(&self) -> &[usize] {
-        &self.intrinsic_offsets
+        &self.global_offsets[..self.group_count]
     }
 
     pub(in crate::kernel::multi_view::sparse) fn intrinsic_dimensions(&self) -> &[usize] {
-        &self.intrinsic_dimensions
+        &self.global_dimensions[..self.group_count]
+    }
+
+    pub(in crate::kernel::multi_view::sparse) fn sensor_offsets(&self) -> &[usize] {
+        &self.global_offsets[self.group_count..]
+    }
+
+    pub(in crate::kernel::multi_view::sparse) fn sensor_dimensions(&self) -> &[usize] {
+        &self.global_dimensions[self.group_count..]
+    }
+
+    /// The global blocks' first coordinates: the intrinsic groups', then the sensors'.
+    pub(in crate::kernel::multi_view::sparse) fn global_offsets(&self) -> &[usize] {
+        &self.global_offsets
+    }
+
+    /// The global blocks' coordinate counts, in [`Self::global_offsets`] order.
+    pub(in crate::kernel::multi_view::sparse) fn global_dimensions(&self) -> &[usize] {
+        &self.global_dimensions
+    }
+
+    /// Each block's first coordinate, in block order: the cameras, then the global blocks.
+    pub(in crate::kernel::multi_view::sparse) fn block_offsets(&self) -> Vec<usize> {
+        [&self.camera_offsets[..], &self.global_offsets].concat()
+    }
+
+    /// Each block's coordinate count, in [`Self::block_offsets`] order.
+    pub(in crate::kernel::multi_view::sparse) fn block_dimensions(&self) -> Vec<usize> {
+        [&self.camera_dimensions[..], &self.global_dimensions].concat()
+    }
+
+    /// Whether some sensor has free coordinates.
+    pub(in crate::kernel::multi_view::sparse) fn has_free_sensors(&self) -> bool {
+        self.sensor_dimensions()
+            .iter()
+            .any(|&dimension| dimension > 0)
     }
 }
 

@@ -764,6 +764,129 @@ fn main() {
     });
     #[cfg(feature = "faer")]
     let mut grouped_fallback_steps = [0; 5];
+    // A rig: each pose seen directly, through the fixed identity sensor 0, and through sensor 1,
+    // free, which starts off its mounting; each point seen by the six views.
+    #[cfg(feature = "faer")]
+    let rig_view_poses = [0, 1, 2, 0, 1, 2];
+    #[cfg(feature = "faer")]
+    let rig_view_sensors = [0, 0, 0, 1, 1, 1];
+    #[cfg(feature = "faer")]
+    let rig_mount = RelativePose::new(manifold::exp_so3(&[0.01, 0.02, -0.01]), [-0.2, 0.01, 0.0]);
+    #[cfg(feature = "faer")]
+    let rig_observations: [PixelObservation; 48] = std::array::from_fn(|observation| {
+        let (point, view) = (observation / 6, observation % 6);
+        let apply = |pose: &RelativePose, point: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|row| {
+                (0..3)
+                    .map(|column| pose.rotation[row][column] * point[column])
+                    .sum::<f64>()
+                    + pose.translation[row]
+            })
+        };
+        let body = apply(
+            &multi_truth_poses[rig_view_poses[view]],
+            ba_truth_points[point],
+        );
+        let seen = if rig_view_sensors[view] == 1 {
+            apply(&rig_mount, body)
+        } else {
+            body
+        };
+        PixelObservation::new(view, project(seen))
+    });
+    #[cfg(feature = "faer")]
+    let rig_offsets: [usize; 9] = std::array::from_fn(|point| point * 6);
+    #[cfg(feature = "faer")]
+    let rig_cameras: [Camera; 6] =
+        std::array::from_fn(|_| Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap());
+    #[cfg(feature = "faer")]
+    let rig_measurements = MultiViewMeasurements::FixedPerspectiveViews {
+        observations: &rig_observations,
+        point_offsets: &rig_offsets,
+        cameras: &rig_cameras,
+        view_poses: &rig_view_poses,
+        view_sensors: &rig_view_sensors,
+    };
+    #[cfg(feature = "faer")]
+    let rig_start = [
+        identity_pose,
+        RelativePose::new(
+            manifold::mat_mul(
+                &manifold::exp_so3(&[0.004, -0.003, 0.002]),
+                &rig_mount.rotation,
+            ),
+            [-0.19, 0.012, 0.004],
+        ),
+    ];
+    #[cfg(feature = "faer")]
+    let mut rig_workspaces = [
+        SparseWorkspaceOptions::default(),
+        #[cfg(feature = "parallel")]
+        SparseWorkspaceOptions::direct_parallel(2),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new().with_matvec(RetainedSchurMatvec::Recomputed),
+        ),
+        #[cfg(feature = "parallel")]
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 }),
+        ),
+    ]
+    .map(|options| {
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(
+                3,
+                rig_measurements,
+                ScaleGauge::FixedBaseline { camera: 1 },
+            )
+            .with_free_sensors(&[false, true]),
+            options,
+        )
+        .unwrap();
+        workspace.try_reserve_direct_storage().unwrap();
+        workspace
+    });
+    // In-solve point deactivation keeps copies of the solve state, sensors included.
+    #[cfg(feature = "faer")]
+    let mut rig_deactivating = SparseWorkspace::try_new(
+        SparseTopology::calibrated(3, rig_measurements, ScaleGauge::FixedBaseline { camera: 1 })
+            .with_free_sensors(&[false, true]),
+        SparseWorkspaceOptions::default(),
+    )
+    .unwrap()
+    .with_point_deactivation();
+    // The rig self-calibrating one lens, which every view shares, through the free sensor.
+    #[cfg(feature = "faer")]
+    let rig_centered = rig_observations.map(|observation| {
+        let [x, y] = observation.point;
+        PixelObservation::new(observation.camera, [x - 320.0, y - 240.0])
+    });
+    #[cfg(feature = "faer")]
+    let rig_self_measurements = SelfCalibratingMeasurements::new(&rig_centered, &rig_offsets)
+        .with_view_poses(&rig_view_poses)
+        .with_view_sensors(&rig_view_sensors);
+    #[cfg(feature = "faer")]
+    let mut rig_self_workspaces = [
+        SparseWorkspaceOptions::default(),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+    ]
+    .map(|options| {
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::grouped(
+                3,
+                1,
+                &[0; 6],
+                rig_self_measurements,
+                ScaleGauge::FixedBaseline { camera: 1 },
+            )
+            .with_free_sensors(&[false, true]),
+            options,
+        )
+        .unwrap();
+        workspace.try_reserve_direct_storage().unwrap();
+        workspace
+    });
     // Each sparse solve runs on its workspace's pool, so the pool's job queue takes one job per
     // solve, far fewer than the 63 its first block holds, and allocates nothing.
     ALLOCATIONS.store(0, Ordering::SeqCst);
@@ -809,6 +932,7 @@ fn main() {
     let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
         &mut factor_poses,
         &mut factor_points,
+        &mut [],
         factor_problem.measurements(),
         factor_problem.gauge(),
         factor_fixed,
@@ -942,6 +1066,7 @@ fn main() {
     let _ = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut sparse_self_poses,
         &mut sparse_self_points,
+        &mut [],
         &mut sparse_self_cameras,
         &[0, 1, 2],
         SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
@@ -957,6 +1082,7 @@ fn main() {
     let _ = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut parallel_direct_self_poses,
         &mut parallel_direct_self_points,
+        &mut [],
         &mut parallel_direct_self_cameras,
         &[0, 1, 2],
         SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
@@ -972,6 +1098,7 @@ fn main() {
     let _ = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut retained_self_poses,
         &mut retained_self_points,
+        &mut [],
         &mut retained_self_cameras,
         &[0, 1, 2],
         SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
@@ -987,6 +1114,7 @@ fn main() {
     let _ = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut recomputed_self_poses,
         &mut recomputed_self_points,
+        &mut [],
         &mut recomputed_self_cameras,
         &[0, 1, 2],
         SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
@@ -1007,6 +1135,7 @@ fn main() {
                 openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
                     &mut poses,
                     &mut points,
+                    &mut [],
                     *measurements,
                     gauge,
                     native_fixed,
@@ -1025,6 +1154,7 @@ fn main() {
             *fallback_steps = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 &mut groups,
                 &[0, 0, 1],
                 SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
@@ -1038,12 +1168,53 @@ fn main() {
             .unwrap()
             .direct_fallback_steps;
         }
+        for workspace in rig_workspaces.iter_mut().chain([&mut rig_deactivating]) {
+            let (mut poses, mut points, mut sensors) = (multi_poses, multi_points, rig_start);
+            let report =
+                openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
+                    &mut poses,
+                    &mut points,
+                    &mut sensors,
+                    rig_measurements,
+                    gauge,
+                    FixedVariableBlocks::NONE,
+                    BundleAdjustmentPriors::NONE,
+                    workspace,
+                    Options::l2(2),
+                    NoiseModel::Unit,
+                )
+                .unwrap();
+            assert!(report.accepted_step_count > 0);
+            assert_ne!(sensors[1].translation, rig_start[1].translation);
+        }
+        for workspace in &mut rig_self_workspaces {
+            let (mut poses, mut points, mut sensors) = (multi_poses, multi_points, rig_start);
+            let mut lenses = [RadialCamera::new(505.0, 0.0, 0.0)];
+            let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut poses,
+                &mut points,
+                &mut sensors,
+                &mut lenses,
+                &[0; 6],
+                rig_self_measurements,
+                gauge,
+                FixedVariableBlocks::NONE,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+            .unwrap();
+            assert!(report.accepted_step_count > 0);
+            assert_ne!(sensors[1].translation, rig_start[1].translation);
+        }
         for workspace in &mut mixed_grouped {
             let (mut poses, mut points, cameras) = native_start;
             let mut groups = [cameras[0], cameras[2]];
             let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 &mut groups,
                 &[0, 0, 1],
                 mixed_measurements,

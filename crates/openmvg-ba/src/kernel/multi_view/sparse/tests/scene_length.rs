@@ -153,6 +153,7 @@ fn one_far_point_does_not_hold_the_others_in_self_calibration() {
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut groups,
             &camera_to_group,
             measurements,

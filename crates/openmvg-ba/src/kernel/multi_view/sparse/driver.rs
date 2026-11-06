@@ -49,13 +49,13 @@ use super::candidate::{
     visit_vetoing_points,
 };
 use super::deactivation::{Returned, SolveState, StateView, objective};
-use super::direct::certify_camera_rank;
+use super::direct::{certify_camera_rank, sensor_marginals};
 use super::prediction::model_reduction;
 use super::retained::RecomputedSchurContext;
 use super::stop::{StopTolerances, TrialStep, cost_floor, relative_step};
-use super::workspace::{SparseWorkspace, SparseWorkspaceCore};
+use super::workspace::{RigBuffers, SparseWorkspace, SparseWorkspaceCore};
 use crate::kernel::RelativePose;
-use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::model::{ObservationModel, SensorState};
 use crate::kernel::multi_view::schur::{self, GaugeState};
 use crate::kernel::multi_view::self_calibration::{
     RadialCamera, SelfCalibratingMeasurements, radial_model,
@@ -153,6 +153,17 @@ pub(super) struct BundleState<'a> {
     pub(super) points: &'a mut [[f64; 3]],
     /// The radial lens groups of a self-calibrating solve; empty for calibrated cameras.
     pub(super) lenses: &'a mut [RadialCamera],
+    /// The body-to-sensor transforms the views are seen through; empty without sensors.
+    pub(super) sensors: &'a mut [RelativePose],
+}
+
+/// `model` at the sensor state `state`, or as it is without sensors.
+fn at_sensors<'b>(model: ObservationModel<'b>, state: &'b SensorState<'b>) -> ObservationModel<'b> {
+    if model.has_sensors() {
+        model.with_sensors(state)
+    } else {
+        model
+    }
 }
 
 /// What a solve minimizes: the measurements, the gauge, the fixed blocks, the priors and the
@@ -180,14 +191,22 @@ pub(super) fn refine(
     workspace: &mut SparseWorkspace,
     options: Options,
 ) -> Result<SparseBundleAdjustmentReport, SparseBundleAdjustmentError> {
-    workspace.install(|workspace| refine_in_place(state, problem, workspace, options))
+    workspace.install(|workspace| {
+        // The view poses of a rig leave the workspace for the solve, so the models of the current
+        // and the candidate state can borrow them while the solve uses the workspace.
+        let mut rig = workspace.rig.take();
+        let report = refine_in_place(state, problem, workspace, rig.as_mut(), options);
+        workspace.rig = rig;
+        report
+    })
 }
 
-/// [`refine`] on the calling thread.
+/// [`refine`] on the calling thread, with the view poses `rig` of a workspace with sensors.
 fn refine_in_place(
     state: BundleState<'_>,
     problem: SparseProblem<'_>,
     workspace: &mut SparseWorkspace,
+    rig: Option<&mut RigBuffers>,
     options: Options,
 ) -> Result<SparseBundleAdjustmentReport, SparseBundleAdjustmentError> {
     let SparseProblem {
@@ -208,8 +227,43 @@ fn refine_in_place(
         poses,
         points,
         lenses,
+        sensors,
     } = state;
     let model = source.model(lenses);
+    // A rig's sensors are checked, then composed with the poses once per state: every model of
+    // the solve reads each view's pose from its state's composition.
+    if model.has_sensors() != rig.is_some() {
+        return Err(SparseBundleAdjustmentError::TopologyMismatch);
+    }
+    let mut no_rig = RigBuffers::default();
+    let RigBuffers {
+        view_cameras,
+        candidate_view_cameras,
+        candidate_sensors,
+    } = rig.unwrap_or(&mut no_rig);
+    let free_sensors = workspace.core.signature.free_sensors();
+    if !free_sensors.is_empty() && free_sensors.len() != sensors.len() {
+        return Err(SparseBundleAdjustmentError::TopologyMismatch);
+    }
+    if model.has_sensors() {
+        model
+            .with_sensors(&SensorState {
+                sensors,
+                view_cameras: &[],
+            })
+            .validate_sensors()?;
+        if candidate_sensors.len() != sensors.len() {
+            candidate_sensors.clear();
+            candidate_sensors.extend_from_slice(sensors);
+        }
+        model.compose_view_cameras(poses, sensors, view_cameras);
+    }
+    let rig_views = model.has_sensors();
+    let start = SensorState {
+        sensors,
+        view_cameras,
+    };
+    let model = at_sensors(model, &start);
     noise
         .try_validate(model.observation_count())
         .map_err(MultiViewBundleAdjustmentError::from)?;
@@ -257,6 +311,7 @@ fn refine_in_place(
     let dimension = workspace.core.layout.dimension();
     let scene_length = model.scene_length(poses, points);
     let core = &mut workspace.core;
+    // A free sensor's depth follows the cameras'.
     model.camera_depths(
         poses,
         points,
@@ -319,6 +374,8 @@ fn refine_in_place(
             poses,
             points,
             lenses,
+            sensors,
+            view_cameras,
         };
         let core = &mut workspace.core;
         if core.input.is_none() {
@@ -359,6 +416,8 @@ fn refine_in_place(
                     poses,
                     points,
                     lenses,
+                    sensors,
+                    view_cameras,
                 };
                 deactivation.begin_final_stage(state);
             }
@@ -369,7 +428,11 @@ fn refine_in_place(
                 let gauge_state = GaugeState::new(gauge, poses)
                     .with_scene_length(scene_length)
                     .with_baseline(rho0);
-                let model = source.model(lenses);
+                let now = SensorState {
+                    sensors,
+                    view_cameras,
+                };
+                let model = at_sensors(source.model(lenses), &now);
                 let context = RecomputedSchurContext {
                     model,
                     poses,
@@ -495,9 +558,22 @@ fn refine_in_place(
                     candidate_lenses
                         .as_mut()
                         .map(|candidates| (&*lenses, candidates.candidates.as_mut_slice())),
+                    (sensors, candidate_sensors),
                 );
+                // A rig's candidate views follow its candidate poses and sensors.
+                if rig_views {
+                    model.compose_view_cameras(
+                        &workspace.core.candidate_poses,
+                        candidate_sensors,
+                        candidate_view_cameras,
+                    );
+                }
                 let route = workspace.candidate_route();
-                let candidate_model = source.model(route.lenses);
+                let candidate_state = SensorState {
+                    sensors: candidate_sensors,
+                    view_cameras: candidate_view_cameras,
+                };
+                let candidate_model = at_sensors(source.model(route.lenses), &candidate_state);
                 let inputs = CandidateInputs {
                     current: context,
                     candidate_model,
@@ -524,18 +600,23 @@ fn refine_in_place(
                             .map_or(&[][..], |lenses| lenses.candidates.as_slice());
                         let inputs = CandidateInputs {
                             current: context,
-                            candidate_model: source.model(candidate_lenses),
+                            candidate_model: at_sensors(
+                                source.model(candidate_lenses),
+                                &candidate_state,
+                            ),
                             damping: run.damping(),
                             fixed_points: fixed.points,
                             priors,
                         };
-                        visit_vetoing_points(core, &inputs, |point, layout, scratch| {
-                            deactivation.offer(point, context, fixed, priors, layout, scratch);
+                        visit_vetoing_points(core, &inputs, |point| {
+                            deactivation.offer(point, context, fixed, priors);
                         });
                         let state = StateView {
                             poses,
                             points,
                             lenses,
+                            sensors,
+                            view_cameras,
                         };
                         if deactivation.deactivate_selected(model, &mut inactive, state) {
                             deactivation.vetoed = true;
@@ -570,13 +651,15 @@ fn refine_in_place(
                         fixed_points: fixed.points,
                         priors,
                     };
-                    visit_held_points(&mut workspace.core, &inputs, |point, layout, scratch| {
-                        deactivation.offer(point, context, fixed, priors, layout, scratch);
+                    visit_held_points(&workspace.core, &inputs, |point| {
+                        deactivation.offer(point, context, fixed, priors);
                     });
                     let state = StateView {
                         poses,
                         points,
                         lenses,
+                        sensors,
+                        view_cameras,
                     };
                     if deactivation.deactivate_selected(model, &mut inactive, state) {
                         continue;
@@ -603,6 +686,10 @@ fn refine_in_place(
                     points.copy_from_slice(&workspace.core.candidate_points);
                     if let Some(candidates) = &workspace.lenses {
                         lenses.copy_from_slice(&candidates.candidates);
+                    }
+                    if rig_views {
+                        sensors.copy_from_slice(candidate_sensors);
+                        std::mem::swap(view_cameras, candidate_view_cameras);
                     }
                     // A failed retained attempt described the previous state: the next iteration
                     // attempts retained Schur on the new state, whatever its damping.
@@ -684,8 +771,12 @@ fn refine_in_place(
             parameter_marks,
             ..
         } = &mut workspace.core;
+        let end = SensorState {
+            sensors,
+            view_cameras,
+        };
         let came_back = deactivation.reactivate(
-            source.model(lenses),
+            at_sensors(source.model(lenses), &end),
             poses,
             points,
             GaugeState::new(gauge, poses)
@@ -735,6 +826,8 @@ fn refine_in_place(
             poses,
             points,
             lenses,
+            sensors,
+            view_cameras,
         };
         let returned = match deactivation.as_ref() {
             Some(deactivation) if deactivation.left() => deactivation.returned(
@@ -765,15 +858,22 @@ fn refine_in_place(
         };
         match (returned, deactivation.as_mut()) {
             (Returned::End, _) => {}
-            (Returned::Before, Some(deactivation)) => {
-                deactivation.restore_before(poses, points, lenses, &mut inactive)
-            }
+            (Returned::Before, Some(deactivation)) => deactivation.restore_before(
+                poses,
+                points,
+                lenses,
+                sensors,
+                view_cameras,
+                &mut inactive,
+            ),
             (Returned::Before | Returned::Input, deactivation) => {
                 // `Before` names a copy that only point deactivation takes.
                 let input = input.view();
                 poses.copy_from_slice(input.poses);
                 points.copy_from_slice(input.points);
                 lenses.copy_from_slice(input.lenses);
+                sensors.copy_from_slice(input.sensors);
+                view_cameras.copy_from_slice(input.view_cameras);
                 if let Some(deactivation) = deactivation {
                     deactivation.bring_back_all(&mut inactive);
                 }
@@ -785,7 +885,11 @@ fn refine_in_place(
         }
     }
 
-    let model = source.model(lenses);
+    let end = SensorState {
+        sensors,
+        view_cameras,
+    };
+    let model = at_sensors(source.model(lenses), &end);
     let final_gauge = GaugeState::new(gauge, poses).with_baseline(rho0);
     // Exact diagnostics use a fresh f64 assembly, whatever precision the retained steps used, so
     // a rounded cross-row cache cannot add curvature to a null direction and certify its rank.
@@ -816,6 +920,7 @@ fn refine_in_place(
     } else {
         schur::expected_gauge_nullity(gauge, poses, points, fixed, priors)
     };
+    workspace.core.sensor_covariances.clear();
     let camera_rank = if !workspace.core.exact_camera_rank_diagnostics {
         SparseCameraRankAssessment::NotAssessed
     } else if final_assembly.valid {
@@ -830,7 +935,13 @@ fn refine_in_place(
             });
             return Err(error);
         }
-        certify_camera_rank(&mut workspace.core, poses, expected_gauge_nullity)
+        let assessment = certify_camera_rank(&mut workspace.core, poses, expected_gauge_nullity);
+        if matches!(assessment, SparseCameraRankAssessment::FullRank)
+            && workspace.core.layout.has_free_sensors()
+        {
+            sensor_marginals(&mut workspace.core);
+        }
+        assessment
     } else {
         SparseCameraRankAssessment::RankDeficientOrIndefinite
     };

@@ -20,7 +20,9 @@ use super::self_calibration::RadialCamera;
 /// sphere of radius `baseline` for the fixed-baseline camera; a rotation-only camera keeps its
 /// center `C = -Rᵀ t`. Sparse layouts list every camera's mask;
 /// an empty list leaves every camera with a pose block free. A lens group moves its free prefix
-/// as `f exp(d)`, `k1 + d`, `k2 + d` and keeps the rest of its parameters.
+/// as `f exp(d)`, `k1 + d`, `k2 + d` and keeps the rest of its parameters. A free sensor of
+/// `sensors` moves like a free camera, `Exp(omega) R` and `t + d`; a fixed one keeps its
+/// transform.
 #[cfg(feature = "faer")]
 pub(super) fn retract(
     layout: VariableLayout<'_>,
@@ -29,7 +31,22 @@ pub(super) fn retract(
     poses: &[RelativePose],
     candidates: &mut [RelativePose],
     lenses: Option<(&[RadialCamera], &mut [RadialCamera])>,
+    sensors: (&[RelativePose], &mut [RelativePose]),
 ) {
+    let (sensors, candidate_sensors) = sensors;
+    for (index, (sensor, candidate)) in sensors.iter().zip(candidate_sensors.iter_mut()).enumerate()
+    {
+        *candidate = match layout.sensor(index) {
+            Some((offset, _)) => {
+                let update = manifold::exp_so3(&[step[offset], step[offset + 1], step[offset + 2]]);
+                RelativePose::new(
+                    manifold::mat_mul(&update, &sensor.rotation),
+                    std::array::from_fn(|axis| sensor.translation[axis] + step[offset + 3 + axis]),
+                )
+            }
+            None => *sensor,
+        };
+    }
     for (camera, (pose, candidate)) in poses.iter().zip(candidates.iter_mut()).enumerate() {
         let dimension = layout.pose_dimensions[camera];
         if dimension == 0 {
@@ -105,13 +122,14 @@ const CAMERA_STEP_ANGLE_LIMIT: f64 = 0.5;
 /// A camera turns by its rotation, by its angle on the baseline sphere, and by about
 /// `‖δt‖ / dᵢ` for a translation `δt`: the angle that moves its rays to points at its depth `dᵢ`
 /// (`camera_depths`, the geometric mean of its distances to the points it observes; zero leaves
-/// its translation unbounded). Each is an angle, so the bound does not depend on world units,
-/// and a camera far from its points may move as far as its own depth allows. The gain ratio
-/// rejects a step its model does not predict, yet from a far start a translation-only solve can
-/// accept long steps that leave it stalled far from the minimum or settled in a wrong one; the
-/// bound keeps it on the way to the minimum. The camera and intrinsic coordinates shrink together
-/// and the points then take their best step for the shrunk camera step, so the model reduction of
-/// the applied step stays exact.
+/// its translation unbounded). Each is an angle, so the bound does not depend on world units. A
+/// free sensor turns its camera the same way, by its rotation and by its translation over its
+/// depth, which `camera_depths` lists after the cameras'.
+///
+/// The gain ratio alone lets a translation-only solve from a far start accept long steps that
+/// stall it far from the minimum or settle it in a wrong one; the bound prevents them. The
+/// camera and intrinsic coordinates shrink together and the points then take their best step for
+/// the shrunk camera step, so the model reduction of the applied step stays exact.
 #[cfg(feature = "faer")]
 pub(super) fn bound_camera_step(
     layout: VariableLayout<'_>,
@@ -143,6 +161,20 @@ pub(super) fn bound_camera_step(
             largest = largest.max(norm(&step[start..start + 2]));
         } else if depth > 0.0 {
             largest = largest.max(norm(&step[start..start + 3]) / depth);
+        }
+    }
+    let camera_count = layout.offsets.len();
+    for sensor in 0..layout.sensor_offsets.len() {
+        let Some((offset, _)) = layout.sensor(sensor) else {
+            continue;
+        };
+        largest = largest.max(norm(&step[offset..offset + 3]));
+        let depth = camera_depths
+            .get(camera_count + sensor)
+            .copied()
+            .unwrap_or(0.0);
+        if depth > 0.0 {
+            largest = largest.max(norm(&step[offset + 3..offset + 6]) / depth);
         }
     }
     if largest <= CAMERA_STEP_ANGLE_LIMIT {
@@ -275,6 +307,7 @@ mod tests {
             &poses,
             &mut candidates,
             None,
+            (&[], &mut []),
         );
         assert_ne!(candidates[0].rotation, poses[0].rotation);
         assert_ne!(candidates[0].translation, poses[0].translation);
@@ -309,6 +342,8 @@ mod tests {
                 pose_dimensions: &[],
                 intrinsic_offsets: &[0, 1, 4],
                 intrinsic_dimensions: &[0, 3, 1],
+                sensor_offsets: &[],
+                sensor_dimensions: &[],
                 pose_masks: &[],
                 #[cfg(feature = "faer")]
                 pose_variables: super::super::CameraPoseVariables::RotationAndTranslation,
@@ -318,6 +353,7 @@ mod tests {
             &[],
             &mut [],
             Some((&cameras, &mut candidates)),
+            (&[], &mut []),
         );
         let expected = RadialCamera::new(
             cameras[1].focal * step[1].exp(),

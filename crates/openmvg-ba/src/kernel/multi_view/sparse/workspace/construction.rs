@@ -33,11 +33,11 @@
 
 use super::pattern::{
     analyze_reduced_pattern, pattern_groups, point_cross_offsets, reduced_block_columns,
-    reduced_nonzero_count,
+    reduced_nonzero_count, rig_block_columns, view_block_edges,
 };
 use super::topology::{ReducedLayout, SelfCalibrationSignature, SparseProblemSignature};
 use super::{
-    CandidateLenses, DirectAssemblyState, PointCrossCache, PoseCharts, SparseBackend,
+    CandidateLenses, DirectAssemblyState, PointCrossCache, PoseCharts, RigBuffers, SparseBackend,
     SparseScatter, SparseWorkspace, SparseWorkspaceCore, TopologyKind, WorkspacePolicy, block_runs,
     rank_certificate_len, reduced_pattern_size, reserve_direct_numeric,
 };
@@ -75,6 +75,7 @@ impl SparseWorkspace {
         gauge: ScaleGauge,
         fixed: FixedVariableBlocks<'_>,
         kind: TopologyKind<'_>,
+        free_sensors: &[bool],
         policy: WorkspacePolicy,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         // The lenses a self-calibrating model reads until a solve gives it the caller's.
@@ -116,7 +117,8 @@ impl SparseWorkspace {
                     &candidate_lenses,
                     camera_to_group,
                 )
-                .with_view_poses(measurements.view_poses()),
+                .with_view_poses(measurements.view_poses())
+                .with_view_sensors(measurements.view_sensors()),
                 pose_charts,
             ),
         };
@@ -133,6 +135,12 @@ impl SparseWorkspace {
         };
         let point_count = model.offsets().len().saturating_sub(1);
         let intrinsic_group_count = candidate_lenses.len();
+        // The sensor table holds every sensor the views name, or one per free flag.
+        let rig = model.has_sensors().then(|| {
+            let view_sensors = model.view_sensor_map();
+            let named = view_sensors.iter().max().map_or(0, |&sensor| sensor + 1);
+            RigBuffers::new(view_sensors.len(), named.max(free_sensors.len()))
+        });
         match (&grouping, pose_masks) {
             (Some(_), None) => validation::topology(camera_count, point_count, model, gauge)?,
             _ => validation::topology_with_fixed_points(
@@ -180,10 +188,33 @@ impl SparseWorkspace {
             Some(masks) => signature.with_pose_masks(masks, fixed),
             None => signature,
         };
-        let layout =
-            ReducedLayout::try_new(signature.pose_masks(), gauge, intrinsic_group_count, fixed)?;
+        // Free sensors name every sensor of the views' sensor map.
+        if !free_sensors.is_empty()
+            && let Some(view) = model
+                .view_sensor_map()
+                .iter()
+                .position(|&sensor| sensor >= free_sensors.len())
+                .or_else(|| (!model.has_sensors()).then_some(0))
+        {
+            return Err(MultiViewBundleAdjustmentError::InvalidViewSensor { view }.into());
+        }
+        let signature = signature.with_sensors(model.view_sensor_map(), free_sensors);
+        let layout = ReducedLayout::try_new(
+            signature.pose_masks(),
+            gauge,
+            intrinsic_group_count,
+            fixed,
+            free_sensors,
+        )?;
         let camera_dimensions = layout.camera_dimensions();
         let intrinsic_dimensions = layout.intrinsic_dimensions();
+        let sensor_dimensions = layout.sensor_dimensions();
+        let free_sensor_blocks = layout.has_free_sensors();
+        let depth_sensor_count = if free_sensor_blocks {
+            free_sensors.len()
+        } else {
+            0
+        };
         let dimension = layout.dimension();
         let cross_len = dimension
             .checked_mul(3)
@@ -206,20 +237,46 @@ impl SparseWorkspace {
                 point_count,
                 camera_dimensions,
                 intrinsic_dimensions,
+                sensor_dimensions,
                 fixed.points,
             )?
         } else {
             (Vec::new(), 0)
         };
+        // A rig with free sensors reads its global blocks for its pattern too.
         let group_runs = match &grouping {
-            Some(grouping) if !point_cross_offsets.is_empty() => GroupRuns::try_new(
+            Some(grouping) if !point_cross_offsets.is_empty() || free_sensor_blocks => {
+                GroupRuns::try_new(
+                    model,
+                    Some(grouping.row_groups()),
+                    signature.point_pose_offsets(),
+                    intrinsic_dimensions,
+                    sensor_dimensions,
+                    fixed.points,
+                )?
+            }
+            None if free_sensor_blocks => GroupRuns::try_new(
                 model,
-                grouping.row_groups(),
+                None,
                 signature.point_pose_offsets(),
                 intrinsic_dimensions,
+                sensor_dimensions,
                 fixed.points,
             )?,
             _ => GroupRuns::default(),
+        };
+        let block_offsets = layout.block_offsets();
+        let block_dimensions = layout.block_dimensions();
+        // The block pairs one observation of a rig with free sensors couples.
+        let view_edges = if free_sensor_blocks {
+            view_block_edges(
+                model,
+                camera_count,
+                intrinsic_group_count,
+                &block_dimensions,
+            )
+        } else {
+            Vec::new()
         };
         let point_cross_count = point_cross_offsets.last().copied().unwrap_or(0);
         // A retained-only self-calibrating solve without a direct fallback never consumes the
@@ -232,6 +289,19 @@ impl SparseWorkspace {
             || policy.exact_camera_rank_diagnostics
             || policy.iterative_direct_fallback)
             .then(|| {
+                if free_sensor_blocks {
+                    let (global_offsets, globals) = group_runs.global_blocks();
+                    return rig_block_columns(
+                        signature.point_pose_offsets(),
+                        signature.point_poses(),
+                        global_offsets,
+                        globals,
+                        camera_count,
+                        &block_dimensions,
+                        &view_edges,
+                        fixed.points,
+                    );
+                }
                 let (camera_to_group, view_rows) =
                     pattern_groups(grouping.as_ref(), signature.point_offsets());
                 reduced_block_columns(
@@ -244,8 +314,6 @@ impl SparseWorkspace {
                     fixed.points,
                 )
             });
-        let block_offsets = [layout.camera_offsets(), layout.intrinsic_offsets()].concat();
-        let block_dimensions = [camera_dimensions, intrinsic_dimensions].concat();
         // Each free camera with each free group it is seen through.
         let pose_group_edges = grouping.as_ref().map_or(Vec::new(), |grouping| {
             grouping
@@ -257,10 +325,24 @@ impl SparseWorkspace {
                 })
                 .collect::<Vec<_>>()
         });
-        let base_block_edges = pose_group_edges
+        let base_block_edges = if free_sensor_blocks {
+            view_edges
+        } else {
+            pose_group_edges
+                .iter()
+                .map(|&(camera, group)| (camera_count + group, camera))
+                .collect::<Vec<_>>()
+        };
+        let rig_block_edges = if free_sensor_blocks {
+            base_block_edges.clone()
+        } else {
+            Vec::new()
+        };
+        let first_sensor_block = camera_count + intrinsic_group_count;
+        let sensor_edge_count = base_block_edges
             .iter()
-            .map(|&(camera, group)| (camera_count + group, camera))
-            .collect::<Vec<_>>();
+            .filter(|&&(block, _)| block >= first_sensor_block)
+            .count();
         let reduced_nonzero_count = block_columns.as_ref().map_or(0, |block_columns| {
             reduced_nonzero_count(block_columns, &block_dimensions)
         });
@@ -333,7 +415,8 @@ impl SparseWorkspace {
                     estimated_point_cache_bytes(point_count, point_cross_count, false, None);
                 let retained = |point_cache_bytes, recomputed| {
                     estimated_calibrated_retained_bytes(
-                        camera_count,
+                        block_dimensions.len(),
+                        sensor_edge_count,
                         point_count,
                         dimension,
                         model.observation_count(),
@@ -367,7 +450,8 @@ impl SparseWorkspace {
                 ),
                 cached_retained: estimated_self_calibrating_retained_bytes(
                     block_dimensions.len(),
-                    base_block_edges.len(),
+                    pose_group_edges.len(),
+                    sensor_edge_count,
                     point_count,
                     point_cross_count,
                     dimension,
@@ -414,7 +498,12 @@ impl SparseWorkspace {
             .transpose()?;
         // Auto estimates no recomputed operator for intrinsic groups, so it never selects one.
         let recomputed_matvec = grouping.is_none().then(|| {
-            automatic_recomputed_matvec(camera_count, dimension, model.observation_count())
+            automatic_recomputed_matvec(
+                block_dimensions.len(),
+                sensor_edge_count,
+                dimension,
+                model.observation_count(),
+            )
         });
         let policy = policy.select(automatic_plan, recomputed_matvec)?;
         let WorkspacePolicy {
@@ -535,13 +624,26 @@ impl SparseWorkspace {
                 None => model.offsets(),
                 Some(_) => &point_cross_offsets,
             };
+            // The base edges of a rig with free sensors list each sensor's blocks after the
+            // pose-to-group pairs, ordered by sensor.
+            let sensor_block_edges: Vec<_> = if free_sensor_blocks {
+                base_block_edges
+                    .iter()
+                    .copied()
+                    .filter(|&(sensor_block, _)| sensor_block >= first_sensor_block)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Some(RetainedSchurWorkspace::try_new(
                 layout.camera_offsets(),
                 camera_dimensions,
-                layout.intrinsic_offsets(),
-                intrinsic_dimensions,
+                layout.global_offsets(),
+                layout.global_dimensions(),
+                intrinsic_group_count,
                 grouping.is_some(),
                 &pose_group_edges,
+                &sensor_block_edges,
                 point_count,
                 model.observation_count(),
                 retained_point_work,
@@ -577,16 +679,22 @@ impl SparseWorkspace {
         } else {
             Vec::new()
         };
-        let anchored_six_camera_layout =
-            intrinsic_dimensions.iter().all(|&dimension| dimension == 0)
-                && camera_dimensions.first() == Some(&0)
-                && camera_dimensions[1..]
-                    .iter()
-                    .all(|&camera_dimension| camera_dimension == 6);
+        let anchored_six_camera_layout = !free_sensor_blocks
+            && intrinsic_dimensions.iter().all(|&dimension| dimension == 0)
+            && camera_dimensions.first() == Some(&0)
+            && camera_dimensions[1..]
+                .iter()
+                .all(|&camera_dimension| camera_dimension == 6);
         // Like the other camera vectors, the rank certificate's scratch grows with the dimension
         // alone.
         let rank_certificate = if exact_camera_rank_diagnostics {
             vec![0.0; rank_certificate_len(dimension)]
+        } else {
+            Vec::new()
+        };
+        let sensor_covariances = if exact_camera_rank_diagnostics {
+            let free_sensors = layout.sensor_dimensions().iter().filter(|&&size| size > 0);
+            Vec::with_capacity(free_sensors.count())
         } else {
             Vec::new()
         };
@@ -616,8 +724,9 @@ impl SparseWorkspace {
             layout,
             anchored_six_camera_layout,
             candidate_poses: vec![identity; camera_count],
-            camera_depths: vec![0.0; camera_count],
-            camera_depth_counts: vec![0; camera_count],
+            // A free sensor's depth follows the cameras'.
+            camera_depths: vec![0.0; camera_count + depth_sensor_count],
+            camera_depth_counts: vec![0; camera_count + depth_sensor_count],
             candidate_points: vec![[0.0; 3]; point_count],
             candidate_point_metrics,
             deactivation: None,
@@ -633,6 +742,8 @@ impl SparseWorkspace {
             resumes: false,
             rank_certificate,
             rank_deficient_cameras: Vec::new(),
+            rank_deficient_sensors: Vec::new(),
+            sensor_covariances,
             #[cfg(test)]
             fail_next_direct_storage_for_test: false,
             #[cfg(test)]
@@ -649,6 +760,7 @@ impl SparseWorkspace {
             point_damping_diagonals: vec![[0.0; 3]; point_step_cache_count],
             point_cross_offsets,
             group_runs,
+            rig_block_edges,
             point_inverse_cross_values: PointCrossCache::new(
                 point_cross_count,
                 retained_cross_precision,
@@ -675,6 +787,7 @@ impl SparseWorkspace {
                 signature,
                 candidates: candidate_lenses,
             }),
+            rig,
         };
         // Bytes the budget counts that construction does not allocate: Auto's direct workers
         // beyond the pool width, those of the materializer, and the direct storage.

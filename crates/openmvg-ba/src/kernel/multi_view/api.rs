@@ -121,9 +121,9 @@ pub enum MultiViewMeasurements<'a> {
         point_offsets: &'a [usize],
         /// The camera pose of each view.
         view_poses: &'a [usize],
-        /// The fixed body-to-sensor transform each view is seen through, composed with its pose
-        /// (the identity for a view without a sensor); empty when no view has a sensor.
-        view_sensors: &'a [crate::kernel::RelativePose],
+        /// The sensor each view is seen through, an index into the sensor transforms of the
+        /// solve's state, composed with its pose; empty when no view has a sensor.
+        view_sensors: &'a [usize],
     },
     /// Residuals in pixels through fixed Core cameras, pinhole, Brown-Conrady, fisheye or
     /// spherical, which every camera projects with Core's pixel model in its own domain; a
@@ -149,9 +149,9 @@ pub enum MultiViewMeasurements<'a> {
         cameras: &'a [openmvg_core::camera::Camera],
         /// The camera pose of each view.
         view_poses: &'a [usize],
-        /// The fixed body-to-sensor transform each view is seen through, composed with its pose
-        /// (the identity for a view without a sensor); empty when no view has a sensor.
-        view_sensors: &'a [crate::kernel::RelativePose],
+        /// The sensor each view is seen through, an index into the sensor transforms of the
+        /// solve's state, composed with its pose; empty when no view has a sensor.
+        view_sensors: &'a [usize],
     },
 }
 

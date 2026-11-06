@@ -130,3 +130,11 @@ required-features = ["faer"]
 [[example]]
 name = "robust_loss_and_gauge"
 required-features = ["faer"]
+
+[[example]]
+name = "rig_bundle_adjustment"
+required-features = ["faer"]
+
+[[test]]
+name = "rig_gauge"
+required-features = ["faer"]

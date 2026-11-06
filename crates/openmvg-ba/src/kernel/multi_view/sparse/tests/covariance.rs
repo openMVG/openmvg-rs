@@ -266,6 +266,7 @@ fn pose_prior_anchors_free_scale_and_matches_dense_covariance() {
     let selected = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         &fixture.poses,
         &fixture.points,
+        &[],
         measurements,
         ScaleGauge::Free,
         FixedVariableBlocks::NONE,
@@ -382,6 +383,7 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         selected_marginal_covariances_ba_multi_view_sparse_with_factors(
             &fixture.poses,
             &fixture.points,
+            &[],
             measurements,
             gauge,
             fixed,
@@ -398,6 +400,7 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         selected_marginal_covariances_ba_multi_view_sparse_with_factors(
             &fixture.poses,
             &fixture.points,
+            &[],
             measurements,
             gauge,
             fixed,

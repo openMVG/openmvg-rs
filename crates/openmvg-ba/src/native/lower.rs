@@ -55,9 +55,15 @@ pub(super) struct Lowered<O = PixelObservation> {
     /// The lowered camera of each problem view's pose, when the observations name views; empty
     /// when they name lowered cameras.
     pub(super) view_poses: Vec<usize>,
-    /// Each problem view's sensor in the native frame, the identity for a view without one, when
-    /// some observation is seen through a sensor; empty otherwise.
-    pub(super) view_sensors: Vec<RelativePose>,
+    /// Each problem view's sensor, an index into `sensors`, when some observation is seen through
+    /// a sensor; empty otherwise.
+    pub(super) view_sensors: Vec<usize>,
+    /// The problem's sensors in the native frame, then the identity when some view is seen
+    /// without a sensor; empty without sensors.
+    pub(super) sensors: Vec<RelativePose>,
+    /// Whether each of `sensors` is refined, by the gauge plan's sensor masks, when one is;
+    /// empty otherwise.
+    pub(super) free_sensors: Vec<bool>,
     /// Free intrinsics: the problem index of each lowered intrinsic block, the blocks some
     /// observation uses, in problem order. A block no observation uses stays out of the tables
     /// and keeps its input values.
@@ -147,20 +153,44 @@ impl<O> Lowered<O> {
                 observation(row, camera)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let view_sensors = if by_view && problem.has_observed_sensors() {
-            problem
+        // A rig's sensors in the native frame, then the identity, the sensor of the views seen
+        // without one, when some view is.
+        let free = |sensor: usize| {
+            plan.sensor_masks
+                .get(sensor)
+                .is_some_and(|mask| !mask.is_fixed())
+        };
+        let (sensors, view_sensors) = if by_view && problem.has_observed_sensors() {
+            let mut sensors = (problem.sensors().iter())
+                .map(|sensor| {
+                    // A lever arm free in the problem, refined or held for its rig's body frame,
+                    // starts at the requested scale; the plan refuses a rescale with a fixed one.
+                    let scale = if sensor.variables().is_fixed() {
+                        1.0
+                    } else {
+                        plan.scale
+                    };
+                    WorldRebase::sensor_to_native(sensor.body_to_sensor(), scale)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let identity = sensors.len();
+            let view_sensors: Vec<usize> = problem
                 .views()
                 .iter()
-                .map(|view| match view.sensor() {
-                    None => Ok(RelativePose::new(
-                        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                        [0.0; 3],
-                    )),
-                    Some(sensor) => {
-                        WorldRebase::sensor_to_native(problem.sensors()[sensor].body_to_sensor())
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?
+                .map(|view| view.sensor().unwrap_or(identity))
+                .collect();
+            if view_sensors.contains(&identity) {
+                sensors.push(RelativePose::new(
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    [0.0; 3],
+                ));
+            }
+            (sensors, view_sensors)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let free_sensors = if (0..plan.sensor_masks.len()).any(free) {
+            (0..sensors.len()).map(free).collect()
         } else {
             Vec::new()
         };
@@ -208,6 +238,8 @@ impl<O> Lowered<O> {
                 Vec::new()
             },
             view_sensors,
+            sensors,
+            free_sensors,
             intrinsic_source_order: Vec::new(),
             intrinsics: Vec::new(),
             camera_to_intrinsic: Vec::new(),
