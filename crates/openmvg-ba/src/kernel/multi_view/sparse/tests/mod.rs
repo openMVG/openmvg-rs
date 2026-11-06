@@ -5,6 +5,7 @@
 
 mod atomicity;
 mod covariance;
+mod dense_oracle;
 mod direct_assembly;
 pub(super) mod fixture;
 mod retained;

@@ -1,0 +1,542 @@
+// SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A/B digests of the native adjuster over the configurations it builds, and their thread
+//! identity.
+//!
+//! Each configuration solves one seeded synthetic scene of 40 000 observations, enough for two
+//! logical shards on both linear routes (direct above 4 096 observations, retained from 32 768),
+//! with each linear-solver policy at 1, 2 and 7 threads. Two rough configurations add a Cauchy
+//! loss, outliers, points seen once and a far start, so that rejected steps and quarantined
+//! points enter the digests. `digests_are_thread_identical` prints one line per solve,
+//! `<config>/<linear solver> <threads> <fnv64>`, hashing the bits of the poses, points and
+//! intrinsics and the report's status, iteration count, final objective, observability, weak
+//! points, step counts, quarantined points and held groups, or the kind of a refusal; then it
+//! asserts that the three thread counts give the same digest. Diff the output of a parent and a
+//! child commit to show that a change is bit-identical. It uses the stable API only, so a change
+//! inside the kernel needs no change here. The run takes about 100 s in release:
+//!
+//! ```sh
+//! pixi run --locked cargo test --locked --release -p openmvg-ba --features parallel \
+//!   --test digests -- --ignored --nocapture --exact digests_are_thread_identical
+//! ```
+//!
+//! `an_explicit_budget_decides_alike_at_every_thread_count` pins a known thread dependence and
+//! fails until it is fixed.
+
+use nalgebra::{Point3, Rotation3, Vector2, Vector3};
+use openmvg_ba::{
+    BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
+    ConvergenceReason, Gauge, IntrinsicCertification, IntrinsicVariables, LinearSolver,
+    NativeBundleAdjuster, Observability, PoseVariables, ResidualScale, ResidualSpace, RobustLoss,
+    Solution, SolveConfig, SolveError, SolveStatus,
+};
+use openmvg_core::PixelThreshold;
+use openmvg_core::camera::{
+    BrownConradyCamera, Camera, CameraModel, PinholeCamera, RadialDistortion, TangentialDistortion,
+};
+use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
+
+const THREADS: [usize; 3] = [1, 2, 7];
+const CAMERAS: usize = 48;
+const POINTS: usize = 5_000;
+const TRACK: usize = 8;
+
+/// SplitMix64: a seeded generator that no dependency update can change.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `[-amplitude, amplitude)`.
+    fn symmetric(&mut self, amplitude: f64) -> f64 {
+        amplitude * ((self.next() >> 11) as f64 / (1u64 << 52) as f64 - 1.0)
+    }
+}
+
+/// Cameras on an arc of radius 10 around the scene center, 1.4 degrees apart and looking at it;
+/// each point is seen by `track` consecutive cameras.
+struct Scene {
+    poses: Vec<WorldToCameraPose>,
+    points: Vec<Point3<f64>>,
+    /// `(pose, point)` of every observation, point-major.
+    tracks: Vec<(usize, usize)>,
+}
+
+fn scene(cameras: usize, points: usize, track: usize) -> Scene {
+    let mut random = SplitMix64(0x0bad_5eed);
+    let poses = (0..cameras)
+        .map(|camera| {
+            let angle = 0.025 * (camera as f64 - 0.5 * (cameras - 1) as f64);
+            let rotation = Rotation3::from_euler_angles(
+                random.symmetric(0.02),
+                angle + random.symmetric(0.02),
+                random.symmetric(0.02),
+            );
+            let center = Point3::new(
+                10.0 * angle.sin(),
+                random.symmetric(0.1),
+                10.0 * (1.0 - angle.cos()),
+            );
+            WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+        })
+        .collect();
+    let windows = cameras - track + 1;
+    let mut tracks = Vec::with_capacity(points * track);
+    let points = (0..points)
+        .map(|point| {
+            let first = point % windows;
+            tracks.extend((first..first + track).map(|camera| (camera, point)));
+            Point3::new(
+                random.symmetric(5.0),
+                random.symmetric(3.5),
+                10.0 + random.symmetric(2.0),
+            )
+        })
+        .collect();
+    Scene {
+        poses,
+        points,
+        tracks,
+    }
+}
+
+fn brown(focal: f64, radial: RadialDistortion, tangential: TangentialDistortion) -> Camera {
+    let pinhole = PinholeCamera::try_new(focal, focal, 640.0, 480.0).unwrap();
+    Camera::BrownConrady(BrownConradyCamera::try_new(pinhole, radial, tangential).unwrap())
+}
+
+/// One configuration: the scene seen through intrinsic group `group_of_pose(pose)`, solved from
+/// a start that perturbs every free pose coordinate and point.
+struct Setup {
+    scene: Scene,
+    masks: Vec<PoseVariables>,
+    /// Truth and start of each intrinsic group, and its variables.
+    groups: Vec<(Camera, Camera, IntrinsicVariables)>,
+    group_of_pose: fn(usize) -> usize,
+    certification: IntrinsicCertification,
+    residual_space: ResidualSpace,
+    gauge: Gauge,
+    /// A Cauchy loss, every 25th observation 30 px off, every 500th point seen once, and a start
+    /// 25 times farther off.
+    rough: bool,
+}
+
+impl Setup {
+    fn problem(&self) -> BundleProblem {
+        let mut random = SplitMix64(0x5eed_0fd1_6e57);
+        let start = if self.rough { 25.0 } else { 1.0 };
+        let mut offset = |amplitude| {
+            Vector3::new(
+                random.symmetric(amplitude),
+                random.symmetric(amplitude),
+                random.symmetric(amplitude),
+            )
+        };
+        let poses = (self.scene.poses.iter().zip(&self.masks))
+            .map(|(truth, &mask)| {
+                let mut rotation = *truth.rotation();
+                if mask.rotation() {
+                    let angles = offset(2e-3 * start);
+                    rotation =
+                        Rotation3::from_euler_angles(angles.x, angles.y, angles.z) * rotation;
+                }
+                let mut center = *truth.center();
+                if mask.translation() {
+                    center += offset(0.02 * start);
+                }
+                let pose = WorldToCameraPose::from_rotation_center(rotation, center).unwrap();
+                BundlePose::new(pose, mask)
+            })
+            .collect();
+        let points = (self.scene.points.iter())
+            .map(|point| BundlePoint::try_new(point + offset(0.02 * start)).unwrap())
+            .collect();
+        let intrinsics = (self.groups.iter())
+            .map(|(_, start, variables)| {
+                let intrinsic = CameraIntrinsics::try_new(start.clone(), 1280, 960).unwrap();
+                BundleIntrinsic::try_new(intrinsic.with_fixed(variables.is_fixed()), *variables)
+                    .unwrap()
+                    .with_certification(self.certification)
+            })
+            .collect();
+        // Rough: every 500th point keeps only the first observation of its track.
+        let tracks = &self.scene.tracks;
+        let dropped = |index: usize| {
+            let point = tracks[index].1;
+            self.rough && point.is_multiple_of(500) && index > 0 && tracks[index - 1].1 == point
+        };
+        let observations = (tracks.iter().enumerate())
+            .filter(|&(index, _)| !dropped(index))
+            .map(|(index, &(pose, point))| {
+                let group = (self.group_of_pose)(pose);
+                let seen = self.scene.poses[pose].project_to_camera(&self.scene.points[point]);
+                let pixel = self.groups[group].0.project(&seen.coords).unwrap();
+                let noise = offset(0.5);
+                let outlier = if self.rough && index.is_multiple_of(25) {
+                    30.0
+                } else {
+                    0.0
+                };
+                let pixel = pixel + Vector2::new(noise.x + outlier, noise.y);
+                BundleObservation::try_new(pose, group, point, pixel).unwrap()
+            })
+            .collect();
+        let loss = if self.rough {
+            RobustLoss::Cauchy(ResidualScale::Pixels(PixelThreshold::try_new(2.0).unwrap()))
+        } else {
+            RobustLoss::Squared
+        };
+        BundleProblem::builder(poses, intrinsics, points, observations)
+            .with_residual_space(self.residual_space)
+            .with_robust_loss(loss)
+            .with_gauge(self.gauge)
+            .build()
+            .unwrap()
+    }
+}
+
+/// Pose 0 fixed, every other pose with `mask`.
+fn anchored(mask: PoseVariables) -> Vec<PoseVariables> {
+    let mut masks = vec![mask; CAMERAS];
+    masks[0] = PoseVariables::FIXED;
+    masks
+}
+
+/// Fixed pinhole intrinsics, pixel residuals.
+fn calibrated(scene: Scene, masks: Vec<PoseVariables>, gauge: Gauge) -> Setup {
+    let pinhole = Camera::try_pinhole(800.0, 800.0, 640.0, 480.0).unwrap();
+    Setup {
+        scene,
+        masks,
+        groups: vec![(pinhole.clone(), pinhole, IntrinsicVariables::FIXED)],
+        group_of_pose: |_| 0,
+        certification: IntrinsicCertification::Required,
+        residual_space: ResidualSpace::Pixels,
+        gauge,
+        rough: false,
+    }
+}
+
+fn translation_only() -> Setup {
+    calibrated(
+        scene(CAMERAS, POINTS, TRACK),
+        anchored(PoseVariables::FIXED.with_translation(true)),
+        Gauge::Free,
+    )
+}
+
+/// Four groups of twelve consecutive cameras refine their focal length, `k1` and `k2`. Under
+/// [`IntrinsicCertification::Required`] the observations certify groups 1 to 3 and hold group 0.
+fn self_calibrating(certification: IntrinsicCertification) -> Setup {
+    let variables = IntrinsicVariables::FIXED.with_focal(true).with_radial(true);
+    let groups = (0..4)
+        .map(|group| {
+            let group = f64::from(group);
+            let truth = brown(
+                790.0 + 10.0 * group,
+                RadialDistortion::K1K2(-0.05 + 0.01 * group, 0.01),
+                TangentialDistortion::None,
+            );
+            let start = brown(
+                800.0,
+                RadialDistortion::K1K2(-0.04, 0.0),
+                TangentialDistortion::None,
+            );
+            (truth, start, variables)
+        })
+        .collect();
+    Setup {
+        groups,
+        group_of_pose: |pose| pose / (CAMERAS / 4),
+        certification,
+        ..calibrated(
+            scene(CAMERAS, POINTS, TRACK),
+            anchored(PoseVariables::FREE),
+            Gauge::Free,
+        )
+    }
+}
+
+fn configurations() -> Vec<(&'static str, Setup)> {
+    let masked = (0..CAMERAS)
+        .map(|pose| match pose % 4 {
+            _ if pose == 0 => PoseVariables::FIXED,
+            1 => PoseVariables::FIXED.with_translation(true),
+            2 => PoseVariables::FIXED.with_rotation(true),
+            _ => PoseVariables::FREE,
+        })
+        .collect();
+    let fixed_perspective = brown(
+        800.0,
+        RadialDistortion::K1K2K3(-0.055, 0.008, 0.018),
+        TangentialDistortion::P1P2(0.0012, -0.0008),
+    );
+    let anchored_free = || {
+        calibrated(
+            scene(CAMERAS, POINTS, TRACK),
+            anchored(PoseVariables::FREE),
+            Gauge::Free,
+        )
+    };
+    let truth = scene(CAMERAS, POINTS, TRACK);
+    // The known baseline is the true one, so the start is rescaled to it first.
+    let distance = (truth.poses[CAMERAS - 1].center() - truth.poses[0].center()).norm();
+    vec![
+        (
+            "calibrated-masked",
+            calibrated(scene(CAMERAS, POINTS, TRACK), masked, Gauge::Free),
+        ),
+        ("translation-only", translation_only()),
+        (
+            "angular",
+            Setup {
+                residual_space: ResidualSpace::Angular,
+                ..anchored_free()
+            },
+        ),
+        (
+            "fixed-perspective",
+            Setup {
+                groups: vec![(
+                    fixed_perspective.clone(),
+                    fixed_perspective,
+                    IntrinsicVariables::FIXED,
+                )],
+                ..anchored_free()
+            },
+        ),
+        (
+            "self-cal-required",
+            self_calibrating(IntrinsicCertification::Required),
+        ),
+        (
+            "self-cal-waived-rough",
+            Setup {
+                rough: true,
+                ..self_calibrating(IntrinsicCertification::Waived)
+            },
+        ),
+        // The two-view kernel ignores the linear-solver policy: one row is enough.
+        (
+            "two-view",
+            calibrated(
+                scene(2, 20_000, 2),
+                vec![PoseVariables::FIXED, PoseVariables::FREE],
+                Gauge::Free,
+            ),
+        ),
+        (
+            "gauge-free-rough",
+            Setup {
+                rough: true,
+                ..calibrated(
+                    scene(CAMERAS, POINTS, TRACK),
+                    vec![PoseVariables::FREE; CAMERAS],
+                    Gauge::Free,
+                )
+            },
+        ),
+        (
+            "fixed-baseline",
+            calibrated(
+                truth,
+                vec![PoseVariables::FREE; CAMERAS],
+                Gauge::FixedBaseline {
+                    first: 0,
+                    second: CAMERAS - 1,
+                    distance,
+                },
+            ),
+        ),
+    ]
+}
+
+/// Every policy the native adjuster accepts. Under 8 MiB, `Auto` keeps the direct solver for the
+/// masked and translation-only problems, takes the iterative one without a rank assessment for
+/// the other calibrated and waived problems, and cannot fit the certification of the required
+/// groups, which are all held. Under 2 MiB it takes the low-memory recomputed operator, and the
+/// translation-only and self-calibration problems are refused.
+fn linear_solvers() -> [(&'static str, SolveConfig); 5] {
+    let config = SolveConfig::default();
+    [
+        ("direct", config.with_linear_solver(LinearSolver::Direct)),
+        (
+            "iterative",
+            config.with_linear_solver(LinearSolver::Iterative),
+        ),
+        ("auto", config.with_linear_solver(LinearSolver::Auto)),
+        ("budget-8mib", config.with_workspace_budget_bytes(8 << 20)),
+        ("budget-2mib", config.with_workspace_budget_bytes(2 << 20)),
+    ]
+}
+
+/// FNV-1a over 64-bit words.
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn word(&mut self, word: u64) {
+        for byte in word.to_le_bytes() {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn values(&mut self, values: impl IntoIterator<Item = f64>) {
+        for value in values {
+            self.word(value.to_bits());
+        }
+    }
+}
+
+/// The digest of a solution's state and report, or of a refusal's kind.
+fn digest(result: &Result<Solution, SolveError>) -> u64 {
+    let mut hash = Fnv64(0xcbf2_9ce4_8422_2325);
+    let solution = match result {
+        Ok(solution) => solution,
+        // Not the message: it carries the workspace estimate, which depends on the thread
+        // count (see `an_explicit_budget_decides_alike_at_every_thread_count`).
+        Err(error) => {
+            hash.word(match error {
+                SolveError::InvalidConfig(_) => 1,
+                SolveError::Unsupported(_) => 2,
+                SolveError::ResourceExhausted(_) => 3,
+                SolveError::Numerical(_) => 4,
+                SolveError::Internal(_) => 5,
+                _ => u64::MAX,
+            });
+            return hash.0;
+        }
+    };
+    for pose in solution.poses() {
+        hash.values(pose.rotation().matrix().iter().copied());
+        hash.values(pose.center().coords.iter().copied());
+    }
+    for point in solution.points() {
+        hash.values(point.coords.iter().copied());
+    }
+    for intrinsic in solution.intrinsics() {
+        let camera = intrinsic.camera();
+        let (focal_x, focal_y) = camera.focal_lengths().unwrap_or_default();
+        let principal = camera.principal_point();
+        hash.values([focal_x, focal_y, principal.x, principal.y]);
+        if let Camera::BrownConrady(camera) = camera {
+            let (radial, tangential) = (camera.radial_distortion(), camera.tangential_distortion());
+            hash.values([
+                radial.k1(),
+                radial.k2(),
+                radial.k3(),
+                tangential.p1(),
+                tangential.p2(),
+            ]);
+        }
+    }
+    let report = solution.report();
+    hash.word(match report.status() {
+        SolveStatus::Converged(ConvergenceReason::Objective) => 0,
+        SolveStatus::Converged(ConvergenceReason::Gradient) => 1,
+        SolveStatus::Converged(ConvergenceReason::Step) => 2,
+        SolveStatus::MaxIterations => 3,
+        SolveStatus::Stalled => 4,
+        SolveStatus::Degenerate => 5,
+        SolveStatus::Skipped => 6,
+        _ => u64::MAX,
+    });
+    hash.word(report.iteration_count() as u64);
+    hash.word(report.final_objective().to_bits());
+    let diagnostics = report.diagnostics();
+    hash.word(match diagnostics.observability() {
+        Observability::FullRank => 0,
+        Observability::OnlyExpectedGauge => 1,
+        Observability::RankDeficient => 2,
+        Observability::NotAssessed => 3,
+        _ => u64::MAX,
+    });
+    hash.word(
+        diagnostics
+            .weak_point_count()
+            .map_or(u64::MAX, |count| count as u64),
+    );
+    let rejections = diagnostics.step_rejections();
+    let held = report.unconstrained_intrinsics();
+    for count in [
+        diagnostics.accepted_step_count(),
+        diagnostics.rejected_step_count(),
+        rejections.linearization,
+        rejections.step_solve,
+        rejections.candidate,
+        rejections.insufficient_reduction,
+    ]
+    .into_iter()
+    .chain([solution.quarantined_points().len()])
+    .chain(solution.quarantined_points().iter().copied())
+    .chain([held.len()])
+    .chain(held.iter().copied())
+    {
+        hash.word(count as u64);
+    }
+    hash.0
+}
+
+fn solve(
+    problem: &BundleProblem,
+    config: SolveConfig,
+    threads: usize,
+) -> Result<Solution, SolveError> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    pool.install(|| NativeBundleAdjuster::new().solve(problem, config))
+}
+
+#[test]
+#[ignore = "release-mode A/B digest run of about 100 s; see the module docs"]
+fn digests_are_thread_identical() {
+    let mut thread_dependent = Vec::new();
+    for (name, setup) in configurations() {
+        let problem = setup.problem();
+        for (solver, config) in linear_solvers() {
+            if name == "two-view" && solver != "auto" {
+                continue;
+            }
+            let digests = THREADS.map(|threads| {
+                let result = solve(&problem, config, threads);
+                let digest = digest(&result);
+                println!("{name}/{solver} {threads} {digest:016x}");
+                digest
+            });
+            if digests.iter().any(|&digest| digest != digests[0]) {
+                thread_dependent.push(format!("{name}/{solver}"));
+            }
+        }
+    }
+    assert!(thread_dependent.is_empty(), "{thread_dependent:?}");
+}
+
+#[test]
+#[ignore = "the automatic workspace estimates read the rayon width, so a budget that fits one \
+            thread can refuse seven; un-ignore once the estimates depend on the problem only"]
+fn an_explicit_budget_decides_alike_at_every_thread_count() {
+    // The translation-only workspace is estimated at 4 529 252, 4 545 928 and 4 629 308 bytes at
+    // 1, 2 and 7 threads, so this budget solves at 1 and 2 threads and refuses at 7. Under a
+    // 10 MiB budget, likewise, the required self-calibration problem holds one group at 1 thread
+    // and all four at 7.
+    // A refusal is compared by its message, which carries the estimate, so equal outcomes mean
+    // equal decisions on equal estimates.
+    let problem = translation_only().problem();
+    let config = SolveConfig::default().with_workspace_budget_bytes(4_560_000);
+    let outcomes = THREADS.map(|threads| match solve(&problem, config, threads) {
+        Ok(solution) => Ok(digest(&Ok(solution))),
+        Err(error) => Err(error.to_string()),
+    });
+    assert!(
+        outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+        "{outcomes:?}"
+    );
+}

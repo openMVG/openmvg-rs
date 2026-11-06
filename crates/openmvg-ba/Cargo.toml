@@ -114,6 +114,10 @@ name = "parallel_assembly_zero_alloc"
 harness = false
 required-features = ["unstable-internals", "faer", "parallel"]
 
+[[test]]
+name = "digests"
+required-features = ["parallel"]
+
 [[bench]]
 name = "two_view_ba"
 harness = false

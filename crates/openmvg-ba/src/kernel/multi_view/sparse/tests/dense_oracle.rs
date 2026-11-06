@@ -1,0 +1,1256 @@
+// SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Full-Jacobian dense Levenberg-Marquardt oracle for the sparse drivers.
+//!
+//! ```text
+//! state x, damping λ
+//!   │  J, r: one weighted row pair per observation and the rows of every prior;
+//!   │  one column per free pose, intrinsic and point coordinate of the
+//!   │  kernel's chart; no elimination
+//!   ▼
+//! H = JᵀJ,  g = Jᵀr,  D = diag(H) floored per variable block
+//!   │  (H + λD) δ = −g by a Jacobi-scaled dense Cholesky
+//!   ▼
+//! pred = −(gᵀδ + ½ δᵀHδ),   x' = x ⊞ δ,   F(x')
+//! ```
+//!
+//! The oracle shares only the objective with the kernel: each observation's residual and its
+//! derivative with respect to the camera-frame point and the intrinsics (`ObservationModel`),
+//! the loss, the prior residuals, and the chart primitives `exp_so3`, `log_so3`,
+//! `so3_left_jacobian_inverse`, `s2_tangent_basis` and `retract_s2`. It builds the chart
+//! Jacobian itself, which a finite-difference test checks, and never touches the sparse
+//! workspace, the point elimination, the PCG solver or the prediction formulas.
+//!
+//! The drivers are reached through their refine entry points with one LM iteration:
+//! `refine_ba_multi_view_sparse_with_factors` and
+//! `refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors`. The first step is read
+//! from the refined state, the damping from `initial_damping`, the accepted cost from
+//! `final_cost` (the undamped reassembly at the accepted state) and the predicted reduction from
+//! `(initial_cost - final_cost) / last_gain_ratio`.
+
+use super::super::*;
+use super::fixture::fixture;
+use crate::PoseVariables;
+use crate::kernel::multi_view::factors::{PointPrior, PosePrior, RadialIntrinsicPrior};
+use crate::kernel::multi_view::model::transform;
+use crate::kernel::multi_view::self_calibration::{
+    RadialCamera, SelfCalibratingMeasurements, radial_model,
+};
+use crate::kernel::multi_view::{AngularObservation, CameraPoseVariables, PixelObservation};
+use crate::numerics::manifold;
+use api::SparsePointBackSubstitution;
+use nalgebra::{DMatrix, DVector};
+use std::ops::Range;
+
+/// The measurements of a problem. A self-calibrating model borrows the intrinsics it is
+/// evaluated at, so the oracle rebuilds it for every state.
+#[derive(Clone, Copy)]
+enum Measurements<'a> {
+    Calibrated(MultiViewMeasurements<'a>),
+    /// Radial intrinsic groups and the group of each camera.
+    Radial(SelfCalibratingMeasurements<'a>, &'a [usize]),
+}
+
+/// The pose coordinates a workspace optimizes.
+#[derive(Clone, Copy)]
+enum Poses<'a> {
+    /// Camera 0 is the fixed anchor; every other camera optimizes these variables.
+    Uniform(CameraPoseVariables),
+    /// One rotation and center mask per camera and no implicit anchor, as native builds.
+    Masks(&'a [PoseVariables]),
+}
+
+/// A problem in the kernel's convention. The gauge is `Free` or `FixedBaseline`.
+#[derive(Clone, Copy)]
+struct Problem<'a> {
+    name: &'static str,
+    measurements: Measurements<'a>,
+    poses: Poses<'a>,
+    gauge: ScaleGauge,
+    fixed: FixedVariableBlocks<'a>,
+    priors: BundleAdjustmentPriors<'a>,
+    loss: Loss,
+    noise: NoiseModel<'a>,
+}
+
+#[derive(Clone)]
+struct State {
+    poses: Vec<RelativePose>,
+    points: Vec<[f64; 3]>,
+    /// Radial intrinsic blocks; empty for a calibrated problem.
+    intrinsics: Vec<RadialCamera>,
+}
+
+/// Points the applied step leaves in place (`held`) or whose observations leave the problem
+/// (`inactive`). The oracle models neither, so [`lm_step`] requires both sets empty.
+#[derive(Clone, Copy, Default)]
+struct PointRoles<'a> {
+    held: &'a [usize],
+    inactive: &'a [usize],
+}
+
+struct OracleStep {
+    cost: f64,
+    /// Undamped Gauss-Newton model reduction of the step.
+    predicted_reduction: f64,
+    candidate: State,
+    candidate_cost: f64,
+}
+
+/// First column of every free block (`None` when fixed), and the blocks the damping floor is
+/// relative to: each pose, intrinsic block and point.
+struct Columns {
+    poses: Vec<Option<usize>>,
+    intrinsics: Vec<Option<usize>>,
+    points: Vec<Option<usize>>,
+    blocks: Vec<Range<usize>>,
+}
+
+impl Problem<'_> {
+    fn baseline_camera(self) -> Option<usize> {
+        match self.gauge {
+            ScaleGauge::Free => None,
+            ScaleGauge::FixedBaseline { camera } => Some(camera),
+            ScaleGauge::FixedTranslationComponent { .. } => {
+                unreachable!("the oracle covers the free and fixed-baseline gauges")
+            }
+        }
+    }
+
+    fn pose_mask(self, camera: usize) -> PoseVariables {
+        let fixed = self
+            .fixed
+            .camera_poses
+            .get(camera)
+            .copied()
+            .unwrap_or(false);
+        match self.poses {
+            _ if fixed => PoseVariables::FIXED,
+            Poses::Masks(masks) => masks[camera],
+            Poses::Uniform(_) if camera == 0 => PoseVariables::FIXED,
+            Poses::Uniform(CameraPoseVariables::TranslationOnly) => {
+                PoseVariables::FIXED.with_translation(true)
+            }
+            Poses::Uniform(_) => PoseVariables::FREE,
+        }
+    }
+
+    /// Camera-point motion along each translation coordinate: two S² coordinates of the
+    /// direction for the baseline camera, else the scaled axes.
+    fn translation_motions(self, camera: usize, pose: &RelativePose, scale: f64) -> Vec<[f64; 3]> {
+        if Some(camera) == self.baseline_camera() {
+            let (baseline, _, basis) = s2_frame(pose);
+            basis
+                .iter()
+                .map(|axis| axis.map(|value| baseline * value))
+                .collect()
+        } else {
+            (0..3)
+                .map(|axis| unit(axis).map(|value| scale * value))
+                .collect()
+        }
+    }
+
+    fn pose_dimension(self, camera: usize) -> usize {
+        let mask = self.pose_mask(camera);
+        let translation = match Some(camera) == self.baseline_camera() {
+            true => 2,
+            false => 3,
+        };
+        3 * usize::from(mask.rotation()) + translation * usize::from(mask.translation())
+    }
+
+    fn point_is_fixed(self, point: usize) -> bool {
+        self.fixed.points.get(point).copied().unwrap_or(false)
+    }
+
+    fn columns(self, state: &State) -> Columns {
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut place = |dimension: usize| {
+            let start = blocks.last().map_or(0, |block| block.end);
+            (dimension > 0).then(|| {
+                blocks.push(start..start + dimension);
+                start
+            })
+        };
+        let poses = (0..state.poses.len())
+            .map(|camera| place(self.pose_dimension(camera)))
+            .collect();
+        let intrinsics = (0..state.intrinsics.len())
+            .map(|block| place(self.fixed.intrinsic_dimension(block)))
+            .collect();
+        let points = (0..state.points.len())
+            .map(|point| place(3 * usize::from(!self.point_is_fixed(point))))
+            .collect();
+        Columns {
+            poses,
+            intrinsics,
+            points,
+            blocks,
+        }
+    }
+
+    /// Length unit of the translation and point coordinates: the baseline norm under a fixed
+    /// baseline, else the root mean square point norm.
+    fn scale(self, state: &State) -> f64 {
+        match self.baseline_camera() {
+            Some(camera) => norm(&state.poses[camera].translation),
+            None => (state
+                .points
+                .iter()
+                .map(|point| dot(point, point))
+                .sum::<f64>()
+                / state.points.len() as f64)
+                .sqrt(),
+        }
+    }
+
+    fn model<'b>(&'b self, intrinsics: &'b [RadialCamera]) -> ObservationModel<'b> {
+        match self.measurements {
+            Measurements::Calibrated(measurements) => ObservationModel::from(measurements),
+            Measurements::Radial(measurements, groups) => {
+                radial_model(measurements, intrinsics, Some(groups))
+            }
+        }
+    }
+
+    /// The kernel's chart: `R ← exp(ω) R`; `t ← t + s δt`, an S² step of the direction for the
+    /// baseline camera, or `t ← exp(ω) t` when the center is held; `f ← f exp(δ)`, `k ← k + δ`
+    /// for the free leading intrinsics; `X ← X + s δX`.
+    fn retract(self, state: &State, scale: f64, step: &[f64]) -> State {
+        let columns = self.columns(state);
+        let mut next = state.clone();
+        for (camera, pose) in next.poses.iter_mut().enumerate() {
+            let Some(mut column) = columns.poses[camera] else {
+                continue;
+            };
+            let mask = self.pose_mask(camera);
+            let update = mask.rotation().then(|| {
+                column += 3;
+                manifold::exp_so3(&[step[column - 3], step[column - 2], step[column - 1]])
+            });
+            let translation = if mask.translation() && Some(camera) == self.baseline_camera() {
+                let (baseline, direction, basis) = s2_frame(pose);
+                let tangent = [step[column], step[column + 1]];
+                manifold::retract_s2(&direction, &basis, &tangent).map(|value| baseline * value)
+            } else if mask.translation() {
+                std::array::from_fn(|axis| pose.translation[axis] + scale * step[column + axis])
+            } else if let Some(update) = update {
+                rotate(&update, &pose.translation)
+            } else {
+                pose.translation
+            };
+            let rotation = update.map_or(pose.rotation, |update| {
+                manifold::mat_mul(&update, &pose.rotation)
+            });
+            *pose = RelativePose::new(rotation, translation);
+        }
+        for (block, camera) in next.intrinsics.iter_mut().enumerate() {
+            let Some(column) = columns.intrinsics[block] else {
+                continue;
+            };
+            let free = self.fixed.intrinsic_dimension(block);
+            let mut delta = [0.0; 3];
+            delta[..free].copy_from_slice(&step[column..column + free]);
+            let focal = camera.focal * delta[0].exp();
+            *camera = RadialCamera::new(focal, camera.k1 + delta[1], camera.k2 + delta[2]);
+        }
+        for (point, position) in next.points.iter_mut().enumerate() {
+            if let Some(column) = columns.points[point] {
+                *position =
+                    std::array::from_fn(|axis| position[axis] + scale * step[column + axis]);
+            }
+        }
+        next
+    }
+}
+
+/// Weighted residuals, the cost and, on request, the weighted chart Jacobian at `state`.
+fn evaluate(
+    problem: Problem<'_>,
+    state: &State,
+    scale: f64,
+    with_jacobian: bool,
+) -> (DVector<f64>, f64, Option<DMatrix<f64>>) {
+    let model = problem.model(&state.intrinsics);
+    let columns = problem.columns(state);
+    let dimension = columns.blocks.last().map_or(0, |block| block.end);
+    let priors = problem.priors;
+    let prior_rows = 6 * priors.poses.len() + 3 * (priors.points.len() + priors.intrinsics.len());
+    let rows = 2 * model.observation_count() + prior_rows;
+    let mut residual = DVector::zeros(rows);
+    let mut jacobian = with_jacobian.then(|| DMatrix::zeros(rows, dimension));
+    let mut cost = 0.0;
+    for (point, world) in state.points.iter().enumerate() {
+        for observation in model.offsets()[point]..model.offsets()[point + 1] {
+            let camera = model.camera(observation);
+            let pose = state.poses[camera];
+            let camera_point = transform(&pose, world);
+            let projection = model
+                .project(observation, &camera_point)
+                .expect("oracle states stay in the projection domain");
+            let inverse_sigma = problem.noise.inverse_standard_deviation(observation);
+            let whitened = norm(&projection.residual) * inverse_sigma;
+            cost += problem.loss.cost(whitened);
+            let sqrt_weight = inverse_sigma * problem.loss.sqrt_weight(whitened);
+            let row = 2 * observation;
+            for axis in 0..2 {
+                residual[row + axis] = sqrt_weight * projection.residual[axis];
+            }
+            let Some(jacobian) = jacobian.as_mut() else {
+                continue;
+            };
+            // Each column is the motion of the camera point along one chart coordinate.
+            let mut motions = Vec::new();
+            if let Some(column) = columns.points[point] {
+                let along = |axis| pose.rotation.map(|row| scale * row[axis]);
+                motions.extend((0..3).map(|axis| (column + axis, along(axis))));
+            }
+            if let Some(mut column) = columns.poses[camera] {
+                let mask = problem.pose_mask(camera);
+                if mask.rotation() {
+                    // exp(ω) R X ≈ R X + ω × R X; a held center rotates t as well.
+                    let lever = match mask.translation() {
+                        true => rotate(&pose.rotation, world),
+                        false => camera_point,
+                    };
+                    motions.extend((0..3).map(|axis| (column + axis, cross(&unit(axis), &lever))));
+                    column += 3;
+                }
+                if mask.translation() {
+                    let translation = problem.translation_motions(camera, &pose, scale);
+                    motions.extend((column..).zip(translation));
+                }
+            }
+            for (column, motion) in motions {
+                for axis in 0..2 {
+                    jacobian[(row + axis, column)] =
+                        sqrt_weight * dot(&projection.jacobian[axis], &motion);
+                }
+            }
+            if let Some(block) = model.intrinsic_group(camera)
+                && let Some(column) = columns.intrinsics[block]
+            {
+                let derivative = model
+                    .intrinsic_jacobian(observation, &camera_point)
+                    .expect("oracle states stay in the intrinsic domain");
+                let free = problem.fixed.intrinsic_dimension(block);
+                for axis in 0..2 {
+                    for parameter in 0..free {
+                        jacobian[(row + axis, column + parameter)] =
+                            sqrt_weight * derivative[axis][parameter];
+                    }
+                }
+            }
+        }
+    }
+    // A prior adds the rows L r and L ∂r/∂c for each of its chart columns c.
+    let mut row = 2 * model.observation_count();
+    let mut add_prior = |sqrt_information: DMatrix<f64>,
+                         prior_residual: DVector<f64>,
+                         derivatives: Vec<(usize, DVector<f64>)>| {
+        let weighted = &sqrt_information * prior_residual;
+        let count = weighted.len();
+        cost += 0.5 * weighted.norm_squared();
+        residual.rows_mut(row, count).copy_from(&weighted);
+        if let Some(jacobian) = jacobian.as_mut() {
+            for (column, derivative) in derivatives {
+                let weighted = &sqrt_information * derivative;
+                jacobian
+                    .view_mut((row, column), (count, 1))
+                    .copy_from(&weighted);
+            }
+        }
+        row += count;
+    };
+    for prior in priors.poses {
+        let pose = state.poses[prior.camera];
+        let mean_inverse = transpose(&prior.mean.rotation);
+        let rotation = manifold::log_so3(&manifold::mat_mul(&pose.rotation, &mean_inverse));
+        let translation = (0..3).map(|axis| pose.translation[axis] - prior.mean.translation[axis]);
+        let prior_residual = DVector::from_iterator(6, rotation.into_iter().chain(translation));
+        let mut derivatives = Vec::new();
+        if let Some(mut column) = columns.poses[prior.camera] {
+            let mask = problem.pose_mask(prior.camera);
+            if mask.rotation() {
+                // Log(exp(ω) E) ≈ Log(E) + J_l⁻¹(Log E) ω.
+                let inverse = manifold::so3_left_jacobian_inverse(&rotation);
+                for axis in 0..3 {
+                    let moved = match mask.translation() {
+                        true => [0.0; 3],
+                        false => cross(&unit(axis), &pose.translation),
+                    };
+                    let rows = inverse.map(|row| row[axis]).into_iter().chain(moved);
+                    derivatives.push((column + axis, DVector::from_iterator(6, rows)));
+                }
+                column += 3;
+            }
+            if mask.translation() {
+                let translation = problem.translation_motions(prior.camera, &pose, scale);
+                for (column, motion) in (column..).zip(translation) {
+                    let rows = [0.0; 3].into_iter().chain(motion);
+                    derivatives.push((column, DVector::from_iterator(6, rows)));
+                }
+            }
+        }
+        add_prior(
+            DMatrix::from_fn(6, 6, |row, column| prior.sqrt_information[row][column]),
+            prior_residual,
+            derivatives,
+        );
+    }
+    for prior in priors.points {
+        let point = state.points[prior.point];
+        let prior_residual = DVector::from_fn(3, |axis, _| point[axis] - prior.mean[axis]);
+        let derivatives = columns.points[prior.point].map_or_else(Vec::new, |column| {
+            let along = |axis| DVector::from_fn(3, |row, _| scale * unit(axis)[row]);
+            (0..3).map(|axis| (column + axis, along(axis))).collect()
+        });
+        let sqrt_information =
+            DMatrix::from_fn(3, 3, |row, column| prior.sqrt_information[row][column]);
+        add_prior(sqrt_information, prior_residual, derivatives);
+    }
+    for prior in priors.intrinsics {
+        let camera = state.intrinsics[prior.intrinsic];
+        let differences = [
+            (camera.focal / prior.focal).ln(),
+            camera.k1 - prior.k1,
+            camera.k2 - prior.k2,
+        ];
+        let free = problem.fixed.intrinsic_dimension(prior.intrinsic);
+        let derivatives = columns.intrinsics[prior.intrinsic].map_or_else(Vec::new, |column| {
+            let along = |parameter| DVector::from_fn(3, |row, _| unit(parameter)[row]);
+            (0..free)
+                .map(|parameter| (column + parameter, along(parameter)))
+                .collect()
+        });
+        let sqrt_information =
+            DMatrix::from_fn(3, 3, |row, column| prior.sqrt_information[row][column]);
+        add_prior(
+            sqrt_information,
+            DVector::from_row_slice(&differences),
+            derivatives,
+        );
+    }
+    (residual, cost, jacobian)
+}
+
+/// One damped Gauss-Newton step of the whole problem at `state`.
+fn lm_step(problem: Problem<'_>, state: &State, damping: f64, roles: PointRoles<'_>) -> OracleStep {
+    assert!(
+        roles.held.is_empty() && roles.inactive.is_empty(),
+        "the oracle does not model held or inactive points"
+    );
+    let scale = problem.scale(state);
+    let (residual, cost, jacobian) = evaluate(problem, state, scale, true);
+    let jacobian = jacobian.expect("requested");
+    let hessian = jacobian.transpose() * &jacobian;
+    let gradient = jacobian.transpose() * &residual;
+    // Marquardt diagonal, floored at 64 ε of each block's largest curvature (unit curvature for a
+    // block without any).
+    let mut diagonal = hessian.diagonal();
+    for block in problem.columns(state).blocks {
+        let largest = block
+            .clone()
+            .map(|index| diagonal[index])
+            .fold(0.0, f64::max);
+        let floor = if largest > 0.0 {
+            64.0 * f64::EPSILON * largest
+        } else {
+            1.0
+        };
+        for index in block {
+            diagonal[index] = diagonal[index].max(floor);
+        }
+    }
+    let damped = &hessian + DMatrix::from_diagonal(&(damping * diagonal));
+    // Jacobi scaling keeps the dense factorization as accurate as the sparse one.
+    let jacobi = damped.diagonal().map(|value| value.sqrt().recip());
+    let scaled = DMatrix::from_fn(damped.nrows(), damped.ncols(), |row, column| {
+        jacobi[row] * damped[(row, column)] * jacobi[column]
+    });
+    let step = scaled
+        .cholesky()
+        .expect("the damped system is positive definite")
+        .solve(&-gradient.component_mul(&jacobi))
+        .component_mul(&jacobi);
+    let predicted_reduction = -(gradient.dot(&step) + 0.5 * step.dot(&(&hessian * &step)));
+    let candidate = problem.retract(state, scale, step.as_slice());
+    let (_, candidate_cost, _) = evaluate(problem, &candidate, scale, false);
+    OracleStep {
+        cost,
+        predicted_reduction,
+        candidate,
+        candidate_cost,
+    }
+}
+
+/// `a ⊟ b` in chart units over every block, fixed ones included, as (pose and intrinsic part,
+/// point part).
+fn chart_difference(a: &State, b: &State, scale: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut cameras = Vec::new();
+    for (a, b) in a.poses.iter().zip(&b.poses) {
+        let rotation = manifold::mat_mul(&a.rotation, &transpose(&b.rotation));
+        cameras.extend(manifold::log_so3(&rotation));
+        cameras.extend((0..3).map(|axis| (a.translation[axis] - b.translation[axis]) / scale));
+    }
+    for (a, b) in a.intrinsics.iter().zip(&b.intrinsics) {
+        cameras.extend([(a.focal / b.focal).ln(), a.k1 - b.k1, a.k2 - b.k2]);
+    }
+    let points = a.points.iter().zip(&b.points);
+    let points = points.flat_map(|(a, b)| (0..3).map(move |axis| (a[axis] - b[axis]) / scale));
+    (cameras, points.collect())
+}
+
+/// Relative differences between a driver's first LM iteration and the oracle.
+#[derive(Debug)]
+struct Agreement {
+    camera_step: f64,
+    point_step: f64,
+    predicted_reduction: f64,
+    accepted_cost: f64,
+}
+
+impl Agreement {
+    fn largest(&self) -> f64 {
+        [
+            self.camera_step,
+            self.point_step,
+            self.predicted_reduction,
+            self.accepted_cost,
+        ]
+        .into_iter()
+        .fold(0.0, f64::max)
+    }
+}
+
+/// Compare a driver's one-iteration solve from `initial` to `refined` with the oracle.
+fn agreement(
+    problem: Problem<'_>,
+    initial: &State,
+    refined: &State,
+    report: &SparseBundleAdjustmentReport,
+) -> Agreement {
+    let counts = (report.iteration_count, report.accepted_step_count);
+    assert_eq!(counts, (1, 1), "{report:#?}");
+    let scale = problem.scale(initial);
+    assert!(relative(report.normalization_scale, scale) <= 1e-14);
+    let oracle = lm_step(
+        problem,
+        initial,
+        report.initial_damping,
+        PointRoles::default(),
+    );
+    assert!(relative(report.initial_cost, oracle.cost) <= 1e-12);
+    let (camera_error, point_error) = chart_difference(refined, &oracle.candidate, scale);
+    let (camera_step, point_step) = chart_difference(&oracle.candidate, initial, scale);
+    let gain = report
+        .last_gain_ratio
+        .expect("an accepted step has a gain ratio");
+    let predicted_reduction = (report.initial_cost - report.final_cost) / gain;
+    // Without free camera coordinates the camera error is absolute.
+    let camera_step = norm(&camera_step);
+    Agreement {
+        camera_step: norm(&camera_error) / if camera_step > 0.0 { camera_step } else { 1.0 },
+        point_step: norm(&point_error) / norm(&point_step),
+        predicted_reduction: relative(predicted_reduction, oracle.predicted_reduction),
+        accepted_cost: relative(report.final_cost, oracle.candidate_cost),
+    }
+}
+
+/// The coordinates a problem holds come back bit for bit: fixed poses and points, the rotation of
+/// a translation-only camera and the fixed intrinsic parameters. A fixed baseline keeps its length.
+fn assert_held_coordinates(problem: Problem<'_>, initial: &State, refined: &State) {
+    let name = problem.name;
+    for (camera, (before, after)) in initial.poses.iter().zip(&refined.poses).enumerate() {
+        let mask = problem.pose_mask(camera);
+        if !mask.rotation() {
+            assert_eq!(after.rotation, before.rotation, "{name}: camera {camera}");
+        }
+        if mask.is_fixed() {
+            assert_eq!(
+                after.translation, before.translation,
+                "{name}: camera {camera}"
+            );
+        }
+    }
+    for (point, (before, after)) in initial.points.iter().zip(&refined.points).enumerate() {
+        if problem.point_is_fixed(point) {
+            assert_eq!(after, before, "{name}: point {point}");
+        }
+    }
+    let values = |camera: &RadialCamera| [camera.focal, camera.k1, camera.k2];
+    for (block, (before, after)) in initial
+        .intrinsics
+        .iter()
+        .zip(&refined.intrinsics)
+        .enumerate()
+    {
+        let free = problem.fixed.intrinsic_dimension(block);
+        assert_eq!(
+            values(after)[free..],
+            values(before)[free..],
+            "{name}: block {block}"
+        );
+    }
+    if let Some(camera) = problem.baseline_camera() {
+        let length = |state: &State| norm(&state.poses[camera].translation);
+        assert!(
+            relative(length(refined), length(initial)) <= 1e-14,
+            "{name}"
+        );
+    }
+}
+
+fn s2_frame(pose: &RelativePose) -> (f64, [f64; 3], [[f64; 3]; 2]) {
+    let baseline = norm(&pose.translation);
+    let direction = pose.translation.map(|value| value / baseline);
+    (baseline, direction, manifold::s2_tangent_basis(&direction))
+}
+
+fn relative(value: f64, reference: f64) -> f64 {
+    (value - reference).abs() / reference.abs()
+}
+
+fn norm(vector: &[f64]) -> f64 {
+    vector.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+fn dot(left: &[f64; 3], right: &[f64; 3]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| left * right)
+        .sum()
+}
+
+fn cross(left: &[f64; 3], right: &[f64; 3]) -> [f64; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn rotate(rotation: &[[f64; 3]; 3], vector: &[f64; 3]) -> [f64; 3] {
+    rotation.map(|row| dot(&row, vector))
+}
+
+fn transpose(rotation: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|row| rotation.map(|entries| entries[row]))
+}
+
+fn unit(axis: usize) -> [f64; 3] {
+    std::array::from_fn(|coordinate| f64::from(u8::from(coordinate == axis)))
+}
+
+const CAMERA_TO_GROUP: [usize; 8] = [0, 1, 2, 0, 1, 2, 0, 1];
+/// Agreement every first step must reach.
+const TOLERANCE: f64 = 1e-9;
+
+/// One truth seen as pixels, bearings and centered radial pixels, a perturbed initial state,
+/// and the fixed-block masks, pose masks, noise and priors the cases combine.
+struct Scene {
+    initial: State,
+    pixels: Vec<PixelObservation>,
+    bearings: Vec<AngularObservation>,
+    centered: Vec<PixelObservation>,
+    offsets: Vec<usize>,
+    cameras: Vec<crate::kernel::PinholeCamera>,
+    pixel_sigmas: Vec<f64>,
+    angular_sigmas: Vec<f64>,
+    fixed_cameras: Vec<bool>,
+    all_cameras: Vec<bool>,
+    fixed_points: Vec<bool>,
+    fixed_intrinsics: Vec<bool>,
+    all_intrinsics: Vec<bool>,
+    masks: Vec<PoseVariables>,
+    translation_masks: Vec<PoseVariables>,
+    pose_priors: [PosePrior; 1],
+    point_priors: [PointPrior; 1],
+    intrinsic_priors: [RadialIntrinsicPrior; 1],
+}
+
+/// The shared fixture's geometry and tracks are the truth. Its observations are remade with up to
+/// 0.3 px of noise per axis and an outlier of (6, −3) px on every eleventh observation, so that no
+/// cost is near zero after a step and the robust loss down-weights some residuals.
+fn scene() -> Scene {
+    let truth = fixture(CAMERA_TO_GROUP.len(), 64, 4);
+    let groups = [
+        RadialCamera::new(500.0, -0.06, 0.012),
+        RadialCamera::new(520.0, 0.04, -0.008),
+        RadialCamera::new(480.0, -0.02, 0.004),
+    ];
+    let (mut pixels, mut bearings, mut centered) = (Vec::new(), Vec::new(), Vec::new());
+    for (observation, measured) in truth.observations.iter().enumerate() {
+        let camera = measured.camera;
+        let point = truth
+            .offsets
+            .partition_point(|&offset| offset <= observation)
+            - 1;
+        let seen = transform(&truth.poses[camera], &truth.points[point]);
+        let normalized = [seen[0] / seen[2], seen[1] / seen[2]];
+        let phase = observation as f64;
+        let outlier = if observation % 11 == 5 { 6.0 } else { 0.0 };
+        let noise = [
+            0.3 * (1.7 * phase + 0.2).sin() + outlier,
+            0.3 * (2.3 * phase).cos() - 0.5 * outlier,
+        ];
+        let pinhole = truth.cameras[camera];
+        let pixel = [
+            pinhole.fx * normalized[0] + pinhole.cx + noise[0],
+            pinhole.fy * normalized[1] + pinhole.cy + noise[1],
+        ];
+        pixels.push(PixelObservation::new(camera, pixel));
+        let ray = [
+            (pixel[0] - pinhole.cx) / pinhole.fx,
+            (pixel[1] - pinhole.cy) / pinhole.fy,
+            1.0,
+        ];
+        bearings.push(AngularObservation::new(camera, ray));
+        let radial = groups[CAMERA_TO_GROUP[camera]];
+        let squared = normalized[0] * normalized[0] + normalized[1] * normalized[1];
+        let distortion = 1.0 + radial.k1 * squared + radial.k2 * squared * squared;
+        let distorted =
+            std::array::from_fn(|axis| radial.focal * distortion * normalized[axis] + noise[axis]);
+        centered.push(PixelObservation::new(camera, distorted));
+    }
+    let poses = truth.poses.iter().enumerate().map(|(camera, pose)| {
+        let phase = camera as f64;
+        let update = manifold::exp_so3(&[0.002 * phase.sin(), -0.0015 * phase.cos(), 0.001]);
+        let translation =
+            std::array::from_fn(|axis| pose.translation[axis] + 0.01 * (phase + axis as f64).cos());
+        match camera {
+            0 => *pose,
+            _ => RelativePose::new(manifold::mat_mul(&update, &pose.rotation), translation),
+        }
+    });
+    let points = truth.points.iter().enumerate().map(|(point, position)| {
+        let phase = 0.7 * point as f64;
+        std::array::from_fn(|axis| position[axis] + 0.01 * (phase + 1.3 * axis as f64).sin())
+    });
+    let intrinsics = groups
+        .iter()
+        .map(|camera| RadialCamera::new(1.02 * camera.focal, camera.k1 + 0.02, camera.k2));
+    let sigmas =
+        (0..truth.observations.len()).map(|observation| 1.0 + 0.5 * (observation as f64).sin());
+    let sigmas: Vec<f64> = sigmas.collect();
+    let cameras = CAMERA_TO_GROUP.len();
+    let rotation_only = PoseVariables::FIXED.with_rotation(true);
+    let translation_only = PoseVariables::FIXED.with_translation(true);
+    // A lower-triangular square-root information couples the coordinates of each prior.
+    let lower = |diagonal: f64, row: usize, column: usize| {
+        diagonal * [0.0, 0.1, 1.0][usize::from(row >= column) + usize::from(row == column)]
+    };
+    Scene {
+        initial: State {
+            poses: poses.collect(),
+            points: points.collect(),
+            intrinsics: intrinsics.collect(),
+        },
+        pixels,
+        bearings,
+        centered,
+        offsets: truth.offsets,
+        cameras: truth.cameras,
+        angular_sigmas: sigmas.iter().map(|sigma| 2e-3 * sigma).collect(),
+        pixel_sigmas: sigmas,
+        fixed_cameras: (0..cameras).map(|camera| camera == 3).collect(),
+        all_cameras: vec![true; cameras],
+        fixed_points: (0..truth.points.len())
+            .map(|point| point == 0 || point == 5)
+            .collect(),
+        fixed_intrinsics: vec![true, false, false],
+        all_intrinsics: vec![true; groups.len()],
+        masks: vec![
+            PoseVariables::FIXED,
+            PoseVariables::FREE,
+            rotation_only,
+            translation_only,
+            PoseVariables::FREE,
+            rotation_only,
+            PoseVariables::FREE,
+            translation_only,
+        ],
+        translation_masks: (0..cameras)
+            .map(|camera| {
+                if camera == 0 {
+                    PoseVariables::FIXED
+                } else {
+                    translation_only
+                }
+            })
+            .collect(),
+        pose_priors: [PosePrior {
+            camera: 4,
+            mean: truth.poses[4],
+            sqrt_information: std::array::from_fn(|row| {
+                std::array::from_fn(|column| lower(if row < 3 { 300.0 } else { 30.0 }, row, column))
+            }),
+        }],
+        point_priors: [PointPrior {
+            point: 1,
+            mean: truth.points[1],
+            sqrt_information: std::array::from_fn(|row| {
+                std::array::from_fn(|column| lower(20.0, row, column))
+            }),
+        }],
+        intrinsic_priors: [RadialIntrinsicPrior {
+            intrinsic: 1,
+            focal: groups[1].focal,
+            k1: groups[1].k1,
+            k2: groups[1].k2,
+            sqrt_information: std::array::from_fn(|row| {
+                std::array::from_fn(|column| lower([20.0, 50.0, 50.0][row], row, column))
+            }),
+        }],
+    }
+}
+
+impl Scene {
+    fn calibrated_initial(&self) -> State {
+        State {
+            intrinsics: Vec::new(),
+            ..self.initial.clone()
+        }
+    }
+
+    fn priors(&self, intrinsics: bool) -> BundleAdjustmentPriors<'_> {
+        BundleAdjustmentPriors {
+            poses: &self.pose_priors,
+            points: &self.point_priors,
+            intrinsics: if intrinsics {
+                &self.intrinsic_priors[..]
+            } else {
+                &[]
+            },
+        }
+    }
+
+    /// Uniform poses, the free gauge, no fixed block or prior, L2 and unit noise.
+    fn problem<'a>(name: &'static str, measurements: Measurements<'a>) -> Problem<'a> {
+        Problem {
+            name,
+            measurements,
+            poses: Poses::Uniform(CameraPoseVariables::RotationAndTranslation),
+            gauge: ScaleGauge::Free,
+            fixed: FixedVariableBlocks::NONE,
+            priors: BundleAdjustmentPriors::NONE,
+            loss: Loss::L2,
+            noise: NoiseModel::Unit,
+        }
+    }
+
+    /// Pixel and angular problems over gauges, fixed blocks, priors, per-observation noise,
+    /// structure only, translation only and pose masks.
+    fn calibrated_problems(&self) -> Vec<Problem<'_>> {
+        let pixel = Self::problem(
+            "pixel",
+            Measurements::Calibrated(MultiViewMeasurements::Pixel {
+                observations: &self.pixels,
+                point_offsets: &self.offsets,
+                cameras: &self.cameras,
+            }),
+        );
+        let angular = Problem {
+            noise: NoiseModel::isotropic(2e-3),
+            ..Self::problem(
+                "angular",
+                Measurements::Calibrated(MultiViewMeasurements::Angular {
+                    observations: &self.bearings,
+                    point_offsets: &self.offsets,
+                }),
+            )
+        };
+        let fixed = FixedVariableBlocks {
+            camera_poses: &self.fixed_cameras,
+            points: &self.fixed_points,
+            ..FixedVariableBlocks::NONE
+        };
+        let baseline = ScaleGauge::FixedBaseline { camera: 2 };
+        let translation_only = Poses::Uniform(CameraPoseVariables::TranslationOnly);
+        with_losses(&[
+            pixel,
+            Problem {
+                name: "pixel, fixed baseline",
+                gauge: baseline,
+                ..pixel
+            },
+            angular,
+            Problem {
+                name: "pixel, fixed blocks, priors, per-observation noise, fixed baseline",
+                gauge: baseline,
+                fixed,
+                priors: self.priors(false),
+                noise: NoiseModel::PerObservation {
+                    standard_deviations: &self.pixel_sigmas,
+                },
+                ..pixel
+            },
+            Problem {
+                name: "angular, fixed blocks, priors, per-observation noise",
+                fixed,
+                priors: self.priors(false),
+                noise: NoiseModel::PerObservation {
+                    standard_deviations: &self.angular_sigmas,
+                },
+                ..angular
+            },
+            Problem {
+                name: "pixel, structure only",
+                fixed: FixedVariableBlocks {
+                    camera_poses: &self.all_cameras,
+                    ..FixedVariableBlocks::NONE
+                },
+                ..pixel
+            },
+            Problem {
+                name: "pixel, translation only, priors",
+                poses: translation_only,
+                priors: self.priors(false),
+                ..pixel
+            },
+            Problem {
+                name: "pixel, translation only, fixed baseline",
+                poses: translation_only,
+                gauge: baseline,
+                ..pixel
+            },
+            Problem {
+                name: "pixel, pose masks, fixed points, priors",
+                poses: Poses::Masks(&self.masks),
+                fixed: FixedVariableBlocks {
+                    points: &self.fixed_points,
+                    ..FixedVariableBlocks::NONE
+                },
+                priors: self.priors(false),
+                ..pixel
+            },
+            Problem {
+                name: "pixel, pose masks, fixed baseline on a translation-only camera",
+                poses: Poses::Masks(&self.masks),
+                gauge: ScaleGauge::FixedBaseline { camera: 3 },
+                ..pixel
+            },
+            Problem {
+                name: "angular, translation masks, fixed baseline",
+                poses: Poses::Masks(&self.translation_masks),
+                gauge: ScaleGauge::FixedBaseline { camera: 1 },
+                ..angular
+            },
+        ])
+    }
+
+    /// Grouped radial problems over gauges, fixed blocks, priors, per-observation noise,
+    /// partially free intrinsics and structure only.
+    fn radial_problems(&self) -> Vec<Problem<'_>> {
+        let measurements = SelfCalibratingMeasurements::new(&self.centered, &self.offsets);
+        let grouped = Self::problem(
+            "grouped",
+            Measurements::Radial(measurements, &CAMERA_TO_GROUP),
+        );
+        let baseline = ScaleGauge::FixedBaseline { camera: 2 };
+        with_losses(&[
+            grouped,
+            Problem {
+                name: "grouped, fixed baseline",
+                gauge: baseline,
+                ..grouped
+            },
+            Problem {
+                name: "grouped, fixed blocks, priors, per-observation noise, fixed baseline",
+                gauge: baseline,
+                fixed: FixedVariableBlocks {
+                    camera_poses: &self.fixed_cameras,
+                    points: &self.fixed_points,
+                    intrinsics: &self.fixed_intrinsics,
+                    intrinsic_dimensions: &[],
+                },
+                priors: self.priors(true),
+                noise: NoiseModel::PerObservation {
+                    standard_deviations: &self.pixel_sigmas,
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, partially free intrinsics, priors",
+                fixed: FixedVariableBlocks {
+                    intrinsic_dimensions: &[1, 2, 3],
+                    ..FixedVariableBlocks::NONE
+                },
+                priors: self.priors(true),
+                ..grouped
+            },
+            Problem {
+                name: "grouped, structure only",
+                fixed: FixedVariableBlocks {
+                    camera_poses: &self.all_cameras,
+                    intrinsics: &self.all_intrinsics,
+                    ..FixedVariableBlocks::NONE
+                },
+                ..grouped
+            },
+        ])
+    }
+}
+
+fn with_losses<'a>(problems: &[Problem<'a>]) -> Vec<Problem<'a>> {
+    let losses = [Loss::L2, Loss::Cauchy { scale: 1.0 }];
+    let problems = problems
+        .iter()
+        .flat_map(|&problem| losses.map(|loss| Problem { loss, ..problem }));
+    problems.collect()
+}
+
+/// A sparse camera solve. Retained PCG runs to a relative residual of 1e-13 without a direct
+/// fallback, so the step is the PCG step and agrees with the exact one.
+#[derive(Clone, Copy, Debug)]
+enum Solve {
+    Direct(DirectSchurAssembly),
+    /// Calibrated only.
+    DirectRecomputingPoints,
+    Iterative(RetainedSchurMatvec),
+}
+
+/// One iteration of the problem's sparse driver from `initial`.
+fn first_iteration(
+    problem: Problem<'_>,
+    initial: &State,
+    solve: Solve,
+) -> (State, SparseBundleAdjustmentReport) {
+    let options = Options {
+        loss: problem.loss,
+        ..Options::l2(1)
+    };
+    let pcg = |matvec| {
+        let options = IterativeSchurOptions::new().with_matvec(matvec);
+        options
+            .with_relative_tolerance(1e-13)
+            .with_direct_fallback(false)
+    };
+    let Problem {
+        gauge,
+        fixed,
+        priors,
+        noise,
+        ..
+    } = problem;
+    let (cameras, groups) = (initial.poses.len(), initial.intrinsics.len());
+    let mut refined = initial.clone();
+    let State {
+        poses,
+        points,
+        intrinsics,
+    } = &mut refined;
+    let report = match problem.measurements {
+        Measurements::Calibrated(measurements) => {
+            let workspace_options = match solve {
+                Solve::Direct(assembly) => SparseWorkspaceOptions::direct_with_assembly(
+                    SparsePointBackSubstitution::Cached,
+                    assembly,
+                ),
+                Solve::DirectRecomputingPoints => SparseWorkspaceOptions::direct_with_assembly(
+                    SparsePointBackSubstitution::Recompute,
+                    DirectSchurAssembly::Serial,
+                ),
+                Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+            };
+            let mut workspace = match problem.poses {
+                Poses::Uniform(variables) => {
+                    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_variables(
+                        cameras,
+                        measurements,
+                        gauge,
+                        fixed,
+                        variables,
+                        workspace_options,
+                    )
+                }
+                Poses::Masks(masks) => {
+                    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
+                        cameras,
+                        measurements,
+                        gauge,
+                        fixed,
+                        masks,
+                        workspace_options,
+                    )
+                }
+            }
+            .expect("the scene topology is valid");
+            refine_ba_multi_view_sparse_with_factors(
+                poses,
+                points,
+                measurements,
+                gauge,
+                fixed,
+                priors,
+                &mut workspace,
+                options,
+                noise,
+            )
+        }
+        Measurements::Radial(measurements, camera_to_group) => {
+            let mut workspace = match solve {
+                Solve::Direct(assembly) => {
+                    SparseSelfCalibrationWorkspace::try_new_grouped_with_direct_assembly(
+                        cameras,
+                        groups,
+                        camera_to_group,
+                        measurements,
+                        gauge,
+                        fixed,
+                        assembly,
+                    )
+                }
+                Solve::DirectRecomputingPoints => unreachable!("calibrated only"),
+                Solve::Iterative(matvec) => {
+                    SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
+                        cameras,
+                        groups,
+                        camera_to_group,
+                        measurements,
+                        gauge,
+                        fixed,
+                        pcg(matvec),
+                    )
+                }
+            }
+            .expect("the scene topology is valid");
+            refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                poses,
+                points,
+                intrinsics,
+                camera_to_group,
+                measurements,
+                gauge,
+                fixed,
+                priors,
+                &mut workspace,
+                options,
+                noise,
+            )
+        }
+    }
+    .expect("the scene is a valid problem");
+    let retained = usize::from(matches!(solve, Solve::Iterative(_)));
+    assert_eq!(report.retained_camera_steps, retained, "{report:#?}");
+    (refined, report)
+}
+
+/// Check the first iteration of every problem under every solve; return the largest difference.
+/// A problem without free camera coordinates has no PCG solve.
+fn assert_first_steps_agree(problems: &[Problem<'_>], initial: &State, solves: &[Solve]) -> f64 {
+    let mut largest = 0.0_f64;
+    for &problem in problems {
+        let columns = problem.columns(initial);
+        let camera_free = columns
+            .poses
+            .iter()
+            .chain(&columns.intrinsics)
+            .any(Option::is_some);
+        for &solve in solves {
+            if !camera_free && matches!(solve, Solve::Iterative(_)) {
+                continue;
+            }
+            let (refined, report) = first_iteration(problem, initial, solve);
+            assert_held_coordinates(problem, initial, &refined);
+            let agreement = agreement(problem, initial, &refined, &report);
+            let (name, loss) = (problem.name, problem.loss);
+            assert!(
+                agreement.largest() <= TOLERANCE,
+                "{name}, {loss:?}, {solve:?}: {agreement:?}"
+            );
+            largest = largest.max(agreement.largest());
+        }
+    }
+    largest
+}
+
+const ITERATIVE: [Solve; 4] = [
+    Solve::Iterative(RetainedSchurMatvec::Fused),
+    Solve::Iterative(RetainedSchurMatvec::Recomputed),
+    Solve::Iterative(RetainedSchurMatvec::RecomputedParallel { threads: 3 }),
+    Solve::Iterative(RetainedSchurMatvec::PointMajorParallel { threads: 3 }),
+];
+
+/// Direct solves of either kind, and the retained operators self-calibration supports.
+const RADIAL_SOLVES: [Solve; 5] = [
+    Solve::Direct(DirectSchurAssembly::Serial),
+    Solve::Direct(DirectSchurAssembly::Parallel { threads: 3 }),
+    ITERATIVE[0],
+    ITERATIVE[1],
+    ITERATIVE[3],
+];
+
+/// The chart Jacobian is the derivative of the residuals along the chart, and its gradient that
+/// of the cost.
+#[test]
+fn oracle_jacobian_matches_finite_differences_of_the_chart() {
+    let scene = scene();
+    let calibrated = scene.calibrated_initial();
+    let problems = scene
+        .calibrated_problems()
+        .into_iter()
+        .map(|problem| (problem, &calibrated));
+    let radial = scene
+        .radial_problems()
+        .into_iter()
+        .map(|problem| (problem, &scene.initial));
+    for (problem, state) in problems.chain(radial) {
+        let scale = problem.scale(state);
+        let (residual, _, jacobian) = evaluate(problem, state, scale, true);
+        let jacobian = jacobian.expect("requested");
+        let direction = DVector::from_fn(jacobian.ncols(), |index, _| {
+            1e-3 * (0.37 * index as f64 + 0.1).sin()
+        });
+        let step = 1e-4;
+        let at = |sign: f64| {
+            let moved = problem.retract(state, scale, (sign * step * &direction).as_slice());
+            evaluate(problem, &moved, scale, false)
+        };
+        let ((forward, forward_cost, _), (backward, backward_cost, _)) = (at(1.0), at(-1.0));
+        let slope = (forward_cost - backward_cost) / (2.0 * step);
+        let gradient = (jacobian.transpose() * &residual).dot(&direction);
+        let name = problem.name;
+        assert!(
+            relative(slope, gradient) < 1e-6,
+            "{name}: {slope} vs {gradient}"
+        );
+        if problem.loss == Loss::L2 {
+            // Constant weights: the residuals themselves are linearized.
+            let linear = &jacobian * &direction;
+            let error = ((forward - backward) / (2.0 * step) - &linear).norm() / linear.norm();
+            assert!(error < 1e-6, "{name}: {error:e}");
+        }
+    }
+}
+
+#[test]
+fn calibrated_direct_first_step_matches_the_oracle() {
+    let scene = scene();
+    let solves = [
+        Solve::Direct(DirectSchurAssembly::Serial),
+        Solve::Direct(DirectSchurAssembly::Parallel { threads: 3 }),
+        Solve::DirectRecomputingPoints,
+    ];
+    let problems = scene.calibrated_problems();
+    let largest = assert_first_steps_agree(&problems, &scene.calibrated_initial(), &solves);
+    eprintln!("calibrated direct: largest relative difference {largest:e}");
+}
+
+#[test]
+fn calibrated_iterative_first_step_matches_the_oracle() {
+    let scene = scene();
+    let problems = scene.calibrated_problems();
+    let largest = assert_first_steps_agree(&problems, &scene.calibrated_initial(), &ITERATIVE);
+    eprintln!("calibrated iterative: largest relative difference {largest:e}");
+}
+
+#[test]
+fn self_calibrating_first_step_matches_the_oracle() {
+    let scene = scene();
+    let largest =
+        assert_first_steps_agree(&scene.radial_problems(), &scene.initial, &RADIAL_SOLVES);
+    eprintln!("self-calibrating: largest relative difference {largest:e}");
+}

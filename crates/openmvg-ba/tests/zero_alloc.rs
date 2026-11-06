@@ -4,6 +4,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "faer")]
+use openmvg_ba::PoseVariables;
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::BundleAdjustmentPriors,
     multi_view::CalibratedBundleAdjustmentProblem, multi_view::FixedVariableBlocks,
@@ -15,18 +17,17 @@ use openmvg_ba::kernel::{
     multi_view::self_calibration::SelfCalibratingMeasurements,
     multi_view::self_calibration::SelfCalibrationWorkspace, two_view::TwoViewMeasurements,
 };
-#[cfg(all(feature = "faer", feature = "parallel"))]
-use openmvg_ba::kernel::{
-    multi_view::sparse::DirectSchurAssembly, multi_view::sparse::SparseWorkspaceOptions,
-};
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::{
-    multi_view::sparse::IterativeSchurOptions, multi_view::sparse::RetainedCrossPrecision,
-    multi_view::sparse::RetainedSchurMatvec, multi_view::sparse::SparseBundleAdjustmentWorkspace,
-    multi_view::sparse::SparseCameraSolver, multi_view::sparse::SparseSelfCalibrationWorkspace,
+    multi_view::sparse::DirectSchurAssembly, multi_view::sparse::IterativeSchurOptions,
+    multi_view::sparse::RetainedCrossPrecision, multi_view::sparse::RetainedSchurMatvec,
+    multi_view::sparse::SparseBundleAdjustmentWorkspace, multi_view::sparse::SparseCameraSolver,
+    multi_view::sparse::SparseSelfCalibrationWorkspace, multi_view::sparse::SparseWorkspaceOptions,
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{self, NoiseModel, Options};
+#[cfg(feature = "faer")]
+use openmvg_core::camera::{BrownConradyCamera, Camera, RadialDistortion, TangentialDistortion};
 
 struct CountingAllocator;
 
@@ -476,6 +477,113 @@ fn main() {
     let mut track_classifications = [MultiViewTrackClassification::Stable; 8];
     let mut triangulation_reports = [MultiViewTriangulationReport::default(); 8];
     let track_selection = [true, false, true, false, true, false, true, false];
+    // The workspaces the native adjuster builds: the calibrated pose-mask constructor with its
+    // direct options, with the column-owned direct assembly and the point-major operator that it
+    // selects on larger problems, and with a fixed distorted lens; and the grouped
+    // self-calibration constructors with the same three policies.
+    #[cfg(feature = "faer")]
+    let distorted_cameras: [Camera; 3] = std::array::from_fn(|_| {
+        Camera::BrownConrady(
+            BrownConradyCamera::try_new(
+                openmvg_core::camera::PinholeCamera::try_new(500.0, 500.0, 320.0, 240.0).unwrap(),
+                RadialDistortion::K1K2(-0.02, 0.003),
+                TangentialDistortion::P1P2(0.001, -0.0005),
+            )
+            .unwrap(),
+        )
+    });
+    #[cfg(feature = "faer")]
+    let (native_start, native_fixed, native_self_fixed, mut native_cases, mut native_grouped) = {
+        let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+        let masks = [
+            PoseVariables::FIXED,
+            PoseVariables::FREE,
+            PoseVariables::FIXED.with_translation(true),
+        ];
+        let fixed = FixedVariableBlocks {
+            camera_poses: &[true, false, false],
+            points: &[false; 8],
+            intrinsics: &[],
+            intrinsic_dimensions: &[],
+        };
+        let self_fixed = FixedVariableBlocks {
+            intrinsics: &[false, false],
+            intrinsic_dimensions: &[3, 3],
+            ..fixed
+        };
+        let pixel = MultiViewMeasurements::Pixel {
+            observations: &multi_observations,
+            point_offsets: &multi_offsets,
+            cameras: &multi_cameras,
+        };
+        let distorted = MultiViewMeasurements::FixedPerspective {
+            observations: &multi_observations,
+            point_offsets: &multi_offsets,
+            cameras: &distorted_cameras,
+        };
+        // Without `parallel` the point-major operator would spawn scoped threads.
+        let iterative = IterativeSchurOptions::new()
+            .with_relative_tolerance(1e-1)
+            .with_direct_fallback(false)
+            .with_matvec(if cfg!(feature = "parallel") {
+                RetainedSchurMatvec::PointMajorParallel { threads: 2 }
+            } else {
+                RetainedSchurMatvec::Fused
+            });
+        let mut cases = [
+            (pixel, SparseWorkspaceOptions::direct_auto()),
+            (pixel, SparseWorkspaceOptions::direct_parallel(2)),
+            (pixel, SparseWorkspaceOptions::iterative_schur(iterative)),
+            (distorted, SparseWorkspaceOptions::direct_auto()),
+        ]
+        .map(|(measurements, options)| {
+            let workspace =
+                SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
+                    3,
+                    measurements,
+                    gauge,
+                    fixed,
+                    &masks,
+                    options,
+                )
+                .unwrap();
+            (measurements, workspace)
+        });
+        // The iterative workspace keeps its exact final-rank storage lazy, like the iterative
+        // cases above; reserving it is a no-op for the others.
+        for (_, workspace) in &mut cases {
+            workspace.try_reserve_direct_storage().unwrap();
+        }
+        let self_measurements =
+            SelfCalibratingMeasurements::new(&self_observations, &multi_offsets);
+        let direct = |assembly| {
+            SparseSelfCalibrationWorkspace::try_new_grouped_with_direct_assembly(
+                3,
+                2,
+                &[0, 0, 1],
+                self_measurements,
+                gauge,
+                self_fixed,
+                assembly,
+            )
+        };
+        let grouped = [
+            direct(DirectSchurAssembly::Auto),
+            direct(DirectSchurAssembly::Parallel { threads: 2 }),
+            SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
+                3,
+                2,
+                &[0, 0, 1],
+                self_measurements,
+                gauge,
+                self_fixed,
+                iterative,
+            ),
+        ]
+        .map(Result::unwrap);
+        let start = (multi_poses, multi_points, self_cameras);
+        (start, fixed, self_fixed, cases, grouped)
+    };
     ALLOCATIONS.store(0, Ordering::SeqCst);
     let _ = multi_problem
         .evaluate(
@@ -764,6 +872,44 @@ fn main() {
         NoiseModel::Unit,
     )
     .unwrap();
+    #[cfg(feature = "faer")]
+    {
+        let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+        for (measurements, workspace) in &mut native_cases {
+            let (mut poses, mut points, _) = native_start;
+            let _ =
+                openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
+                    &mut poses,
+                    &mut points,
+                    *measurements,
+                    gauge,
+                    native_fixed,
+                    BundleAdjustmentPriors::NONE,
+                    workspace,
+                    Options::l2(2),
+                    NoiseModel::Unit,
+                )
+                .unwrap();
+        }
+        for workspace in &mut native_grouped {
+            let (mut poses, mut points, cameras) = native_start;
+            let mut groups = [cameras[0], cameras[2]];
+            let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut poses,
+                &mut points,
+                &mut groups,
+                &[0, 0, 1],
+                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                gauge,
+                native_self_fixed,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+            .unwrap();
+        }
+    }
 
     assert_eq!(ALLOCATIONS.load(Ordering::SeqCst), 0);
 }
