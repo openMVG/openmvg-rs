@@ -9,7 +9,9 @@
 //! Such points are nuisance parameters: they must neither be optimized nor veto the cameras. The
 //! adjuster therefore solves and certifies the problem without them, keeps them at their input
 //! position, and reports them. During the solve, a step that would make a point degenerate keeps
-//! that point at its previous position instead.
+//! that point at its previous position instead. A point that rejects the step anyway, because the
+//! camera step puts a camera on it or puts it behind a camera, holds every camera back: it is weak
+//! at the end, and the solve is repeated without it.
 
 use nalgebra::Point3;
 use openmvg_core::model::WorldToCameraPose;

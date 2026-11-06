@@ -10,7 +10,7 @@ use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 #[test]
 fn calibrated_structure_only_solve_supports_zero_camera_dimension() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -54,7 +54,7 @@ fn calibrated_structure_only_solve_supports_zero_camera_dimension() {
 #[test]
 fn calibrated_sparse_zero_budget_reports_its_initial_damping() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -90,7 +90,7 @@ fn calibrated_sparse_zero_budget_reports_its_initial_damping() {
 #[test]
 fn calibrated_sparse_initial_damping_override_is_reported_and_validated() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -136,7 +136,7 @@ fn calibrated_sparse_initial_damping_override_is_reported_and_validated() {
 #[test]
 fn calibrated_fixed_gauge_solve_certifies_full_rank_on_a_sparse_reduced_system() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -174,7 +174,7 @@ fn calibrated_fixed_gauge_solve_certifies_full_rank_on_a_sparse_reduced_system()
 #[test]
 fn calibrated_direct_solve_holds_fixed_blocks_with_pose_and_point_priors() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

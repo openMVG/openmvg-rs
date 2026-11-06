@@ -14,6 +14,7 @@ use super::pattern::{
 use super::topology::ReducedLayout;
 use super::{SparseScatter, SparseWorkspace};
 use crate::kernel::multi_view::BundleAdjustmentBlock;
+use crate::kernel::multi_view::PixelObservation;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements;
 use crate::kernel::multi_view::sparse::SparseTopology;
@@ -28,16 +29,16 @@ use crate::kernel::multi_view::sparse::api::{
 use crate::kernel::multi_view::{
     FixedVariableBlocks, MultiViewBundleAdjustmentError, MultiViewMeasurements, ScaleGauge,
 };
-use crate::kernel::{PinholeCamera, multi_view::PixelObservation};
+use openmvg_core::camera::Camera;
 
 #[test]
 fn calibrated_signature_ignores_coordinates_and_rejects_topology_changes() {
     fn measurements<'a>(
         observations: &'a [PixelObservation],
         offsets: &'a [usize],
-        cameras: &'a [PinholeCamera],
+        cameras: &'a [Camera],
     ) -> MultiViewMeasurements<'a> {
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations,
             point_offsets: offsets,
             cameras,
@@ -53,7 +54,7 @@ fn calibrated_signature_ignores_coordinates_and_rejects_topology_changes() {
         .map(|observation| PixelObservation::new((observation.camera + 1) % 3, observation.point));
     let point_offsets = [0, 3, 6, 9, 12];
     let changed_offsets = [0, 2, 6, 9, 12];
-    let cameras = [PinholeCamera::new(500.0, 500.0, 0.0, 0.0); 3];
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 3];
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
@@ -118,8 +119,8 @@ fn direct_assembly_policy_rejects_invalid_fixed_worker_requests() {
         PixelObservation::new(index % 3, [index as f64, -(index as f64)])
     });
     let point_offsets = [0, 3, 6, 9, 12];
-    let cameras = [PinholeCamera::new(500.0, 500.0, 0.0, 0.0); 3];
-    let measurements = MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 3];
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -226,8 +227,8 @@ fn a_workspace_matches_only_the_kind_it_was_built_for() {
         PixelObservation::new(index % 3, [index as f64, index as f64 + 0.5])
     });
     let point_offsets = [0, 3, 6, 9, 12];
-    let cameras = [PinholeCamera::new(500.0, 500.0, 0.0, 0.0); 3];
-    let calibrated_measurements = MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 3];
+    let calibrated_measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -327,8 +328,8 @@ fn block_reduced_pattern_matches_scalar_reference() {
         PixelObservation::new(3, [0.0; 2]),
     ];
     let point_offsets = [0, 3, 5, 8];
-    let cameras = [PinholeCamera::new(1.0, 1.0, 0.0, 0.0); 4];
-    let model = ObservationModel::from(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::try_pinhole(1.0, 1.0, 0.0, 0.0).unwrap(); 4];
+    let model = ObservationModel::from(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -524,14 +525,14 @@ fn auto_decides_alike_at_every_pool_width() {
         }
         repeated_offsets.push(repeated_observations.len());
     }
-    let cameras = vec![PinholeCamera::new(500.0, 500.0, 0.0, 0.0); camera_count];
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); camera_count];
     let camera_to_group: Vec<_> = (0..camera_count).map(|camera| camera % 4).collect();
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let calibrated = |observations: &[PixelObservation], point_offsets: &[usize], budget| {
         SparseWorkspace::try_new(
             SparseTopology::calibrated(
                 camera_count,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations,
                     point_offsets,
                     cameras: &cameras,

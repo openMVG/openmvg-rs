@@ -12,8 +12,6 @@ use crate::numerics::refine::RefinementError;
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::{NoiseModel, RefinementStatus};
 
-use super::super::PinholeCamera;
-
 /// Uniform Jacobian dispatch chart for camera poses.
 ///
 /// Uniform workspace constructors explicitly anchor camera zero and select
@@ -114,27 +112,21 @@ pub enum MultiViewMeasurements<'a> {
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
     },
-    /// Standard fixed-intrinsics pinhole residuals in pixels.
-    Pixel {
-        /// Point-major pixel observations.
-        observations: &'a [PixelObservation],
-        /// Compressed point-row offsets into `observations`.
-        point_offsets: &'a [usize],
-        /// One fixed pinhole model per camera pose.
-        cameras: &'a [PinholeCamera],
-    },
-    /// Exact fixed Core pinhole or Brown-Conrady residuals in pixels.
+    /// Residuals in pixels through fixed Core cameras, pinhole, Brown-Conrady, fisheye or
+    /// spherical, which every camera projects with Core's pixel model in its own domain; a
+    /// spherical residual takes the shorter way around the image.
     FixedPerspective {
         /// Point-major pixel observations.
         observations: &'a [PixelObservation],
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
-        /// One fixed Core model per camera pose; only observed models must be perspective.
+        /// One fixed Core model per camera pose; only observed models must be valid.
         cameras: &'a [openmvg_core::camera::Camera],
     },
-    /// Fixed Core perspective models selected independently for every residual.
-    /// Physical pose indices remain in `PixelObservation.camera`; repeated
-    /// pose/point rows are independent measurements and are all retained.
+    /// Fixed Core models selected independently for every residual, each projecting like a
+    /// [`FixedPerspective`](Self::FixedPerspective) camera. Physical pose indices remain in
+    /// `PixelObservation.camera`; repeated pose/point rows are independent measurements and are
+    /// all retained.
     FixedPerspectiveIndexed {
         /// Point-major pixel observations, indexed by physical pose.
         observations: &'a [PixelObservation],
@@ -152,8 +144,7 @@ impl<'a> MultiViewMeasurements<'a> {
     pub const fn observation_count(self) -> usize {
         match self {
             Self::Angular { observations, .. } => observations.len(),
-            Self::Pixel { observations, .. }
-            | Self::FixedPerspective { observations, .. }
+            Self::FixedPerspective { observations, .. }
             | Self::FixedPerspectiveIndexed { observations, .. } => observations.len(),
         }
     }
@@ -170,7 +161,6 @@ impl<'a> MultiViewMeasurements<'a> {
     pub(super) const fn point_offsets(self) -> &'a [usize] {
         match self {
             Self::Angular { point_offsets, .. }
-            | Self::Pixel { point_offsets, .. }
             | Self::FixedPerspective { point_offsets, .. }
             | Self::FixedPerspectiveIndexed { point_offsets, .. } => point_offsets,
         }
@@ -191,8 +181,7 @@ impl<'a> MultiViewMeasurements<'a> {
     pub(super) const fn observation_camera(self, observation: usize) -> usize {
         match self {
             Self::Angular { observations, .. } => observations[observation].camera,
-            Self::Pixel { observations, .. }
-            | Self::FixedPerspective { observations, .. }
+            Self::FixedPerspective { observations, .. }
             | Self::FixedPerspectiveIndexed { observations, .. } => {
                 observations[observation].camera
             }
@@ -597,11 +586,12 @@ pub enum MultiViewBundleAdjustmentError {
         /// Invalid observation index.
         observation: usize,
     },
-    /// Fixed or per-view intrinsic count does not match camera count.
+    /// Fixed or per-view intrinsic count does not match camera count, or a self-calibrating table
+    /// of fixed lenses does not have one entry per intrinsic group.
     IntrinsicsCountMismatch {
-        /// Required number of camera models.
+        /// Required number of camera models, or of intrinsic groups for a fixed-lens table.
         expected: usize,
-        /// Supplied number of camera models.
+        /// Supplied number of camera models, or of fixed-lens entries.
         actual: usize,
     },
     /// Per-observation intrinsic selectors do not match the residual row count.
@@ -652,6 +642,12 @@ pub enum MultiViewBundleAdjustmentError {
     InvalidIntrinsics {
         /// Camera index, or intrinsic-group index for grouped calibration.
         camera: usize,
+    },
+    /// A self-calibrating group seen through a fixed lens is not a fixed intrinsic block: a fixed
+    /// lens has no variable to refine.
+    FixedLensNotHeld {
+        /// Intrinsic-group index, or camera index for per-view calibration.
+        group: usize,
     },
     /// The selected gauge camera is the anchor or outside the pose slice.
     InvalidGaugeCamera {
@@ -858,6 +854,10 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
             Self::InvalidIntrinsics { camera } => write!(
                 formatter,
                 "camera {camera} intrinsics must be finite with positive focal lengths"
+            ),
+            Self::FixedLensNotHeld { group } => write!(
+                formatter,
+                "intrinsic group {group} is seen through a fixed lens and must be a fixed intrinsic block"
             ),
             Self::InvalidGaugeCamera { camera } => write!(
                 formatter,

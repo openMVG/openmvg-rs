@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Private camera representations used by the bundle-adjustment kernels.
+//! The world-to-camera pose that the bundle-adjustment kernels take.
 
 use crate::numerics::manifold::{Mat3, Pose3, Pose3Error};
 
@@ -59,7 +59,9 @@ impl From<Pose3> for RelativePose {
     }
 }
 
-/// Pinhole intrinsics used by pixel-space bundle adjustment.
+/// Pinhole intrinsics of two-view pixel bundle adjustment.
+///
+/// Multi-view problems take Core cameras (`MultiViewMeasurements::FixedPerspective`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PinholeCamera {
     /// Horizontal focal length in pixels.

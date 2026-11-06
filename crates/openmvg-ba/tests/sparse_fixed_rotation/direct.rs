@@ -180,7 +180,7 @@ fn robust_translation_only_objectives_descend_without_changing_rotations() {
     let mut outlier_pixels = fixture.pixels.clone();
     outlier_pixels[3].point[0] += 180.0;
     outlier_pixels[3].point[1] -= 120.0;
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &outlier_pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

@@ -258,6 +258,23 @@ impl PinholeCamera {
     pub const fn principal_y(&self) -> f64 {
         self.cy
     }
+
+    /// The pixel of the normalized image point `(x, y)`, with `focal * x + principal` rounded
+    /// once (a fused multiply-add): the last step of distorted Brown-Conrady projection.
+    pub(crate) fn fused_pixel(&self, x: f64, y: f64) -> Result<Point2<f64>, ProjectionError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(ProjectionError::NonFinite);
+        }
+        let pixel = Point2::new(
+            self.focal_x().mul_add(x, self.principal_x()),
+            self.focal_y().mul_add(y, self.principal_y()),
+        );
+        if pixel.coords.iter().all(|value| value.is_finite()) {
+            Ok(pixel)
+        } else {
+            Err(ProjectionError::NonFinite)
+        }
+    }
 }
 
 fn validate_principal_point(principal_x: f64, principal_y: f64) -> Result<(), CameraError> {
@@ -271,9 +288,11 @@ fn validate_principal_point(principal_x: f64, principal_y: f64) -> Result<(), Ca
     Ok(())
 }
 
-impl CameraModel for PinholeCamera {
-    /// Projects a 3D point to 2D pixel coordinates using the pinhole camera model.
-    fn project(&self, point: &Vector3<f64>) -> Result<Point2<f64>, ProjectionError> {
+impl PinholeCamera {
+    /// The normalized image point `(X·(1/Z), Y·(1/Z))` of a camera-frame point and `1/Z`, which
+    /// both projections start from.
+    #[inline]
+    fn normalized(point: &Vector3<f64>) -> Result<(f64, f64, f64), ProjectionError> {
         // Validate input: check for non-finite coordinates (NaN, infinity)
         if !point.iter().all(|v| v.is_finite()) {
             return Err(ProjectionError::NonFinite);
@@ -284,12 +303,22 @@ impl CameraModel for PinholeCamera {
             return Err(ProjectionError::BehindCamera);
         }
 
+        // Normalized coordinates first, so that a large finite point does not overflow.
         let inverse_depth = point.z.recip();
+        Ok((
+            point.x * inverse_depth,
+            point.y * inverse_depth,
+            inverse_depth,
+        ))
+    }
+
+    /// The pixel of the normalized image point `(x, y)`, with plain products and sums, which
+    /// inline: on a target without fused multiply-add instructions, `mul_add` is a library call.
+    #[inline]
+    fn pixel(&self, x: f64, y: f64) -> Result<Point2<f64>, ProjectionError> {
         let pixel = Point2::new(
-            self.focal_x()
-                .mul_add(point.x * inverse_depth, self.principal_x()),
-            self.focal_y()
-                .mul_add(point.y * inverse_depth, self.principal_y()),
+            self.focal_x() * x + self.principal_x(),
+            self.focal_y() * y + self.principal_y(),
         );
         if pixel.coords.iter().all(|value| value.is_finite()) {
             Ok(pixel)
@@ -297,22 +326,28 @@ impl CameraModel for PinholeCamera {
             Err(ProjectionError::NonFinite)
         }
     }
+}
 
+impl CameraModel for PinholeCamera {
+    /// Projects a 3D point to 2D pixel coordinates using the pinhole camera model.
+    #[inline]
+    fn project(&self, point: &Vector3<f64>) -> Result<Point2<f64>, ProjectionError> {
+        let (x, y, _) = Self::normalized(point)?;
+        self.pixel(x, y)
+    }
+
+    #[inline]
     fn project_with_jacobian(
         &self,
         point: &Vector3<f64>,
     ) -> Result<(Point2<f64>, Matrix2x3<f64>), ProjectionError> {
-        let pixel = self.project(point)?;
-        let inverse_depth = point.z.recip();
-        let inverse_depth_squared = inverse_depth * inverse_depth;
-        let jacobian = Matrix2x3::new(
-            self.focal_x() * inverse_depth,
-            0.0,
-            -self.focal_x() * point.x * inverse_depth_squared,
-            0.0,
-            self.focal_y() * inverse_depth,
-            -self.focal_y() * point.y * inverse_depth_squared,
-        );
+        let (x, y, inverse_depth) = Self::normalized(point)?;
+        let pixel = self.pixel(x, y)?;
+        // `-f·X/Z²` as `-(f/Z)·(X/Z)`, from the normalized coordinate: `f·X` alone can overflow
+        // where the pixel is finite, and `1/Z²` can flush to zero.
+        let scale_x = self.focal_x() * inverse_depth;
+        let scale_y = self.focal_y() * inverse_depth;
+        let jacobian = Matrix2x3::new(scale_x, 0.0, -scale_x * x, 0.0, scale_y, -scale_y * y);
         if jacobian.iter().all(|value| value.is_finite()) {
             Ok((pixel, jacobian))
         } else {
@@ -321,6 +356,7 @@ impl CameraModel for PinholeCamera {
     }
 
     /// Unprojects a 2D pixel coordinate to a 3D ray direction.
+    #[inline]
     fn unproject(&self, pixel: &Point2<f64>) -> Result<Vector3<f64>, ProjectionError> {
         // Validate input
         if !pixel.coords.iter().all(|v| v.is_finite()) {
@@ -363,6 +399,35 @@ impl CameraModel for PinholeCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_depth_derivative_holds_wherever_the_projection_does() {
+        // At these points `f·X` overflows while the pixel is finite, and `1/Z²` flushes a far
+        // point's derivative to zero: the derivative is formed from the normalized coordinate.
+        let camera = PinholeCamera::try_new(600.0, 580.0, 320.0, 240.0).unwrap();
+        for point in [
+            Vector3::new(1e306, -2e305, 1e300),
+            Vector3::new(1e170, 5e169, 1e170),
+        ] {
+            let pixel = camera.project(&point).unwrap();
+            let (with_jacobian, jacobian) = camera.project_with_jacobian(&point).unwrap();
+            assert_eq!(with_jacobian, pixel);
+            let (x, y, inverse_depth) = (point.x / point.z, point.y / point.z, point.z.recip());
+            assert!((jacobian[(0, 2)] / (-600.0 * inverse_depth * x) - 1.0).abs() < 1e-15);
+            assert!((jacobian[(1, 2)] / (-580.0 * inverse_depth * y) - 1.0).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn a_derivative_that_overflows_is_not_finite_even_where_the_pixel_is() {
+        let camera = PinholeCamera::try_with_focal(1e300, 320.0, 240.0).unwrap();
+        let point = Vector3::new(0.0, 0.0, 1e-10);
+        assert_eq!(camera.project(&point), Ok(Point2::new(320.0, 240.0)));
+        assert_eq!(
+            camera.project_with_jacobian(&point),
+            Err(ProjectionError::NonFinite)
+        );
+    }
 
     #[test]
     fn constructors_preserve_calibration() {

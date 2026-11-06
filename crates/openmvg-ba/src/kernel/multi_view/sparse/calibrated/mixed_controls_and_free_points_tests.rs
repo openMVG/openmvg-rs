@@ -5,16 +5,17 @@
 
 use super::*;
 use crate::PoseVariables;
+use crate::kernel::RelativePose;
 use crate::kernel::multi_view::sparse::SparseTopology;
 use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, SparseCameraRankAssessment};
 use crate::kernel::multi_view::sparse::{
     IterativeSchurOptions, RetainedSchurMatvec, SparseWorkspaceOptions,
 };
 use crate::kernel::multi_view::{AngularObservation, PixelObservation};
-use crate::kernel::{PinholeCamera, RelativePose};
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::Loss;
 use nalgebra::{DMatrix, DVector, Matrix3, Rotation3, Vector3};
+use openmvg_core::camera::Camera;
 
 const CAMERA_DIMENSION: usize = 12;
 const FULL_DIMENSION: usize = 24;
@@ -155,8 +156,8 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         }
     }
     let offsets = [0, 4, 8, 12, 16, 20, 24, 28, 32];
-    let cameras = [PinholeCamera::new(430.0, 415.0, 13.0, -8.0); 4];
-    let measurements = MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::try_pinhole(430.0, 415.0, 13.0, -8.0).unwrap(); 4];
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,

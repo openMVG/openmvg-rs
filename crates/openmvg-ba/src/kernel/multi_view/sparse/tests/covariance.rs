@@ -15,7 +15,7 @@ use crate::numerics::refine::UncertaintyModel;
 #[test]
 fn selected_sparse_camera_and_point_marginals_match_dense_covariance() {
     let fixture = fixture(4, 24, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -109,7 +109,7 @@ fn selected_sparse_camera_and_point_marginals_match_dense_covariance() {
 #[test]
 fn direct_and_iterative_workspaces_return_the_same_selected_marginals() {
     let fixture = fixture(5, 32, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -166,7 +166,7 @@ fn direct_and_iterative_workspaces_return_the_same_selected_marginals() {
 #[test]
 fn pose_prior_anchors_free_scale_and_matches_dense_covariance() {
     let fixture = fixture(4, 24, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -242,7 +242,7 @@ fn pose_prior_anchors_free_scale_and_matches_dense_covariance() {
 #[test]
 fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
     let fixture = fixture(4, 24, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

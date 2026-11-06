@@ -7,14 +7,17 @@
 //! camera implementation used by the solver. Recovery checks use known world
 //! geometry; a decreasing reported objective alone does not satisfy these tests.
 
-use nalgebra::{Matrix2x3, Matrix3, Point2, Point3, Rotation3, Vector3};
+use nalgebra::{Matrix2x3, Matrix3, Point2, Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
     Gauge, IntrinsicVariables, LinearSolver, NativeBundleAdjuster, Observability, PoseVariables,
     ResidualScale, ResidualSpace, RobustLoss, Solution, SolutionError, SolveConfig, SolveError,
 };
 use openmvg_core::{
-    camera::{BrownConradyCamera, Camera, PinholeCamera, RadialDistortion, TangentialDistortion},
+    camera::{
+        BrownConradyCamera, Camera, FisheyeCamera, FisheyeDistortion, PinholeCamera,
+        RadialDistortion, SphericalCamera, TangentialDistortion,
+    },
     model::{CameraIntrinsics, WorldToCameraPose},
 };
 
@@ -1169,6 +1172,346 @@ fn shared_physical_poses_use_each_observations_fixed_lens_and_keep_distinct_pose
         (output.report().final_rmse() - (final_squared / observations.len() as f64).sqrt()).abs()
             < 1e-10
     );
+}
+
+#[test]
+fn a_rig_mixing_a_fixed_complete_lens_with_a_refined_lens_passes_the_audit() {
+    // Eight views on an arc around a deep cloud: the first four through a fixed calibration with
+    // unequal focal lengths, k3 and tangential distortion, the last four through a lens whose
+    // focal length, k1 and k2 the solve refines, from a start 2% and 0.08 off.
+    let fixed = Calibration::BROWN;
+    let refined = Calibration {
+        fx: 650.0,
+        fy: 650.0,
+        k1: -0.08,
+        k2: 0.01,
+        ..Calibration::PINHOLE
+    };
+    let calibrations = [fixed, refined];
+    let group = |pose: usize| usize::from(pose >= 4);
+    let truth: Vec<_> = (0..8)
+        .map(|pose| {
+            let angle = -0.42 + 0.12 * pose as f64;
+            let rotation = Rotation3::from_euler_angles(
+                0.03 * ((pose % 3) as f64 - 1.0),
+                angle,
+                0.05 * ((pose % 2) as f64 - 0.5),
+            );
+            let center = Point3::new(
+                5.5 * angle.sin(),
+                0.2 * ((pose % 3) as f64 - 1.0),
+                5.5 - 5.5 * angle.cos(),
+            );
+            WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+        })
+        .collect();
+    let points: Vec<_> = (0..162)
+        .map(|index| {
+            let jitter = index as f64;
+            Point3::new(
+                -2.4 + 0.6 * (index % 9) as f64 + 0.07 * jitter.sin(),
+                -1.75 + 0.7 * ((index / 9) % 6) as f64 + 0.05 * jitter.cos(),
+                4.5 + 0.5 * (index / 54) as f64 + 0.1 * (0.7 * jitter).sin(),
+            )
+        })
+        .collect();
+    let observations: Vec<_> = (points.iter().enumerate())
+        .flat_map(|(point, position)| {
+            truth.iter().enumerate().map(move |(pose, camera)| {
+                let pixel = calibrations[group(pose)].project(camera, position);
+                BundleObservation::try_new(pose, group(pose), point, pixel).unwrap()
+            })
+        })
+        .collect();
+    let start = Camera::BrownConrady(
+        BrownConradyCamera::try_new(
+            PinholeCamera::try_new(637.0, 637.0, refined.cx, refined.cy).unwrap(),
+            RadialDistortion::K1K2(0.0, 0.0),
+            TangentialDistortion::None,
+        )
+        .unwrap(),
+    );
+    let intrinsics = vec![
+        BundleIntrinsic::try_new(
+            CameraIntrinsics::try_new(fixed.camera(true), 640, 480)
+                .unwrap()
+                .with_fixed(true),
+            IntrinsicVariables::FIXED,
+        )
+        .unwrap(),
+        BundleIntrinsic::try_new(
+            CameraIntrinsics::try_new(start, 640, 480).unwrap(),
+            IntrinsicVariables::FIXED.with_focal(true).with_radial(true),
+        )
+        .unwrap(),
+    ];
+    let mut masks = vec![PoseVariables::FREE; truth.len()];
+    masks[0] = PoseVariables::FIXED;
+    let poses = (truth.iter().zip(&masks).enumerate())
+        .map(|(index, (pose, &mask))| BundlePose::new(perturb_pose(pose, mask, index), mask))
+        .collect();
+    let distance = (truth[1].center() - truth[0].center()).norm();
+    let input = BundleProblem::builder(
+        poses,
+        intrinsics,
+        perturb_points(&points)
+            .into_iter()
+            .map(|point| BundlePoint::try_new(point).unwrap())
+            .collect(),
+        observations.clone(),
+    )
+    .with_gauge(Gauge::FixedBaseline {
+        first: 0,
+        second: 1,
+        distance,
+    })
+    .build()
+    .unwrap();
+    let config = solve_config(LinearSolver::Direct);
+    let output = NativeBundleAdjuster::new().solve(&input, config).unwrap();
+    output.audit_for_commit(&input, &config).unwrap();
+    assert_eq!(
+        output.report().diagnostics().observability(),
+        Observability::FullRank
+    );
+    assert!(output.report().unconstrained_intrinsics().is_empty());
+    assert!(output.quarantined_points().is_empty());
+    assert_eq!(output.intrinsics()[0], *input.intrinsics()[0].intrinsics());
+    let Camera::BrownConrady(lens) = output.intrinsics()[1].camera() else {
+        panic!("the refined group must stay Brown-Conrady");
+    };
+    let RadialDistortion::K1K2(k1, k2) = *lens.radial_distortion() else {
+        panic!("the refined group must stay K1K2");
+    };
+    assert!((lens.focal_x() / refined.fx - 1.0).abs() < 1e-6);
+    assert!((k1 - refined.k1).abs() < 1e-6 && (k2 - refined.k2).abs() < 1e-6);
+    for (pose, expected) in truth.iter().enumerate() {
+        assert_pose_recovered(&output.poses()[pose], expected);
+    }
+    assert_points_recovered(output.points(), &points);
+    // Independent residuals through each group's equations, the refined group at its estimate.
+    let estimated = [
+        fixed,
+        Calibration {
+            fx: lens.focal_x(),
+            fy: lens.focal_y(),
+            k1,
+            k2,
+            ..refined
+        },
+    ];
+    let squared: f64 = (observations.iter())
+        .map(|row| {
+            let pose = &output.poses()[row.pose()];
+            let point = &output.points()[row.point()];
+            (estimated[row.intrinsic()].project(pose, point) - row.pixel()).norm_squared()
+        })
+        .sum();
+    let rmse = (squared / observations.len() as f64).sqrt();
+    assert!(rmse < 2e-5, "independent residual RMSE is {rmse}");
+    assert!((output.report().final_rmse() - rmse).abs() < 1e-10);
+}
+
+/// A wide lens that sees beyond 90 degrees, projected by its own equations rather than by the
+/// camera the solver uses: an equidistant fisheye with one distortion term, or an equirectangular
+/// sphere whose longitude starts at the image's left edge, half a pixel left of pixel 0.
+#[derive(Clone, Copy)]
+enum WideLens {
+    Fisheye {
+        focal: f64,
+        cx: f64,
+        cy: f64,
+        k1: f64,
+    },
+    Sphere {
+        width: u32,
+    },
+}
+
+impl WideLens {
+    fn camera(self) -> Camera {
+        match self {
+            Self::Fisheye { focal, cx, cy, k1 } => Camera::Fisheye(
+                FisheyeCamera::try_with_focal(focal, cx, cy, FisheyeDistortion::K1(k1)).unwrap(),
+            ),
+            Self::Sphere { width } => Camera::Spherical(SphericalCamera::try_new(width).unwrap()),
+        }
+    }
+
+    fn image(self) -> (u32, u32) {
+        match self {
+            Self::Fisheye { .. } => (1024, 1024),
+            Self::Sphere { width } => (width, width / 2),
+        }
+    }
+
+    fn project(self, pose: &WorldToCameraPose, point: &Point3<f64>) -> Point2<f64> {
+        let seen = pose.rotation().matrix() * (point - pose.center());
+        match self {
+            Self::Fisheye { focal, cx, cy, k1 } => {
+                let radius = seen.x.hypot(seen.y);
+                let theta = radius.atan2(seen.z);
+                let scale = focal * theta * (1.0 + k1 * theta * theta) / radius;
+                Point2::new(cx + scale * seen.x, cy + scale * seen.y)
+            }
+            Self::Sphere { width } => {
+                let width = f64::from(width);
+                let longitude = seen.x.atan2(seen.z);
+                let latitude = seen.y.atan2(seen.x.hypot(seen.z));
+                let u = (longitude + std::f64::consts::PI) / std::f64::consts::TAU * width;
+                let v = (latitude / std::f64::consts::PI + 0.5) * 0.5 * width;
+                Point2::new(u.rem_euclid(width) - 0.5, v - 0.5)
+            }
+        }
+    }
+
+    /// The pixel offset of `predicted` from `measured`: the shorter way around a sphere's image.
+    fn offset(self, predicted: Point2<f64>, measured: &Point2<f64>) -> Vector2<f64> {
+        let mut offset = predicted - measured;
+        if let Self::Sphere { width } = self {
+            let width = f64::from(width);
+            offset.x -= width * (offset.x / width).round();
+        }
+        offset
+    }
+}
+
+#[test]
+fn fixed_wide_angle_pixels_recover_world_geometry_behind_the_image_plane() {
+    // Five cameras inside a cloud of points on every side of them. The fisheye cameras see every
+    // point up to 100 degrees off their axis, the spherical ones every point; every fifth
+    // spherical pixel is given one turn to the right, the same pixel.
+    let truth: Vec<_> = (0..5)
+        .map(|pose| {
+            let index = pose as f64;
+            let rotation = Rotation3::from_euler_angles(0.2 * index, 1.1 * index, -0.3 * index);
+            let center = Point3::new(
+                0.5 * (1.3 * index).sin(),
+                0.4 * (0.7 * index).cos() - 0.4,
+                0.3 * (2.1 * index).sin(),
+            );
+            WorldToCameraPose::from_rotation_center(rotation, center).unwrap()
+        })
+        .collect();
+    let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let points: Vec<_> = (0..160)
+        .map(|index| {
+            let height = 1.0 - 2.0 * (index as f64 + 0.5) / 160.0;
+            let ring = (1.0 - height * height).sqrt();
+            let azimuth = golden * index as f64;
+            let distance = 4.0 + (0.37 * index as f64).sin().abs();
+            Point3::new(
+                distance * ring * azimuth.cos(),
+                distance * height,
+                distance * ring * azimuth.sin(),
+            )
+        })
+        .collect();
+    let lenses = [
+        WideLens::Fisheye {
+            focal: 280.0,
+            cx: 512.0,
+            cy: 500.0,
+            k1: 0.03,
+        },
+        WideLens::Sphere { width: 1600 },
+    ];
+    for lens in lenses {
+        let seen_by = |position: &Point3<f64>| {
+            (truth.iter().enumerate())
+                .filter(|(_, camera)| {
+                    let seen = camera.rotation().matrix() * (position - camera.center());
+                    match lens {
+                        WideLens::Fisheye { .. } => {
+                            seen.x.hypot(seen.y).atan2(seen.z) <= 100.0_f64.to_radians()
+                        }
+                        WideLens::Sphere { .. } => true,
+                    }
+                })
+                .map(|(pose, _)| pose)
+                .collect::<Vec<_>>()
+        };
+        // The points at least two cameras see.
+        let points: Vec<_> = (points.iter())
+            .filter(|position| seen_by(position).len() >= 2)
+            .copied()
+            .collect();
+        let mut observations = Vec::new();
+        let mut behind = 0;
+        for (point, position) in points.iter().enumerate() {
+            for pose in seen_by(position) {
+                let camera = &truth[pose];
+                let seen = camera.rotation().matrix() * (position - camera.center());
+                behind += usize::from(seen.z < 0.0);
+                let mut pixel = lens.project(camera, position);
+                if let WideLens::Sphere { width } = lens
+                    && observations.len() % 5 == 2
+                {
+                    pixel.x += f64::from(width);
+                }
+                observations.push(BundleObservation::try_new(pose, 0, point, pixel).unwrap());
+            }
+        }
+        assert!(points.len() > 120 && behind > observations.len() / 20);
+        let (width, height) = lens.image();
+        let mut masks = vec![PoseVariables::FREE; truth.len()];
+        masks[0] = PoseVariables::FIXED;
+        let input = BundleProblem::builder(
+            (truth.iter().zip(&masks).enumerate())
+                .map(|(index, (pose, &mask))| {
+                    BundlePose::new(perturb_pose(pose, mask, index), mask)
+                })
+                .collect(),
+            vec![
+                BundleIntrinsic::try_new(
+                    CameraIntrinsics::try_new(lens.camera(), width, height)
+                        .unwrap()
+                        .with_fixed(true),
+                    IntrinsicVariables::FIXED,
+                )
+                .unwrap(),
+            ],
+            perturb_points(&points)
+                .into_iter()
+                .map(|point| BundlePoint::try_new(point).unwrap())
+                .collect(),
+            observations.clone(),
+        )
+        .with_gauge(Gauge::FixedBaseline {
+            first: 0,
+            second: 1,
+            distance: (truth[1].center() - truth[0].center()).norm(),
+        })
+        .build()
+        .unwrap();
+        let config = solve_config(LinearSolver::Direct);
+        let output = NativeBundleAdjuster::new().solve(&input, config).unwrap();
+        output.audit_for_commit(&input, &config).unwrap();
+        assert_eq!(
+            output.report().diagnostics().observability(),
+            Observability::FullRank
+        );
+        assert!(output.quarantined_points().is_empty());
+        assert_eq!(output.intrinsics()[0], *input.intrinsics()[0].intrinsics());
+        for (pose, expected) in truth.iter().enumerate() {
+            assert_pose_recovered(&output.poses()[pose], expected);
+        }
+        assert_points_recovered(output.points(), &points);
+        // Independent residuals, the shorter way around the sphere, are the reported ones.
+        let squared: f64 = (observations.iter())
+            .map(|row| {
+                let pose = &output.poses()[row.pose()];
+                let point = &output.points()[row.point()];
+                lens.offset(lens.project(pose, point), row.pixel())
+                    .norm_squared()
+            })
+            .sum();
+        let rmse = (squared / observations.len() as f64).sqrt();
+        assert!(rmse < 2e-5, "independent residual RMSE is {rmse}");
+        assert!((output.report().final_rmse() - rmse).abs() < 1e-10);
+        let residuals = output.observation_residuals(&input).unwrap();
+        assert!(residuals.iter().all(|residual| residual.unwrap() < 1e-3));
+    }
 }
 
 #[test]

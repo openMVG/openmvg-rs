@@ -8,7 +8,10 @@
 //! logical shards on both linear routes (direct above 4 096 observations, retained from 32 768),
 //! with each linear-solver policy at 1, 2 and 7 threads. Two rough configurations add a Cauchy
 //! loss, outliers, points seen once and a far start, so that rejected steps and quarantined
-//! points enter the digests. `digests_are_thread_identical` prints one line per solve,
+//! points enter the digests. One self-calibration configuration holds one group at a
+//! calibration with unequal focal lengths, `k3` and tangential distortion next to three refined
+//! groups. One calibrated configuration sees the scene through a fixed fisheye camera.
+//! `digests_are_thread_identical` prints one line per solve,
 //! `<config>/<linear solver> <threads> <fnv64>`, hashing the bits of the poses, points and
 //! intrinsics and the report's status, iteration count, final objective, observability, weak
 //! points, step counts, quarantined points and held groups, or the kind of a refusal; then it
@@ -33,7 +36,8 @@ use openmvg_ba::{
 };
 use openmvg_core::PixelThreshold;
 use openmvg_core::camera::{
-    BrownConradyCamera, Camera, CameraModel, PinholeCamera, RadialDistortion, TangentialDistortion,
+    BrownConradyCamera, Camera, CameraModel, FisheyeCamera, FisheyeDistortion, PinholeCamera,
+    RadialDistortion, TangentialDistortion,
 };
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
 
@@ -232,6 +236,24 @@ fn translation_only() -> Setup {
     )
 }
 
+/// [`self_calibrating`] under [`IntrinsicCertification::Required`] with group 0 held at a
+/// calibration the radial model cannot represent, unequal focal lengths, `k3` and tangential
+/// distortion, which the solve sees through its fixed camera next to the three refined groups.
+fn self_calibrating_mixed_lenses() -> Setup {
+    let pinhole = PinholeCamera::try_new(810.0, 790.0, 640.0, 480.0).unwrap();
+    let complete = Camera::BrownConrady(
+        BrownConradyCamera::try_new(
+            pinhole,
+            RadialDistortion::K1K2K3(-0.055, 0.008, 0.018),
+            TangentialDistortion::P1P2(0.0012, -0.0008),
+        )
+        .unwrap(),
+    );
+    let mut setup = self_calibrating(IntrinsicCertification::Required);
+    setup.groups[0] = (complete.clone(), complete, IntrinsicVariables::FIXED);
+    setup
+}
+
 /// Four groups of twelve consecutive cameras refine their focal length, `k1` and `k2`. Under
 /// [`IntrinsicCertification::Required`] the observations certify groups 1 to 3 and hold group 0.
 fn self_calibrating(certification: IntrinsicCertification) -> Setup {
@@ -355,7 +377,29 @@ fn configurations() -> Vec<(&'static str, Setup)> {
                 },
             ),
         ),
+        ("self-cal-mixed-lenses", self_calibrating_mixed_lenses()),
+        ("fixed-fisheye", fixed_fisheye()),
     ]
+}
+
+/// Fixed fisheye intrinsics with unequal focal lengths and four distortion coefficients, pixel
+/// residuals.
+fn fixed_fisheye() -> Setup {
+    let fisheye = Camera::Fisheye(
+        FisheyeCamera::try_new(
+            PinholeCamera::try_new(810.0, 790.0, 640.0, 480.0).unwrap(),
+            FisheyeDistortion::K1K2K3K4(0.04, -0.01, 0.002, -0.0003),
+        )
+        .unwrap(),
+    );
+    Setup {
+        groups: vec![(fisheye.clone(), fisheye, IntrinsicVariables::FIXED)],
+        ..calibrated(
+            scene(CAMERAS, POINTS, TRACK),
+            anchored(PoseVariables::FREE),
+            Gauge::Free,
+        )
+    }
 }
 
 /// Every policy the native adjuster accepts. Under 8 MiB, `Auto` keeps the direct solver for the

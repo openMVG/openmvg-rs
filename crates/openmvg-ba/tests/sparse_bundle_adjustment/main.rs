@@ -13,7 +13,7 @@ use openmvg_ba::kernel::multi_view::sparse::{
 };
 
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::BundleAdjustmentPriors,
+    RelativePose, multi_view::BundleAdjustmentPriors,
     multi_view::CalibratedBundleAdjustmentProblem, multi_view::FixedVariableBlocks,
     multi_view::MultiViewMeasurements, multi_view::PixelObservation, multi_view::PointPrior,
     multi_view::PosePrior, multi_view::ScaleGauge, multi_view::sparse::IterativeSchurOptions,
@@ -25,6 +25,7 @@ use openmvg_ba::kernel::{
     multi_view::sparse::refine_ba_multi_view_sparse,
     multi_view::sparse::refine_ba_multi_view_sparse_with_factors,
 };
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 use openmvg_ba::numerics::refine::{
     ConvergenceCriteria, ConvergenceCriterion, NoiseModel, Options, RefinementStatus,
@@ -56,7 +57,7 @@ struct Fixture {
     truth_points: Vec<[f64; 3]>,
     observations: Vec<PixelObservation>,
     offsets: Vec<usize>,
-    cameras: [PinholeCamera; 4],
+    cameras: Vec<Camera>,
 }
 
 fn fixture() -> Fixture {
@@ -75,8 +76,8 @@ fn fixture() -> Fixture {
             ]
         })
         .collect();
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0);
-    let cameras = [camera; 4];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 4];
     let mut observations = Vec::new();
     let mut offsets = vec![0];
     for (point_index, point) in truth_points.iter().enumerate() {
@@ -88,8 +89,8 @@ fn fixture() -> Fixture {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }

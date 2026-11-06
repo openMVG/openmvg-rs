@@ -321,8 +321,7 @@ pub(super) fn covariance_for_model_with_factors(
 pub(super) fn covariance_for_grouped_model(
     poses: &[RelativePose],
     points: &[[f64; 3]],
-    observations: &[super::PixelObservation],
-    point_offsets: &[usize],
+    measurements: super::self_calibration::SelfCalibratingMeasurements<'_>,
     intrinsic_groups: &[super::self_calibration::RadialCamera],
     camera_to_group: &[usize],
     gauge: ScaleGauge,
@@ -336,8 +335,7 @@ pub(super) fn covariance_for_grouped_model(
     covariance_for_grouped_model_with_factors(
         poses,
         points,
-        observations,
-        point_offsets,
+        measurements,
         intrinsic_groups,
         camera_to_group,
         gauge,
@@ -354,8 +352,7 @@ pub(super) fn covariance_for_grouped_model(
 pub(super) fn covariance_for_grouped_model_with_factors(
     poses: &[RelativePose],
     points: &[[f64; 3]],
-    observations: &[super::PixelObservation],
-    point_offsets: &[usize],
+    measurements: super::self_calibration::SelfCalibratingMeasurements<'_>,
     intrinsic_groups: &[super::self_calibration::RadialCamera],
     camera_to_group: &[usize],
     gauge: ScaleGauge,
@@ -367,29 +364,22 @@ pub(super) fn covariance_for_grouped_model_with_factors(
 ) -> Result<MultiViewBundleAdjustmentCovariance, MultiViewBundleAdjustmentCovarianceError> {
     loss.try_validate()
         .map_err(MultiViewBundleAdjustmentError::Configuration)?;
-    let validation_model = ObservationModel::radial_grouped(
-        observations,
-        point_offsets,
+    let model = super::self_calibration::radial_model(
+        measurements,
         intrinsic_groups,
-        camera_to_group,
+        Some(camera_to_group),
     );
     noise
-        .try_validate(validation_model.observation_count())
+        .try_validate(model.observation_count())
         .map_err(MultiViewBundleAdjustmentError::Configuration)?;
-    validation::problem(poses, points, validation_model, gauge, workspace)?;
-    validation::factors(poses, points, validation_model, gauge, fixed, priors)?;
+    validation::problem(poses, points, model, gauge, workspace)?;
+    validation::factors(poses, points, model, gauge, fixed, priors)?;
     let dimension = schur::configure_grouped_layout_with_fixed(
         workspace,
         poses.len(),
         gauge,
         intrinsic_groups.len(),
         fixed,
-    );
-    let model = ObservationModel::radial_grouped(
-        observations,
-        point_offsets,
-        intrinsic_groups,
-        camera_to_group,
     );
     validation::projection_domain(model, poses, points)?;
     covariance_with_configured_model(

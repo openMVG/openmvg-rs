@@ -10,8 +10,6 @@ use crate::numerics::manifold;
 use super::super::RelativePose;
 use super::ScaleGauge;
 #[cfg(feature = "faer")]
-use super::camera_kernel::CameraKernel;
-#[cfg(feature = "faer")]
 use super::schur::{GaugeState, VariableLayout};
 #[cfg(feature = "faer")]
 use super::self_calibration::RadialCamera;
@@ -95,7 +93,7 @@ pub(super) fn retract(
         };
         let mut delta = [0.0; 3];
         delta[..dimension].copy_from_slice(&step[offset..offset + dimension]);
-        *candidate = <RadialCamera as CameraKernel<3>>::plus(*camera, &delta);
+        *candidate = camera.plus(&delta);
     }
 }
 

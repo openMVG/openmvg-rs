@@ -198,7 +198,8 @@ pub trait CameraModel: Send + Sync {
     ///
     /// The method has the same visibility contract as [`CameraModel::project`]. It additionally
     /// rejects points where the model is projectable but its pixel coordinates are not
-    /// differentiable, such as a spherical camera's poles.
+    /// differentiable, such as a spherical camera's poles. A returned pixel and derivative are
+    /// finite: a value that overflows is a [`ProjectionError::NonFinite`].
     fn project_with_jacobian(
         &self,
         point: &Vector3<f64>,

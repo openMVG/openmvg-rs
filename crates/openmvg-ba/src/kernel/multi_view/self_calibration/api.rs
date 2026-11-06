@@ -15,6 +15,7 @@ use super::super::dense::DenseBundleAdjustmentWorkspace;
 use super::super::model::ObservationModel;
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::NoiseModel;
+use openmvg_core::camera::Camera;
 
 /// Centered two-coefficient radial camera model.
 ///
@@ -45,7 +46,7 @@ impl RadialCamera {
     /// measurements outside the central orientation-preserving branch.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub fn bearing(self, measurement: [f64; 2]) -> Option<[f64; 3]> {
-        super::model::radial_bearing(self, &measurement)
+        super::super::model::radial_bearing(self, &measurement)
     }
 
     pub(crate) fn is_valid(self) -> bool {
@@ -54,10 +55,17 @@ impl RadialCamera {
 }
 
 /// Sparse point-major pixel tracks for camera self-calibration.
+///
+/// Each row is a pixel in the frame of the lens that sees it. A radial lens group has no principal
+/// point variable, so its rows are pixels already centered on the principal point; a group seen
+/// through a fixed camera ([`with_fixed_lenses`](Self::with_fixed_lenses)) applies that camera's
+/// own principal point, so its rows stay raw image pixels. One table can mix both kinds of rows,
+/// one kind per group.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelfCalibratingMeasurements<'a> {
     pub(super) observations: &'a [PixelObservation],
     pub(super) point_offsets: &'a [usize],
+    pub(super) fixed: &'a [Option<Camera>],
 }
 
 impl<'a> SelfCalibratingMeasurements<'a> {
@@ -69,7 +77,21 @@ impl<'a> SelfCalibratingMeasurements<'a> {
         Self {
             observations,
             point_offsets,
+            fixed: &[],
         }
+    }
+
+    /// See some intrinsic groups through a fixed camera instead of their radial lens.
+    ///
+    /// `fixed` is empty, or holds one entry per intrinsic group. A `Some` group projects through
+    /// its fixed camera, pinhole, Brown-Conrady, fisheye or spherical, with any focal lengths,
+    /// distortion and principal point, in that camera's own domain, and its radial value is
+    /// ignored; its rows are raw image pixels. A `None` group keeps its radial lens and its
+    /// centered rows. A group with a fixed camera has no variable to refine: a solve refuses it
+    /// with `FixedLensNotHeld` unless it is a fixed intrinsic block.
+    pub const fn with_fixed_lenses(mut self, fixed: &'a [Option<Camera>]) -> Self {
+        self.fixed = fixed;
+        self
     }
 
     /// Number of pixel observations.
@@ -96,7 +118,8 @@ impl<'a> SelfCalibratingMeasurements<'a> {
 }
 
 /// The observation model of `measurements` with per-camera intrinsics, or with intrinsic groups
-/// when `camera_to_group` maps every camera to one.
+/// when `camera_to_group` maps every camera to one, and the fixed cameras `measurements` gives
+/// some of them.
 pub(in crate::kernel::multi_view) fn radial_model<'a>(
     measurements: SelfCalibratingMeasurements<'a>,
     cameras: &'a [RadialCamera],
@@ -115,6 +138,7 @@ pub(in crate::kernel::multi_view) fn radial_model<'a>(
             cameras,
         ),
     }
+    .with_fixed_lenses(measurements.fixed)
 }
 
 /// Zero-copy radial self-calibration problem description.

@@ -211,13 +211,7 @@ pub(super) fn linearize_point_with_hessian_and_active<
             rotated[1] + poses[camera].translation[1],
             rotated[2] + poses[camera].translation[2],
         ];
-        let (projection, intrinsic_override) = if model.intrinsic_dimension() != 0 {
-            let (projection, intrinsics) =
-                model.radial_analytic_linearization(observation, camera_point)?;
-            (projection, Some(intrinsics))
-        } else {
-            (model.project(observation, &camera_point)?, None)
-        };
+        let (projection, intrinsic_jacobian) = model.linearize(observation, &camera_point)?;
         accumulate_observation::<POINT_TERMS, TRANSLATION_ONLY, H>(
             model,
             poses,
@@ -226,7 +220,7 @@ pub(super) fn linearize_point_with_hessian_and_active<
             rotated,
             camera_point,
             projection,
-            intrinsic_override,
+            intrinsic_jacobian,
             gauge,
             loss,
             noise,
@@ -254,7 +248,7 @@ fn accumulate_observation<
     rotated: [f64; 3],
     camera_point: [f64; 3],
     projection: Projection,
-    intrinsic_override: Option<[[f64; 3]; 2]>,
+    intrinsic_jacobian: Option<[[f64; 3]; 2]>,
     gauge: GaugeState,
     loss: Loss,
     noise: NoiseModel<'_>,
@@ -323,10 +317,8 @@ fn accumulate_observation<
     }
     let free_intrinsic_dimension = intrinsic.map_or(0, |(_, dimension)| dimension);
     if let Some((intrinsic_offset, free_intrinsic_dimension)) = intrinsic {
-        let intrinsic_jacobian = match intrinsic_override {
-            Some(jacobian) => jacobian,
-            None => model.intrinsic_jacobian(observation, &camera_point)?,
-        };
+        // A free intrinsic block belongs to a radial lens, whose linearization carries it.
+        let intrinsic_jacobian = intrinsic_jacobian?;
         for row in 0..2 {
             camera_jacobian[row][pose_dimension..pose_dimension + free_intrinsic_dimension]
                 .copy_from_slice(&intrinsic_jacobian[row][..free_intrinsic_dimension]);

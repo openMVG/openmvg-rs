@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn translation_only_auto_selection_and_memory_receipts_are_consistent() {
     let fixture = chain_fixture(300, 2);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -80,7 +80,7 @@ fn translation_only_auto_selection_and_memory_receipts_are_consistent() {
 fn translation_only_sparse_workspace_scales_to_two_thousand_cameras() {
     const CAMERA_COUNT: usize = 2_000;
     let fixture = chain_fixture(CAMERA_COUNT, 2);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

@@ -14,7 +14,7 @@ use crate::kernel::multi_view::{PointPrior, PosePrior};
 #[test]
 fn direct_assembly_is_thread_deterministic_and_matches_serial_numerically() {
     let fixture = fixture(32, 256, 8);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -168,7 +168,7 @@ fn direct_assembly_is_thread_deterministic_and_matches_serial_numerically() {
 #[test]
 fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
     let fixture = fixture(4, 32, 3);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -223,7 +223,7 @@ fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
 fn direct_auto_is_topology_and_memory_gated() {
     let build = |camera_count, point_count, track_length| {
         let fixture = fixture(camera_count, point_count, track_length);
-        let measurements = MultiViewMeasurements::Pixel {
+        let measurements = MultiViewMeasurements::FixedPerspective {
             observations: &fixture.observations,
             point_offsets: &fixture.offsets,
             cameras: &fixture.cameras,

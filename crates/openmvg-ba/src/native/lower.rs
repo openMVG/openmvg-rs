@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The frame, order and calibration tables in which the native multi-view kernels solve a
+//! checked problem.
+
+use super::gauge::{CalibratedGaugePlan, observed_cameras};
+use super::world_rebase::WorldRebase;
+use crate::kernel::RelativePose;
+use crate::kernel::multi_view::self_calibration::RadialCamera;
+use crate::kernel::multi_view::{
+    CameraPoseVariables, FixedVariableBlocks, PixelObservation, ScaleGauge,
+};
+use crate::{BundleObservation, BundleProblem, PoseVariables, SolveError};
+use openmvg_core::camera::Camera;
+
+/// A checked [`BundleProblem`] as the native multi-view kernels take it: in the anchor's frame at
+/// the requested scale, the anchor camera first, the observations grouped by point, and the
+/// calibration each observation needs.
+///
+/// `O` is what an observation measures: a pixel, or a bearing for angular residuals. The
+/// calibration is either a table of fixed cameras, for pixels with fixed intrinsics, or a table of
+/// radial intrinsic groups, when the solve refines them, with the fixed cameras of the groups the
+/// radial model cannot represent; the other table stays empty, and so do both for bearings, which
+/// carry their calibration.
+pub(super) struct Lowered<O = PixelObservation> {
+    /// The anchor frame and the requested physical scale.
+    pub(super) rebase: WorldRebase,
+    /// The problem index of each lowered camera: the anchor, then the others in problem order.
+    pub(super) camera_source_order: Vec<usize>,
+    pub(super) poses: Vec<RelativePose>,
+    pub(super) points: Vec<[f64; 3]>,
+    /// Point `j`'s observations are `observations[point_offsets[j]..point_offsets[j + 1]]`, in
+    /// problem order; `observation_source_order` holds each one's problem index.
+    pub(super) observations: Vec<O>,
+    pub(super) point_offsets: Vec<usize>,
+    pub(super) observation_source_order: Vec<usize>,
+    /// The gauge plan's pose masks in lowered camera order: the input masks, with the anchor held
+    /// whole when nothing else fixes the frame.
+    pub(super) pose_masks: Vec<PoseVariables>,
+    pub(super) fixed_poses: Vec<bool>,
+    pub(super) fixed_points: Vec<bool>,
+    pub(super) gauge: ScaleGauge,
+    /// Whether the poses and the fixed points that no observation sees entered as placeholders,
+    /// which nothing reads and the raise leaves at their input values.
+    pub(super) placeholders: bool,
+    /// Fixed intrinsics: one camera per lowered camera, or one per used intrinsic block when
+    /// `observation_intrinsics` selects one per observation.
+    pub(super) cameras: Vec<Camera>,
+    pub(super) observation_intrinsics: Vec<usize>,
+    /// Free intrinsics: one radial camera per intrinsic block, the block of each lowered camera,
+    /// and each block's fixed flag and free `(log f, k1, k2)` prefix.
+    pub(super) intrinsics: Vec<RadialCamera>,
+    pub(super) camera_to_intrinsic: Vec<usize>,
+    pub(super) fixed_intrinsics: Vec<bool>,
+    pub(super) intrinsic_dimensions: Vec<usize>,
+    /// The fixed lens of each intrinsic block, or empty when every block is radial: `Some` for a
+    /// fixed block the radial model cannot represent (a fisheye or spherical camera, or a pinhole
+    /// or Brown-Conrady camera with unequal focal lengths, `k3` or tangential distortion), whose
+    /// radial entry is then a placeholder and whose observations stay raw pixels.
+    pub(super) fixed_lenses: Vec<Option<Camera>>,
+}
+
+impl<O> Lowered<O> {
+    /// Lower `problem` into the frame and camera order of `plan`. `observation` lowers one
+    /// observation, given the lowered index of its camera. The calibration tables start empty.
+    ///
+    /// With `placeholders`, the poses and the fixed points that no observation sees enter as
+    /// placeholders. Self-calibration lowers them like the others, because its kernel reads them:
+    /// a fixed pose's translation and a fixed point enter its expected gauge nullity, every point
+    /// enters the length that scales its coordinates under a free native scale, and an unobserved
+    /// free pose stays in the solve, which only the iterative solver accepts, and is raised back
+    /// with what its mask holds.
+    pub(super) fn try_new(
+        problem: &BundleProblem,
+        plan: CalibratedGaugePlan,
+        placeholders: bool,
+        observation: impl Fn(&BundleObservation, usize) -> Result<O, SolveError>,
+    ) -> Result<Self, SolveError> {
+        let rebase = WorldRebase::try_new(problem.poses()[plan.anchor].pose(), plan.scale)?;
+        let camera_source_order = std::iter::once(plan.anchor)
+            .chain((0..problem.poses().len()).filter(|index| *index != plan.anchor))
+            .collect::<Vec<_>>();
+        let mut camera_destination = vec![0; problem.poses().len()];
+        for (destination, source) in camera_source_order.iter().copied().enumerate() {
+            camera_destination[source] = destination;
+        }
+        let observed = observed_cameras(problem);
+        let poses = camera_source_order
+            .iter()
+            .map(|&source| {
+                if placeholders && !observed[source] {
+                    // Inactive poses are copied on output and never enter the native objective.
+                    Ok(RelativePose::new(
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        [0.0; 3],
+                    ))
+                } else {
+                    rebase.pose_to_native(problem.poses()[source].pose())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut observed_points = vec![false; problem.points().len()];
+        for row in problem.observations() {
+            observed_points[row.point()] = true;
+        }
+        let points = problem
+            .points()
+            .iter()
+            .zip(&observed_points)
+            .map(|(block, &observed)| {
+                if placeholders && block.is_fixed() && !observed {
+                    // Survey inventory outside the objective needs no coordinate conversion.
+                    Ok([0.0; 3])
+                } else {
+                    rebase.point_to_native(block.position())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut observation_source_order = (0..problem.observations().len()).collect::<Vec<_>>();
+        observation_source_order
+            .sort_by_key(|&source| (problem.observations()[source].point(), source));
+        let observations = observation_source_order
+            .iter()
+            .map(|&source| {
+                let row = &problem.observations()[source];
+                observation(row, camera_destination[row.pose()])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut point_offsets = vec![0; problem.points().len() + 1];
+        for row in problem.observations() {
+            point_offsets[row.point() + 1] += 1;
+        }
+        for point in 0..problem.points().len() {
+            point_offsets[point + 1] += point_offsets[point];
+        }
+        let pose_masks = camera_source_order
+            .iter()
+            .map(|&source| plan.pose_masks[source])
+            .collect::<Vec<_>>();
+        Ok(Self {
+            rebase,
+            poses,
+            points,
+            observations,
+            point_offsets,
+            observation_source_order,
+            fixed_poses: pose_masks.iter().map(|mask| mask.is_fixed()).collect(),
+            pose_masks,
+            fixed_points: problem
+                .points()
+                .iter()
+                .map(|point| point.is_fixed())
+                .collect(),
+            gauge: match plan.native {
+                ScaleGauge::FixedBaseline { camera } => ScaleGauge::FixedBaseline {
+                    camera: camera_destination[camera],
+                },
+                ScaleGauge::Free => ScaleGauge::Free,
+            },
+            camera_source_order,
+            placeholders,
+            cameras: Vec::new(),
+            observation_intrinsics: Vec::new(),
+            intrinsics: Vec::new(),
+            camera_to_intrinsic: Vec::new(),
+            fixed_intrinsics: Vec::new(),
+            intrinsic_dimensions: Vec::new(),
+            fixed_lenses: Vec::new(),
+        })
+    }
+
+    /// The pose variables of the free cameras: translation only when none of them rotates.
+    pub(super) fn pose_variables(&self) -> CameraPoseVariables {
+        if self
+            .pose_masks
+            .iter()
+            .filter(|mask| !mask.is_fixed())
+            .all(|mask| !mask.rotation())
+        {
+            CameraPoseVariables::TranslationOnly
+        } else {
+            CameraPoseVariables::RotationAndTranslation
+        }
+    }
+
+    /// The fixed blocks; the intrinsic tables are empty unless the solve refines intrinsics.
+    pub(super) fn fixed(&self) -> FixedVariableBlocks<'_> {
+        FixedVariableBlocks {
+            camera_poses: &self.fixed_poses,
+            points: &self.fixed_points,
+            intrinsics: &self.fixed_intrinsics,
+            intrinsic_dimensions: &self.intrinsic_dimensions,
+        }
+    }
+}

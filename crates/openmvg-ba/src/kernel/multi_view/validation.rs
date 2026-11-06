@@ -275,6 +275,12 @@ pub(super) fn factors(
         gauge,
         fixed,
     )?;
+    // A group seen through a fixed camera has no radial variable to refine.
+    if let Some(group) = (0..model.intrinsic_group_count())
+        .find(|&group| model.has_fixed_lens(group) && !is_fixed(fixed.intrinsics, group))
+    {
+        return Err(MultiViewBundleAdjustmentError::FixedLensNotHeld { group });
+    }
 
     for (position, prior) in priors.poses.iter().enumerate() {
         if prior.camera == 0

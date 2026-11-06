@@ -74,9 +74,9 @@
 //! Gaussian prior terms `½‖L r‖²`, by Levenberg-Marquardt (LM) over poses and
 //! points. `ℓ` is L2, Huber, or Cauchy; Cauchy starts with
 //! `min(max_iterations/4, 5)` L2 iterations. `MultiViewMeasurements` picks the
-//! residual: `Angular` (S² logarithm, radians), `Pixel` (pinhole per pose),
-//! `FixedPerspective` and `FixedPerspectiveIndexed` (fixed Core pinhole or
-//! Brown-Conrady models, pixels). `ScaleGauge::Free` leaves one null direction
+//! residual: `Angular` (S² logarithm, radians), `FixedPerspective` and
+//! `FixedPerspectiveIndexed` (fixed Core cameras of any model, pixels).
+//! `ScaleGauge::Free` leaves one null direction
 //! in `S`, which the final check expects unless a fixed pose, a fixed point, or
 //! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S².
 //!
@@ -140,7 +140,6 @@
 //! PCG with tolerance 1e-1 and no LLT fallback.
 
 mod api;
-mod camera_kernel;
 #[cfg(any(test, feature = "unstable-internals"))]
 mod covariance;
 #[cfg(any(test, feature = "unstable-internals"))]

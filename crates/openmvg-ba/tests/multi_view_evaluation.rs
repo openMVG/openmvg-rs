@@ -1,20 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use nalgebra::Vector3;
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::multi_view::sparse::{
     SparseTopology, SparseWorkspace, SparseWorkspaceOptions, refine_ba_multi_view_sparse,
 };
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::AngularObservation,
-    multi_view::CalibratedBundleAdjustmentProblem, multi_view::MultiViewBundleAdjustmentError,
-    multi_view::MultiViewMeasurements, multi_view::MultiViewObservationResidual,
-    multi_view::MultiViewTrackClassification, multi_view::MultiViewTrackDiagnostics,
-    multi_view::PixelObservation, multi_view::ScaleGauge,
+    RelativePose, multi_view::AngularObservation, multi_view::CalibratedBundleAdjustmentProblem,
+    multi_view::MultiViewBundleAdjustmentError, multi_view::MultiViewMeasurements,
+    multi_view::MultiViewObservationResidual, multi_view::MultiViewTrackClassification,
+    multi_view::MultiViewTrackDiagnostics, multi_view::PixelObservation, multi_view::ScaleGauge,
 };
 #[cfg(feature = "faer")]
 use openmvg_ba::numerics::refine::Options;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel};
+use openmvg_core::camera::{Camera, CameraModel, PinholeCamera};
 
 fn identity_pose() -> RelativePose {
     RelativePose::new(
@@ -47,8 +48,20 @@ type EvaluationFixture = (
     Vec<[f64; 3]>,
     Vec<PixelObservation>,
     Vec<usize>,
-    [PinholeCamera; 3],
+    Vec<Camera>,
 );
+
+/// The fixture's camera: focal lengths 600 and 610, principal point (320, 240).
+fn pinhole() -> PinholeCamera {
+    PinholeCamera::try_new(600.0, 610.0, 320.0, 240.0).unwrap()
+}
+
+/// The fixture camera's pixel of a camera-frame point, with Core's projection, which the kernel
+/// evaluates.
+fn pixel(value: &[f64; 3]) -> [f64; 2] {
+    let pixel = pinhole().project(&Vector3::from(*value)).unwrap();
+    [pixel.x, pixel.y]
+}
 
 fn fixture() -> EvaluationFixture {
     let poses = [
@@ -71,21 +84,14 @@ fn fixture() -> EvaluationFixture {
             ]
         })
         .collect::<Vec<_>>();
-    let camera = PinholeCamera::new(600.0, 610.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let cameras = vec![Camera::Pinhole(pinhole()); 3];
     let mut observations = Vec::with_capacity(3 * points.len());
     let mut offsets = Vec::with_capacity(points.len() + 1);
     offsets.push(0);
     for point in &points {
         for (camera_index, pose) in poses.iter().enumerate() {
             let value = transform(pose, point);
-            observations.push(PixelObservation::new(
-                camera_index,
-                [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
-                ],
-            ));
+            observations.push(PixelObservation::new(camera_index, pixel(&value)));
         }
         offsets.push(observations.len());
     }
@@ -99,7 +105,7 @@ fn evaluation_reports_native_and_standardized_residuals_without_changing_topolog
     observations[1].point[1] += 4.0;
     let standard_deviations = vec![2.0; observations.len()];
     let problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -282,20 +288,16 @@ fn evaluation_reports_native_and_standardized_residuals_without_changing_topolog
 fn evaluation_preserves_singular_tracks_as_explicit_quality_evidence() {
     let (_, points, _, offsets, cameras) = fixture();
     let poses = [identity_pose(); 3];
-    let camera = cameras[0];
     let mut observations = Vec::with_capacity(3 * points.len());
     for point in &points {
         let value = transform(&poses[0], point);
-        let pixel = [
-            camera.fx * value[0] / value[2] + camera.cx,
-            camera.fy * value[1] / value[2] + camera.cy,
-        ];
+        let measured = pixel(&value);
         for camera_index in 0..3 {
-            observations.push(PixelObservation::new(camera_index, pixel));
+            observations.push(PixelObservation::new(camera_index, measured));
         }
     }
     let problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -343,7 +345,7 @@ fn evaluation_preserves_singular_tracks_as_explicit_quality_evidence() {
     rejected_observations[0].point[0] += 1.0;
     rejected_observations[1].point[0] += 1.0;
     let rejected_problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &rejected_observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -378,24 +380,12 @@ fn lifecycle_conditions_the_retained_subset_after_rejection() {
     poses[1] = poses[0];
     for (point_index, point) in points.iter().enumerate() {
         let value = transform(&poses[0], point);
-        observations[3 * point_index] = PixelObservation::new(
-            0,
-            [
-                cameras[0].fx * value[0] / value[2] + cameras[0].cx,
-                cameras[0].fy * value[1] / value[2] + cameras[0].cy,
-            ],
-        );
-        observations[3 * point_index + 1] = PixelObservation::new(
-            1,
-            [
-                cameras[1].fx * value[0] / value[2] + cameras[1].cx,
-                cameras[1].fy * value[1] / value[2] + cameras[1].cy,
-            ],
-        );
+        observations[3 * point_index] = PixelObservation::new(0, pixel(&value));
+        observations[3 * point_index + 1] = PixelObservation::new(1, pixel(&value));
         observations[3 * point_index + 2].point[0] += 10.0;
     }
     let problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -476,7 +466,7 @@ fn angular_tracks_use_the_same_borrowed_evaluation_api() {
 fn evaluation_matches_the_sparse_solvers_final_observation_evidence() {
     let (mut poses, mut points, observations, offsets, cameras) = fixture();
     let problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,

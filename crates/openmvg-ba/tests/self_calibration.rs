@@ -5,6 +5,7 @@ use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::MultiViewBundleAdjustmentError, multi_view::PixelObservation,
     multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge,
+    multi_view::dense::MultiViewBundleAdjustmentCovarianceError,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
     multi_view::self_calibration::SelfCalibrationWorkspace,
@@ -386,6 +387,28 @@ fn shared_intrinsic_groups_recover_one_block_for_multiple_views() {
     assert_eq!(covariance.camera_parameter_range(3), Some(11..17));
     assert_eq!(covariance.intrinsic_group_parameter_range(0), Some(17..20));
     assert_eq!(covariance.intrinsic_group_parameter_range(1), Some(20..23));
+
+    // Every group is free in the dense covariance, so a group seen through a fixed lens is refused.
+    let fixed_lenses = [
+        Some(openmvg_core::camera::Camera::try_pinhole(730.0, 700.0, 320.0, 240.0).unwrap()),
+        None,
+    ];
+    assert_eq!(
+        covariance_ba_multi_view_self_calibrating_grouped_dense(
+            &poses,
+            &points,
+            &groups,
+            &camera_to_group,
+            measurements.with_fixed_lenses(&fixed_lenses),
+            gauge,
+            &mut covariance_workspace,
+            Loss::L2,
+            NoiseModel::Unit,
+        ),
+        Err(MultiViewBundleAdjustmentCovarianceError::Problem(
+            MultiViewBundleAdjustmentError::FixedLensNotHeld { group: 0 }
+        ))
+    );
 }
 
 fn transform(pose: RelativePose, point: [f64; 3]) -> [f64; 3] {

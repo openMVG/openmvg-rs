@@ -5,7 +5,7 @@
 //! solutions. The solves need `faer`; the covariance does not.
 
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
+    RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge, multi_view::dense::DenseBundleAdjustmentWorkspace,
     multi_view::dense::MultiViewBundleAdjustmentCovarianceError,
     multi_view::dense::covariance_ba_multi_view_dense,
@@ -27,6 +27,7 @@ use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, UncertaintyModel};
 #[cfg(feature = "faer")]
 use openmvg_ba::numerics::refine::{Options, RefinementStatus};
+use openmvg_core::camera::{Camera, PinholeCamera};
 #[cfg(feature = "faer")]
 use rand::{SeedableRng, rngs::StdRng};
 #[cfg(feature = "faer")]
@@ -112,8 +113,8 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
         RelativePose::new(rotation_y(-0.055), [-0.53, 0.045, 0.09]),
     ];
     let truth_points = points();
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut observations = Vec::new();
     let mut offsets = Vec::with_capacity(truth_points.len() + 1);
     offsets.push(0);
@@ -123,8 +124,8 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
@@ -170,7 +171,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
         mean: truth_points[1],
         sqrt_information: sqrt_point,
     }];
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -273,7 +274,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let rollback_error = refine_ba_multi_view_sparse_with_factors(
         &mut rollback_poses,
         &mut rollback_points,
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &invalid_observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -298,7 +299,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let covariance = covariance_ba_multi_view_dense_with_factors(
         &poses,
         &estimated_points,
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -326,7 +327,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let cauchy_covariance = covariance_ba_multi_view_dense_with_factors(
         &poses,
         &estimated_points,
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -366,8 +367,8 @@ fn three_view_pixel_ba_preserves_the_selected_baseline() {
         RelativePose::new(rotation_y(-0.055), [-0.53, 0.045, 0.09]),
     ];
     let truth_points = points();
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0).with_skew(0.2);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut observations = Vec::new();
     let mut offsets = Vec::with_capacity(truth_points.len() + 1);
     offsets.push(0);
@@ -377,8 +378,8 @@ fn three_view_pixel_ba_preserves_the_selected_baseline() {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    (camera.fx * value[0] + camera.skew * value[1]) / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
@@ -390,7 +391,7 @@ fn three_view_pixel_ba_preserves_the_selected_baseline() {
     poses[1].translation = poses[1]
         .translation
         .map(|value| value * baseline / initial_norm);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -495,8 +496,8 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
     ];
     let truth_points = points();
     let (initial_poses, initial_points) = perturb(&truth_poses, &truth_points);
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut observations = Vec::new();
     let mut offsets = Vec::with_capacity(truth_points.len() + 1);
     offsets.push(0);
@@ -506,8 +507,8 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
@@ -524,7 +525,7 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
             .iter()
             .map(|point| point.map(|value| scale * value))
             .collect();
-        let measurements = MultiViewMeasurements::Pixel {
+        let measurements = MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -685,8 +686,8 @@ fn fixed_gauge_covariance_is_opt_in_whitened_and_loss_normalized() {
         RelativePose::new(rotation_y(-0.055), [-0.53, 0.045, 0.09]),
     ];
     let points = points();
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut observations = Vec::new();
     let mut offsets = Vec::with_capacity(points.len() + 1);
     offsets.push(0);
@@ -696,14 +697,14 @@ fn fixed_gauge_covariance_is_opt_in_whitened_and_loss_normalized() {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
         offsets.push(observations.len());
     }
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -788,8 +789,8 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
         RelativePose::new(rotation_y(-0.055), [-0.53, 0.045, 0.09]),
     ];
     let truth_points = points();
-    let camera = PinholeCamera::new(720.0, 710.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(720.0, 710.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut exact_pixels = Vec::with_capacity(3 * truth_points.len());
     let mut offsets = Vec::with_capacity(truth_points.len() + 1);
     offsets.push(0);
@@ -799,8 +800,8 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
             exact_pixels.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
@@ -813,7 +814,7 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
     let mut sparse_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &exact_pixels,
                 point_offsets: &offsets,
                 cameras: &cameras,
@@ -834,7 +835,7 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
             observation.point[0] += sigma * x;
             observation.point[1] += sigma * y;
         }
-        let measurements = MultiViewMeasurements::Pixel {
+        let measurements = MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,

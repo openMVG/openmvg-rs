@@ -3,9 +3,9 @@
 
 //! Opt-in covariance for the centered radial self-calibration model.
 
+use super::radial_model;
 use super::{RadialCamera, SelfCalibratingMeasurements, SelfCalibrationWorkspace};
 use crate::kernel::multi_view::covariance::{covariance_for_grouped_model, covariance_for_model};
-use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::{
     RelativePose, multi_view::ScaleGauge, multi_view::dense::MultiViewBundleAdjustmentCovariance,
     multi_view::dense::MultiViewBundleAdjustmentCovarianceError,
@@ -17,7 +17,10 @@ use crate::numerics::refine::{Loss, NoiseModel};
 ///
 /// This opt-in pass allocates its returned matrices. Camera-local coordinates
 /// are documented by [`MultiViewBundleAdjustmentCovariance`]. A free scale
-/// gauge is rejected because its ordinary covariance is not unique.
+/// gauge is rejected because its ordinary covariance is not unique. Every
+/// camera's intrinsics are free here, so a camera seen through a fixed lens
+/// ([`SelfCalibratingMeasurements::with_fixed_lenses`]) is rejected with
+/// `FixedLensNotHeld`.
 #[allow(clippy::too_many_arguments)]
 pub fn covariance_ba_multi_view_self_calibrating_dense(
     poses: &[RelativePose],
@@ -29,11 +32,7 @@ pub fn covariance_ba_multi_view_self_calibrating_dense(
     loss: Loss,
     noise: NoiseModel<'_>,
 ) -> Result<MultiViewBundleAdjustmentCovariance, MultiViewBundleAdjustmentCovarianceError> {
-    let model = ObservationModel::radial(
-        measurements.observations,
-        measurements.point_offsets,
-        cameras,
-    );
+    let model = radial_model(measurements, cameras, None);
     covariance_for_model(
         poses,
         points,
@@ -52,7 +51,9 @@ pub fn covariance_ba_multi_view_self_calibrating_dense(
 /// Group ranges are available through
 /// [`MultiViewBundleAdjustmentCovariance::intrinsic_group_parameter_range`].
 /// This opt-in pass allocates its returned matrices; the corresponding solve
-/// remains allocation-free.
+/// remains allocation-free. Every group is free here, so a group seen through
+/// a fixed lens ([`SelfCalibratingMeasurements::with_fixed_lenses`]) is
+/// rejected with `FixedLensNotHeld`.
 #[allow(clippy::too_many_arguments)]
 pub fn covariance_ba_multi_view_self_calibrating_grouped_dense(
     poses: &[RelativePose],
@@ -68,8 +69,7 @@ pub fn covariance_ba_multi_view_self_calibrating_grouped_dense(
     covariance_for_grouped_model(
         poses,
         points,
-        measurements.observations,
-        measurements.point_offsets,
+        measurements,
         intrinsic_groups,
         camera_to_group,
         gauge,

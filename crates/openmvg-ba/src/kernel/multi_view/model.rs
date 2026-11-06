@@ -1,14 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::super::{PinholeCamera, RelativePose};
-use super::camera_kernel::{CameraKernel, CameraTracks, FixedPerspectiveCamera};
-use super::self_calibration::model::radial_linearization;
+//! The observation model of the multi-view kernels: what each residual measures and through
+//! which lens a camera point reaches it.
+//!
+//! A residual is the angle between two bearings, or a pixel offset through the [`Lens`] of its
+//! observation: a fixed Core camera, or a centered radial lens group that a self-calibrating
+//! solve refines. A self-calibrating table can also see some of its groups through a fixed Core
+//! camera, whose observations are then raw pixels. Every kernel stage (linearization, cost,
+//! triangulation, validation and the inverse-domain diagnostic) evaluates an observation through
+//! its lens, so one table decides how every residual is computed.
+//!
+//! A fixed lens projects in its own Core domain. A pinhole or Brown-Conrady camera sees only
+//! points in front of its image plane, but a fisheye camera sees up to the end of its polynomial's
+//! increasing branch, beyond 90 degrees, and a spherical camera sees every direction but its two
+//! poles, where the longitude has no derivative. A spherical pixel offset takes the shorter way
+//! around the image, because longitude is periodic.
+//!
+//! Radial lens groups use the centered radial projection and its analytic local Jacobians.
+//! Physical forward and inverse measurements use the principal increasing radial branch, ending
+//! at the first positive zero of `1 + 3*k1*r² + 5*k2*r⁴`.
+
+use super::super::RelativePose;
 use super::{
     AngularObservation, MultiViewBundleAdjustmentError, MultiViewMeasurements, PixelObservation,
     self_calibration::RadialCamera,
 };
-use crate::kernel::projection::{Projection, angular_projection, pixel_projection};
+use crate::kernel::projection::{Projection, angular_projection, pixel_residual};
+use nalgebra::{Point2, Vector3};
+use openmvg_core::camera::{Camera, CameraModel};
 #[cfg(all(feature = "parallel", feature = "faer"))]
 use rayon::prelude::*;
 
@@ -17,35 +37,225 @@ use rayon::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ObservationModelIdentity {
     Angular,
-    Pinhole,
     FixedPerspective,
     FixedPerspectiveIndexed,
     Radial,
 }
 
+/// The lens through which one pixel observation sees its camera point.
 #[derive(Clone, Copy)]
-pub(super) struct ObservationModel<'a> {
-    kind: ObservationKind<'a>,
+pub(super) enum Lens<'a> {
+    /// A fixed Core camera, on raw image pixels, which projects and inverts with Core's pixel
+    /// model, in Core's domain: pinhole, Brown-Conrady, fisheye or spherical.
+    Fixed(&'a Camera),
+    /// A centered radial lens `(f, k1, k2)`, which a self-calibrating solve refines.
+    Radial(RadialCamera),
 }
 
+impl Lens<'_> {
+    /// Whether the lens has finite parameters and positive focal lengths; a fixed lens must also
+    /// have valid distortion coefficients. A spherical camera has no focal length: Core accepts
+    /// only an even, nonzero image width.
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Fixed(camera) => {
+                let (fx, fy, cx, cy) = match camera {
+                    Camera::Pinhole(camera) => (
+                        camera.focal_x(),
+                        camera.focal_y(),
+                        camera.principal_x(),
+                        camera.principal_y(),
+                    ),
+                    Camera::BrownConrady(camera) => {
+                        if camera.radial_distortion().validate().is_err()
+                            || camera.tangential_distortion().validate().is_err()
+                        {
+                            return false;
+                        }
+                        (
+                            camera.focal_x(),
+                            camera.focal_y(),
+                            camera.principal_x(),
+                            camera.principal_y(),
+                        )
+                    }
+                    Camera::Fisheye(camera) => {
+                        if camera.fisheye_distortion().validate().is_err() {
+                            return false;
+                        }
+                        (
+                            camera.focal_x(),
+                            camera.focal_y(),
+                            camera.principal_x(),
+                            camera.principal_y(),
+                        )
+                    }
+                    Camera::Spherical(camera) => {
+                        return camera.width() > 0 && camera.width().is_multiple_of(2);
+                    }
+                };
+                [fx, fy, cx, cy].iter().all(|value| value.is_finite()) && fx > 0.0 && fy > 0.0
+            }
+            Self::Radial(camera) => camera.is_valid(),
+        }
+    }
+
+    /// The residual `predicted - observation` in pixels and its derivative with respect to the
+    /// camera point, or `None` outside the lens's projection domain.
+    #[inline(always)]
+    fn project(self, observation: &[f64; 2], camera_point: &[f64; 3]) -> Option<Projection> {
+        match self {
+            Self::Fixed(camera) => core_projection(camera, observation, camera_point),
+            Self::Radial(camera) => radial_projection(camera, observation, camera_point),
+        }
+    }
+
+    /// [`project`](Self::project) and, for a radial lens, the derivative of the prediction with
+    /// respect to `(log f, k1, k2)`; a fixed lens has no intrinsic variables.
+    #[inline(always)]
+    fn linearize(
+        self,
+        observation: &[f64; 2],
+        camera_point: &[f64; 3],
+    ) -> Option<(Projection, Option<[[f64; 3]; 2]>)> {
+        match self {
+            Self::Radial(camera) => radial_linearization(camera, observation, camera_point)
+                .map(|(projection, intrinsics)| (projection, Some(intrinsics))),
+            Self::Fixed(_) => Some((self.project(observation, camera_point)?, None)),
+        }
+    }
+
+    /// The unit camera bearing of a measured pixel, or `None` where the lens cannot invert it
+    /// unambiguously. Validation has checked a fixed lens.
+    fn bearing(self, measurement: &[f64; 2]) -> Option<[f64; 3]> {
+        match self {
+            Self::Fixed(camera) => {
+                let bearing = camera
+                    .bearing(&Point2::new(measurement[0], measurement[1]))
+                    .ok()?;
+                Some([bearing.x, bearing.y, bearing.z])
+            }
+            Self::Radial(camera) => radial_bearing(camera, measurement),
+        }
+    }
+
+    /// Whether `camera_point` lies in front of the lens that measured `measurement`: a positive
+    /// depth for a perspective lens, and for a radial lens one above its relative floor of 64
+    /// machine epsilons. A fisheye or spherical camera also sees points behind its image plane:
+    /// such a point is in front when it lies along the measured ray, as for a bearing.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    fn positive_depth(self, measurement: &[f64; 2], camera_point: &[f64; 3]) -> bool {
+        match self {
+            Self::Fixed(Camera::Pinhole(_) | Camera::BrownConrady(_)) => camera_point[2] > 0.0,
+            Self::Fixed(Camera::Fisheye(_) | Camera::Spherical(_)) => self
+                .bearing(measurement)
+                .is_some_and(|bearing| dot(&bearing, camera_point) > 0.0),
+            Self::Radial(_) => {
+                let scale = camera_point
+                    .iter()
+                    .map(|value| value.abs())
+                    .fold(0.0, f64::max);
+                camera_point[2] > 64.0 * f64::EPSILON * scale
+            }
+        }
+    }
+}
+
+/// Core's projection of a fixed camera: the residual and its camera-point derivative, or `None`
+/// outside Core's domain.
+///
+/// It inlines into every per-observation loop because a pinhole camera, or a Brown-Conrady camera
+/// without distortion, projects in a few products and sums, cheaper than a call. Distorted and
+/// wide-angle projections stay out of line, in Core and in [`wide_angle_projection`].
+#[inline(always)]
+fn core_projection(
+    camera: &Camera,
+    observation: &[f64; 2],
+    camera_point: &[f64; 3],
+) -> Option<Projection> {
+    let point = Vector3::from(*camera_point);
+    let (pixel, jacobian) = match camera {
+        Camera::Pinhole(camera) => camera.project_with_jacobian(&point),
+        Camera::BrownConrady(camera) => camera.project_with_jacobian(&point),
+        Camera::Fisheye(_) | Camera::Spherical(_) => {
+            return wide_angle_projection(camera, observation, camera_point);
+        }
+    }
+    .ok()?;
+    // Core's pixel and Jacobian are finite; the residual can still overflow.
+    let residual = [pixel.x - observation[0], pixel.y - observation[1]];
+    residual
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| Projection {
+            residual,
+            jacobian: std::array::from_fn(|row| {
+                std::array::from_fn(|column| jacobian[(row, column)])
+            }),
+        })
+}
+
+/// [`core_projection`] of a fisheye or spherical camera, in Core's domain: a fisheye camera up to
+/// the end of its polynomial's increasing branch, beyond 90 degrees, and a spherical camera in
+/// every direction but its poles. A spherical residual takes the shorter way around the image
+/// ([`pixel_residual`]).
+#[inline(never)]
+fn wide_angle_projection(
+    camera: &Camera,
+    observation: &[f64; 2],
+    camera_point: &[f64; 3],
+) -> Option<Projection> {
+    let (pixel, jacobian) = camera
+        .project_with_jacobian(&Vector3::from(*camera_point))
+        .ok()?;
+    let residual = pixel_residual(camera, [pixel.x, pixel.y], observation);
+    // Core's pixel and Jacobian are finite; the residual can still overflow.
+    residual
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| Projection {
+            residual,
+            jacobian: std::array::from_fn(|row| {
+                std::array::from_fn(|column| jacobian[(row, column)])
+            }),
+        })
+}
+
+/// What every observation of a solve measures, grouped by point, and through which lens.
 #[derive(Clone, Copy)]
-enum ObservationKind<'a> {
-    Angular {
-        observations: &'a [AngularObservation],
-        point_offsets: &'a [usize],
-    },
+pub(super) struct ObservationModel<'a> {
+    /// Point `j`'s observations are `point_offsets[j]..point_offsets[j + 1]`.
+    point_offsets: &'a [usize],
+    space: Space<'a>,
+}
+
+/// The residual space of a model: angles between bearings, or pixels through a lens table.
+#[derive(Clone, Copy)]
+enum Space<'a> {
+    Angular(&'a [AngularObservation]),
     Pixel {
         observations: &'a [PixelObservation],
-        point_offsets: &'a [usize],
-        cameras: &'a [PinholeCamera],
+        lenses: Lenses<'a>,
     },
-    FixedPerspective {
-        observations: &'a [PixelObservation],
-        point_offsets: &'a [usize],
-        cameras: &'a [openmvg_core::camera::Camera],
+}
+
+/// The lens table of a pixel space.
+#[derive(Clone, Copy)]
+enum Lenses<'a> {
+    /// One fixed camera per pose, or, when `observation_intrinsics` selects one for every
+    /// observation, per entry of that selection.
+    Fixed {
+        cameras: &'a [Camera],
         observation_intrinsics: Option<&'a [usize]>,
     },
-    Radial(CameraTracks<'a, RadialCamera, 3>),
+    /// One radial lens per pose, or one per group when `camera_to_group` maps every pose to one.
+    /// `fixed` is empty, or holds one entry per lens: a `Some` lens is that fixed camera instead,
+    /// and its radial value is ignored.
+    Radial {
+        groups: &'a [RadialCamera],
+        camera_to_group: Option<&'a [usize]>,
+        fixed: &'a [Option<Camera>],
+    },
 }
 
 impl<'a> From<MultiViewMeasurements<'a>> for ObservationModel<'a> {
@@ -56,100 +266,45 @@ impl<'a> From<MultiViewMeasurements<'a>> for ObservationModel<'a> {
 
 impl<'a> ObservationModel<'a> {
     pub const fn calibrated(measurements: MultiViewMeasurements<'a>) -> Self {
-        match measurements {
+        let (point_offsets, space) = match measurements {
             MultiViewMeasurements::Angular {
                 observations,
                 point_offsets,
-            } => Self {
-                kind: ObservationKind::Angular {
-                    observations,
-                    point_offsets,
-                },
-            },
-            MultiViewMeasurements::Pixel {
-                observations,
-                point_offsets,
-                cameras,
-            } => Self {
-                kind: ObservationKind::Pixel {
-                    observations,
-                    point_offsets,
-                    cameras,
-                },
-            },
+            } => (point_offsets, Space::Angular(observations)),
             MultiViewMeasurements::FixedPerspective {
                 observations,
                 point_offsets,
                 cameras,
-            } => Self {
-                kind: ObservationKind::FixedPerspective {
+            } => (
+                point_offsets,
+                Space::Pixel {
                     observations,
-                    point_offsets,
-                    cameras,
-                    observation_intrinsics: None,
+                    lenses: Lenses::Fixed {
+                        cameras,
+                        observation_intrinsics: None,
+                    },
                 },
-            },
+            ),
             MultiViewMeasurements::FixedPerspectiveIndexed {
                 observations,
                 point_offsets,
                 cameras,
                 observation_intrinsics,
-            } => Self {
-                kind: ObservationKind::FixedPerspective {
+            } => (
+                point_offsets,
+                Space::Pixel {
                     observations,
-                    point_offsets,
-                    cameras,
-                    observation_intrinsics: Some(observation_intrinsics),
+                    lenses: Lenses::Fixed {
+                        cameras,
+                        observation_intrinsics: Some(observation_intrinsics),
+                    },
                 },
-            },
-        }
-    }
-
-    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
-    pub const fn identity(self) -> ObservationModelIdentity {
-        match self.kind {
-            ObservationKind::Angular { .. } => ObservationModelIdentity::Angular,
-            ObservationKind::Pixel { .. } => ObservationModelIdentity::Pinhole,
-            ObservationKind::FixedPerspective {
-                observation_intrinsics,
-                ..
-            } => {
-                if observation_intrinsics.is_some() {
-                    ObservationModelIdentity::FixedPerspectiveIndexed
-                } else {
-                    ObservationModelIdentity::FixedPerspective
-                }
-            }
-            ObservationKind::Radial(_) => ObservationModelIdentity::Radial,
-        }
-    }
-
-    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
-    pub const fn observation_intrinsics(self) -> Option<&'a [usize]> {
-        match self.kind {
-            ObservationKind::FixedPerspective {
-                observation_intrinsics,
-                ..
-            } => observation_intrinsics,
-            _ => None,
-        }
-    }
-
-    fn fixed_perspective_camera(self, observation: usize) -> Option<FixedPerspectiveCamera<'a>> {
-        let ObservationKind::FixedPerspective {
-            observations,
-            cameras,
-            observation_intrinsics,
-            ..
-        } = self.kind
-        else {
-            return None;
+            ),
         };
-        let camera = match observation_intrinsics {
-            Some(selectors) => *selectors.get(observation)?,
-            None => observations.get(observation)?.camera,
-        };
-        cameras.get(camera).map(FixedPerspectiveCamera::new)
+        Self {
+            point_offsets,
+            space,
+        }
     }
 
     pub const fn radial(
@@ -158,11 +313,15 @@ impl<'a> ObservationModel<'a> {
         cameras: &'a [RadialCamera],
     ) -> Self {
         Self {
-            kind: ObservationKind::Radial(CameraTracks::per_camera(
+            point_offsets,
+            space: Space::Pixel {
                 observations,
-                point_offsets,
-                cameras,
-            )),
+                lenses: Lenses::Radial {
+                    groups: cameras,
+                    camera_to_group: None,
+                    fixed: &[],
+                },
+            },
         }
     }
 
@@ -173,34 +332,105 @@ impl<'a> ObservationModel<'a> {
         camera_to_group: &'a [usize],
     ) -> Self {
         Self {
-            kind: ObservationKind::Radial(CameraTracks::grouped(
+            point_offsets,
+            space: Space::Pixel {
                 observations,
-                point_offsets,
-                intrinsic_groups,
-                camera_to_group,
-            )),
+                lenses: Lenses::Radial {
+                    groups: intrinsic_groups,
+                    camera_to_group: Some(camera_to_group),
+                    fixed: &[],
+                },
+            },
         }
     }
 
-    pub fn radial_analytic_linearization(
-        self,
-        observation: usize,
-        camera_point: [f64; 3],
-    ) -> Option<(Projection, [[f64; 3]; 2])> {
-        let ObservationKind::Radial(tracks) = self.kind else {
+    /// The radial model with the lenses that `fixed` names seen through their fixed camera:
+    /// `fixed` is empty, or holds one entry per radial lens. Other models are returned unchanged.
+    pub const fn with_fixed_lenses(mut self, fixed: &'a [Option<Camera>]) -> Self {
+        if let Space::Pixel {
+            lenses: Lenses::Radial { fixed: table, .. },
+            ..
+        } = &mut self.space
+        {
+            *table = fixed;
+        }
+        self
+    }
+
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
+    pub const fn identity(self) -> ObservationModelIdentity {
+        match self.space {
+            Space::Angular(_) => ObservationModelIdentity::Angular,
+            Space::Pixel { lenses, .. } => match lenses {
+                Lenses::Fixed {
+                    observation_intrinsics: Some(_),
+                    ..
+                } => ObservationModelIdentity::FixedPerspectiveIndexed,
+                Lenses::Fixed { .. } => ObservationModelIdentity::FixedPerspective,
+                Lenses::Radial { .. } => ObservationModelIdentity::Radial,
+            },
+        }
+    }
+
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
+    pub const fn observation_intrinsics(self) -> Option<&'a [usize]> {
+        match self.space {
+            Space::Pixel {
+                lenses:
+                    Lenses::Fixed {
+                        observation_intrinsics,
+                        ..
+                    },
+                ..
+            } => observation_intrinsics,
+            _ => None,
+        }
+    }
+
+    /// The lens of pixel observation `observation`; `None` for a bearing, or for a lens index
+    /// outside its table.
+    #[inline(always)]
+    fn lens(self, observation: usize) -> Option<Lens<'a>> {
+        let Space::Pixel {
+            observations,
+            lenses,
+        } = self.space
+        else {
             return None;
         };
-        let measurement = tracks.observations()[observation];
-        let camera = tracks.intrinsic(tracks.intrinsic_group(measurement.camera))?;
-        radial_linearization(camera, &measurement.point, &camera_point)
+        let camera = observations[observation].camera;
+        match lenses {
+            Lenses::Fixed {
+                cameras,
+                observation_intrinsics,
+            } => {
+                let index = match observation_intrinsics {
+                    Some(selectors) => *selectors.get(observation)?,
+                    None => camera,
+                };
+                cameras.get(index).map(Lens::Fixed)
+            }
+            Lenses::Radial {
+                groups,
+                camera_to_group,
+                fixed,
+            } => {
+                let group = match camera_to_group {
+                    Some(camera_to_group) => *camera_to_group.get(camera)?,
+                    None => camera,
+                };
+                if let Some(Some(fixed_camera)) = fixed.get(group) {
+                    return Some(Lens::Fixed(fixed_camera));
+                }
+                groups.get(group).copied().map(Lens::Radial)
+            }
+        }
     }
 
     pub fn observation_count(self) -> usize {
-        match self.kind {
-            ObservationKind::Angular { observations, .. } => observations.len(),
-            ObservationKind::Pixel { observations, .. }
-            | ObservationKind::FixedPerspective { observations, .. } => observations.len(),
-            ObservationKind::Radial(tracks) => tracks.observation_count(),
+        match self.space {
+            Space::Angular(observations) => observations.len(),
+            Space::Pixel { observations, .. } => observations.len(),
         }
     }
 
@@ -209,13 +439,8 @@ impl<'a> ObservationModel<'a> {
         self.offsets().len().saturating_sub(1)
     }
 
-    pub fn offsets(self) -> &'a [usize] {
-        match self.kind {
-            ObservationKind::Angular { point_offsets, .. }
-            | ObservationKind::Pixel { point_offsets, .. }
-            | ObservationKind::FixedPerspective { point_offsets, .. } => point_offsets,
-            ObservationKind::Radial(tracks) => tracks.offsets(),
-        }
+    pub const fn offsets(self) -> &'a [usize] {
+        self.point_offsets
     }
 
     /// [`scene_length`](crate::kernel::scene_length) of every observation at `poses` and `points`.
@@ -232,175 +457,141 @@ impl<'a> ObservationModel<'a> {
 
     #[inline(always)]
     pub fn camera(self, observation: usize) -> usize {
-        match self.kind {
-            ObservationKind::Angular { observations, .. } => observations[observation].camera,
-            ObservationKind::Pixel { observations, .. }
-            | ObservationKind::FixedPerspective { observations, .. } => {
-                observations[observation].camera
-            }
-            ObservationKind::Radial(tracks) => tracks.camera(observation),
+        match self.space {
+            Space::Angular(observations) => observations[observation].camera,
+            Space::Pixel { observations, .. } => observations[observation].camera,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn project(self, observation: usize, camera_point: &[f64; 3]) -> Option<Projection> {
-        match self.kind {
-            ObservationKind::Angular { observations, .. } => {
+        match self.space {
+            Space::Angular(observations) => {
                 angular_projection(&observations[observation].bearing, camera_point)
             }
-            ObservationKind::Pixel {
-                observations,
-                cameras,
-                ..
-            } => {
-                let observation = observations[observation];
-                pixel_projection(
-                    cameras[observation.camera],
-                    &observation.point,
-                    camera_point,
-                )
-            }
-            ObservationKind::FixedPerspective { observations, .. } => self
-                .fixed_perspective_camera(observation)?
+            Space::Pixel { observations, .. } => self
+                .lens(observation)?
                 .project(&observations[observation].point, camera_point),
-            ObservationKind::Radial(tracks) => tracks.project(observation, camera_point),
         }
     }
 
-    #[cfg(any(test, feature = "unstable-internals"))]
+    /// [`project`](Self::project) and the observation's intrinsic Jacobian: the derivative of
+    /// its prediction with respect to its radial lens group's `(log f, k1, k2)`, or `None` for a
+    /// bearing or a fixed lens, a group seen through a fixed camera included.
+    #[inline(always)]
+    pub fn linearize(
+        self,
+        observation: usize,
+        camera_point: &[f64; 3],
+    ) -> Option<(Projection, Option<[[f64; 3]; 2]>)> {
+        match self.space {
+            Space::Angular(observations) => Some((
+                angular_projection(&observations[observation].bearing, camera_point)?,
+                None,
+            )),
+            Space::Pixel { observations, .. } => self
+                .lens(observation)?
+                .linearize(&observations[observation].point, camera_point),
+        }
+    }
+
+    /// The unit camera bearing of `observation`: its normalized bearing, or its pixel inverted
+    /// through its lens.
     pub fn observation_bearing(self, observation: usize) -> Option<[f64; 3]> {
-        match self.kind {
-            ObservationKind::Angular { observations, .. } => {
-                normalize(&observations[observation].bearing)
-            }
-            ObservationKind::Pixel {
-                observations,
-                cameras,
-                ..
-            } => {
-                let observation = observations[observation];
-                let camera = cameras[observation.camera];
-                let y = (observation.point[1] - camera.cy) / camera.fy;
-                let x = (observation.point[0] - camera.cx - camera.skew * y) / camera.fx;
-                normalize(&[x, y, 1.0])
-            }
-            ObservationKind::FixedPerspective { observations, .. } => self
-                .fixed_perspective_camera(observation)?
+        match self.space {
+            Space::Angular(observations) => normalize(&observations[observation].bearing),
+            Space::Pixel { observations, .. } => self
+                .lens(observation)?
                 .bearing(&observations[observation].point),
-            ObservationKind::Radial(tracks) => tracks.bearing(observation),
         }
     }
 
-    /// Number of measurements that cannot be mapped to an unambiguous camera
-    /// bearing by the final camera model.
-    ///
-    /// Calibrated angular and pinhole observations report zero after ordinary
-    /// input validation. Centered radial observations outside the central
-    /// orientation-preserving branch are counted instead of being hidden by a
-    /// finite forward projection.
+    /// Number of pixel measurements that their final lens cannot map to an unambiguous camera
+    /// bearing: a Brown-Conrady or radial measurement beyond the lens's orientation-preserving
+    /// branch, a fisheye measurement beyond the end of its polynomial's increasing branch, or a
+    /// spherical one above or below the image's poles, is counted instead of being hidden by a
+    /// finite forward projection. Bearings count zero.
     #[cfg(any(test, feature = "faer"))]
     pub fn noninvertible_measurement_count(self) -> usize {
-        match self.kind {
-            ObservationKind::Radial(tracks) => (0..tracks.observation_count())
-                .filter(|&observation| tracks.bearing(observation).is_none())
-                .count(),
-            ObservationKind::FixedPerspective { observations, .. } => (0..observations.len())
-                .filter(|&observation| {
-                    self.fixed_perspective_camera(observation)
-                        .and_then(|camera| camera.bearing(&observations[observation].point))
-                        .is_none()
-                })
-                .count(),
-            ObservationKind::Angular { .. } | ObservationKind::Pixel { .. } => 0,
-        }
+        let Space::Pixel { observations, .. } = self.space else {
+            return 0;
+        };
+        (0..observations.len())
+            .filter(|&observation| self.observation_bearing(observation).is_none())
+            .count()
     }
 
     #[cfg(all(feature = "parallel", feature = "faer"))]
     pub fn noninvertible_measurement_count_parallel(self) -> usize {
-        match self.kind {
-            ObservationKind::Radial(tracks) => (0..tracks.observation_count())
-                .into_par_iter()
-                .filter(|&observation| tracks.bearing(observation).is_none())
-                .count(),
-            ObservationKind::FixedPerspective { observations, .. } => (0..observations.len())
-                .into_par_iter()
-                .filter(|&observation| {
-                    self.fixed_perspective_camera(observation)
-                        .and_then(|camera| camera.bearing(&observations[observation].point))
-                        .is_none()
-                })
-                .count(),
-            ObservationKind::Angular { .. } | ObservationKind::Pixel { .. } => 0,
-        }
+        let Space::Pixel { observations, .. } = self.space else {
+            return 0;
+        };
+        (0..observations.len())
+            .into_par_iter()
+            .filter(|&observation| self.observation_bearing(observation).is_none())
+            .count()
     }
 
     #[cfg(any(test, feature = "unstable-internals"))]
     pub fn positive_depth(self, observation: usize, camera_point: &[f64; 3]) -> Option<bool> {
-        match self.kind {
-            ObservationKind::Angular { observations, .. } => {
+        match self.space {
+            Space::Angular(observations) => {
                 Some(dot(&observations[observation].bearing, camera_point) > 0.0)
             }
-            ObservationKind::Pixel { .. } | ObservationKind::FixedPerspective { .. } => {
-                Some(camera_point[2] > 0.0)
-            }
-            ObservationKind::Radial(_) => {
-                let scale = camera_point
-                    .iter()
-                    .map(|value| value.abs())
-                    .fold(0.0, f64::max);
-                let floor = 64.0 * f64::EPSILON * scale;
-                Some(camera_point[2] > floor)
-            }
-        }
-    }
-
-    pub const fn intrinsic_dimension(self) -> usize {
-        if matches!(self.kind, ObservationKind::Radial(_)) {
-            3
-        } else {
-            0
+            Space::Pixel { observations, .. } => Some(
+                self.lens(observation)?
+                    .positive_depth(&observations[observation].point, camera_point),
+            ),
         }
     }
 
     /// Index of the intrinsic block used by `camera`.
     pub const fn intrinsic_group(self, camera: usize) -> Option<usize> {
-        match self.kind {
-            ObservationKind::Radial(tracks) => Some(tracks.intrinsic_group(camera)),
-            ObservationKind::Angular { .. }
-            | ObservationKind::Pixel { .. }
-            | ObservationKind::FixedPerspective { .. } => None,
+        match self.space {
+            Space::Pixel {
+                lenses: Lenses::Radial {
+                    camera_to_group, ..
+                },
+                ..
+            } => Some(match camera_to_group {
+                Some(camera_to_group) => camera_to_group[camera],
+                None => camera,
+            }),
+            _ => None,
         }
     }
 
-    pub fn intrinsic_group_count(self) -> usize {
-        match self.kind {
-            ObservationKind::Radial(tracks) => tracks.intrinsic_group_count(),
-            ObservationKind::Angular { .. }
-            | ObservationKind::Pixel { .. }
-            | ObservationKind::FixedPerspective { .. } => 0,
+    pub const fn intrinsic_group_count(self) -> usize {
+        match self.space {
+            Space::Pixel {
+                lenses: Lenses::Radial { groups, .. },
+                ..
+            } => groups.len(),
+            _ => 0,
         }
     }
 
+    /// The radial value of intrinsic group `group`, which a group seen through a fixed camera
+    /// ignores.
     pub fn intrinsic_value(self, group: usize) -> Option<RadialCamera> {
-        match self.kind {
-            ObservationKind::Radial(tracks) => tracks.intrinsic(group),
-            ObservationKind::Angular { .. }
-            | ObservationKind::Pixel { .. }
-            | ObservationKind::FixedPerspective { .. } => None,
+        match self.space {
+            Space::Pixel {
+                lenses: Lenses::Radial { groups, .. },
+                ..
+            } => groups.get(group).copied(),
+            _ => None,
         }
     }
 
-    pub fn intrinsic_jacobian(
-        self,
-        observation: usize,
-        camera_point: &[f64; 3],
-    ) -> Option<[[f64; 3]; 2]> {
-        match self.kind {
-            ObservationKind::Radial(tracks) => tracks.intrinsic_jacobian(observation, camera_point),
-            ObservationKind::Angular { .. }
-            | ObservationKind::Pixel { .. }
-            | ObservationKind::FixedPerspective { .. } => None,
-        }
+    /// Whether intrinsic group `group` is seen through a fixed camera rather than its radial lens.
+    pub fn has_fixed_lens(self, group: usize) -> bool {
+        matches!(
+            self.space,
+            Space::Pixel {
+                lenses: Lenses::Radial { fixed, .. },
+                ..
+            } if matches!(fixed.get(group), Some(Some(_)))
+        )
     }
 
     #[cfg(any(test, feature = "unstable-internals"))]
@@ -433,18 +624,12 @@ impl<'a> ObservationModel<'a> {
         {
             return Err(MultiViewBundleAdjustmentError::InvalidTrackOffsets);
         }
-        match self.kind {
-            ObservationKind::Pixel { cameras, .. } => {
-                validate_cameras(camera_count, cameras.len(), |camera| {
-                    cameras[camera].is_valid()
-                })?;
-            }
-            ObservationKind::FixedPerspective {
-                cameras,
-                observation_intrinsics,
-                ..
-            } => {
-                if let Some(selectors) = observation_intrinsics {
+        if let Space::Pixel { lenses, .. } = self.space {
+            match lenses {
+                Lenses::Fixed {
+                    observation_intrinsics: Some(selectors),
+                    ..
+                } => {
                     if selectors.len() != self.observation_count() {
                         return Err(
                             MultiViewBundleAdjustmentError::ObservationIntrinsicCountMismatch {
@@ -453,24 +638,42 @@ impl<'a> ObservationModel<'a> {
                             },
                         );
                     }
-                } else if cameras.len() != camera_count {
-                    return Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
-                        expected: camera_count,
-                        actual: cameras.len(),
-                    });
+                }
+                Lenses::Fixed { cameras, .. } => {
+                    if cameras.len() != camera_count {
+                        return Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
+                            expected: camera_count,
+                            actual: cameras.len(),
+                        });
+                    }
+                }
+                Lenses::Radial {
+                    groups,
+                    camera_to_group,
+                    fixed,
+                } => {
+                    if !fixed.is_empty() && fixed.len() != groups.len() {
+                        return Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
+                            expected: groups.len(),
+                            actual: fixed.len(),
+                        });
+                    }
+                    // Each lens is checked as what it is: a fixed camera or a radial lens.
+                    let is_valid = |group: usize| match fixed.get(group) {
+                        Some(Some(camera)) => Lens::Fixed(camera).is_valid(),
+                        _ => groups[group].is_valid(),
+                    };
+                    match camera_to_group {
+                        Some(camera_to_group) => validate_intrinsic_groups(
+                            camera_count,
+                            groups.len(),
+                            camera_to_group,
+                            is_valid,
+                        )?,
+                        None => validate_cameras(camera_count, groups.len(), is_valid)?,
+                    }
                 }
             }
-            ObservationKind::Radial(tracks) => match tracks.camera_to_group() {
-                Some(camera_to_group) => {
-                    validate_intrinsic_groups(camera_count, tracks.intrinsics(), camera_to_group)?
-                }
-                None => validate_cameras(camera_count, tracks.intrinsic_group_count(), |camera| {
-                    tracks
-                        .intrinsic(camera)
-                        .is_some_and(<RadialCamera as CameraKernel<3>>::is_valid)
-                })?,
-            },
-            ObservationKind::Angular { .. } => {}
         }
         for observation in 0..self.observation_count() {
             let camera = self.camera(observation);
@@ -480,8 +683,8 @@ impl<'a> ObservationModel<'a> {
                     camera,
                 });
             }
-            match self.kind {
-                ObservationKind::Angular { observations, .. } => {
+            match self.space {
+                Space::Angular(observations) => {
                     let bearing = observations[observation].bearing;
                     let norm_squared = dot(&bearing, &bearing);
                     if bearing.iter().any(|value| !value.is_finite())
@@ -490,8 +693,10 @@ impl<'a> ObservationModel<'a> {
                         return Err(MultiViewBundleAdjustmentError::InvalidBearing { observation });
                     }
                 }
-                ObservationKind::Pixel { observations, .. }
-                | ObservationKind::FixedPerspective { observations, .. } => {
+                Space::Pixel {
+                    observations,
+                    lenses,
+                } => {
                     if observations[observation]
                         .point
                         .iter()
@@ -501,40 +706,30 @@ impl<'a> ObservationModel<'a> {
                             observation,
                         });
                     }
-                }
-                ObservationKind::Radial(tracks) => {
-                    if tracks.observations()[observation]
-                        .point
-                        .iter()
-                        .any(|value| !value.is_finite())
+                    // A per-pose table was checked whole above; a fixed table checks the lens
+                    // each observation selects.
+                    if let Lenses::Fixed {
+                        cameras,
+                        observation_intrinsics,
+                    } = lenses
                     {
-                        return Err(MultiViewBundleAdjustmentError::NonFiniteMeasurement {
-                            observation,
-                        });
+                        let intrinsic = observation_intrinsics
+                            .map_or(camera, |selectors| selectors[observation]);
+                        let Some(lens) = self.lens(observation) else {
+                            return Err(
+                                MultiViewBundleAdjustmentError::InvalidObservationIntrinsic {
+                                    observation,
+                                    intrinsic,
+                                    intrinsic_count: cameras.len(),
+                                },
+                            );
+                        };
+                        if !lens.is_valid() {
+                            return Err(MultiViewBundleAdjustmentError::InvalidIntrinsics {
+                                camera: intrinsic,
+                            });
+                        }
                     }
-                }
-            }
-            if let ObservationKind::FixedPerspective {
-                cameras,
-                observation_intrinsics,
-                ..
-            } = self.kind
-            {
-                let intrinsic =
-                    observation_intrinsics.map_or(camera, |selectors| selectors[observation]);
-                let Some(model) = self.fixed_perspective_camera(observation) else {
-                    return Err(
-                        MultiViewBundleAdjustmentError::InvalidObservationIntrinsic {
-                            observation,
-                            intrinsic,
-                            intrinsic_count: cameras.len(),
-                        },
-                    );
-                };
-                if !model.is_valid() {
-                    return Err(MultiViewBundleAdjustmentError::InvalidIntrinsics {
-                        camera: intrinsic,
-                    });
                 }
             }
         }
@@ -557,8 +752,9 @@ impl<'a> ObservationModel<'a> {
 
 fn validate_intrinsic_groups(
     camera_count: usize,
-    intrinsic_groups: &[RadialCamera],
+    group_count: usize,
     camera_to_group: &[usize],
+    is_valid: impl Fn(usize) -> bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     if camera_to_group.len() != camera_count {
         return Err(
@@ -568,27 +764,27 @@ fn validate_intrinsic_groups(
             },
         );
     }
-    if intrinsic_groups.is_empty() || intrinsic_groups.len() > camera_count {
+    if group_count == 0 || group_count > camera_count {
         return Err(MultiViewBundleAdjustmentError::InvalidIntrinsicGroupCount {
             cameras: camera_count,
-            groups: intrinsic_groups.len(),
+            groups: group_count,
         });
     }
-    for (group, camera) in intrinsic_groups.iter().enumerate() {
-        if !<RadialCamera as CameraKernel<3>>::is_valid(*camera) {
+    for group in 0..group_count {
+        if !is_valid(group) {
             return Err(MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: group });
         }
     }
     for (camera, &group) in camera_to_group.iter().enumerate() {
-        if group >= intrinsic_groups.len() {
+        if group >= group_count {
             return Err(MultiViewBundleAdjustmentError::InvalidIntrinsicGroup {
                 camera,
                 group,
-                groups: intrinsic_groups.len(),
+                groups: group_count,
             });
         }
     }
-    for group in 0..intrinsic_groups.len() {
+    for group in 0..group_count {
         if !camera_to_group.contains(&group) {
             return Err(MultiViewBundleAdjustmentError::UnusedIntrinsicGroup { group });
         }
@@ -617,7 +813,6 @@ fn dot(left: &[f64; 3], right: &[f64; 3]) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
 fn normalize(vector: &[f64; 3]) -> Option<[f64; 3]> {
     let magnitude = vector
         .iter()
@@ -649,13 +844,285 @@ pub(super) fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
     ]
 }
 
+const INVERSE_RELATIVE_TOLERANCE: f64 = 1.0e-14;
+
+#[derive(Clone, Copy)]
+struct RadialTerms {
+    normalized: [f64; 2],
+    radius_squared: f64,
+    radius_fourth: f64,
+    distortion: f64,
+    prediction: [f64; 2],
+    inverse_depth: f64,
+}
+
+fn radial_terms(camera: RadialCamera, point: &[f64; 3]) -> Option<RadialTerms> {
+    let scale = point.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    let depth_floor = 64.0 * f64::EPSILON * scale;
+    if point.iter().any(|value| !value.is_finite()) || point[2] <= depth_floor {
+        return None;
+    }
+    let inverse_depth = point[2].recip();
+    let normalized = [point[0] * inverse_depth, point[1] * inverse_depth];
+    let radius_squared = normalized[0] * normalized[0] + normalized[1] * normalized[1];
+    if first_positive_radial_turn(camera).is_some_and(|bound| radius_squared >= bound) {
+        return None;
+    }
+    let radius_fourth = radius_squared * radius_squared;
+    let distortion = 1.0 + camera.k1 * radius_squared + camera.k2 * radius_fourth;
+    let radial_derivative = camera.k1 + 2.0 * (camera.k2 * radius_squared);
+    let radial_slope = distortion + 2.0 * radius_squared * radial_derivative;
+    let determinant = distortion * radial_slope;
+    if !determinant.is_finite() || determinant <= 1e-12 {
+        return None;
+    }
+    let prediction = [
+        camera.focal * distortion * normalized[0],
+        camera.focal * distortion * normalized[1],
+    ];
+    prediction
+        .iter()
+        .chain([radius_squared, radius_fourth, distortion].iter())
+        .all(|value| value.is_finite())
+        .then_some(RadialTerms {
+            normalized,
+            radius_squared,
+            radius_fourth,
+            distortion,
+            prediction,
+            inverse_depth,
+        })
+}
+
+fn radial_projection(
+    camera: RadialCamera,
+    observation: &[f64; 2],
+    point: &[f64; 3],
+) -> Option<Projection> {
+    radial_projection_from_terms(camera, observation, radial_terms(camera, point)?)
+}
+
+fn radial_projection_from_terms(
+    camera: RadialCamera,
+    observation: &[f64; 2],
+    terms: RadialTerms,
+) -> Option<Projection> {
+    let radial_derivative = camera.k1 + 2.0 * (camera.k2 * terms.radius_squared);
+    let distortion_x = 2.0 * terms.normalized[0] * radial_derivative;
+    let distortion_y = 2.0 * terms.normalized[1] * radial_derivative;
+    let normalized_jacobian = [
+        [
+            camera.focal * (terms.distortion + terms.normalized[0] * distortion_x),
+            camera.focal * terms.normalized[0] * distortion_y,
+        ],
+        [
+            camera.focal * terms.normalized[1] * distortion_x,
+            camera.focal * (terms.distortion + terms.normalized[1] * distortion_y),
+        ],
+    ];
+    let jacobian = std::array::from_fn(|row| {
+        [
+            normalized_jacobian[row][0] * terms.inverse_depth,
+            normalized_jacobian[row][1] * terms.inverse_depth,
+            -(normalized_jacobian[row][0] * terms.normalized[0]
+                + normalized_jacobian[row][1] * terms.normalized[1])
+                * terms.inverse_depth,
+        ]
+    });
+    let projection = Projection {
+        residual: [
+            terms.prediction[0] - observation[0],
+            terms.prediction[1] - observation[1],
+        ],
+        jacobian,
+    };
+    projection
+        .residual
+        .iter()
+        .chain(projection.jacobian.as_flattened())
+        .all(|value| value.is_finite())
+        .then_some(projection)
+}
+
+fn radial_linearization(
+    camera: RadialCamera,
+    observation: &[f64; 2],
+    point: &[f64; 3],
+) -> Option<(Projection, [[f64; 3]; 2])> {
+    radial_linearization_from_terms(camera, observation, radial_terms(camera, point)?)
+}
+
+fn radial_linearization_from_terms(
+    camera: RadialCamera,
+    observation: &[f64; 2],
+    terms: RadialTerms,
+) -> Option<(Projection, [[f64; 3]; 2])> {
+    Some((
+        radial_projection_from_terms(camera, observation, terms)?,
+        radial_intrinsic_jacobian_from_terms(camera, terms)?,
+    ))
+}
+
+/// Invert a finite centered radial measurement into a unit camera bearing.
+///
+/// The radial model preserves azimuth, so only the scalar distorted radius is
+/// inverted. A reconstruction check rejects non-convergent or locally
+/// singular inversions instead of returning an ambiguous ray.
+pub(super) fn radial_bearing(camera: RadialCamera, measurement: &[f64; 2]) -> Option<[f64; 3]> {
+    if !camera.is_valid() || measurement.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let distorted = [measurement[0] / camera.focal, measurement[1] / camera.focal];
+    let distorted_radius = distorted[0].hypot(distorted[1]);
+    if !distorted_radius.is_finite() {
+        return None;
+    }
+    if distorted_radius == 0.0 {
+        return Some([0.0, 0.0, 1.0]);
+    }
+
+    let turning_radius = first_positive_radial_turn(camera).map(f64::sqrt);
+    let mut upper = turning_radius.unwrap_or_else(|| distorted_radius.max(1.0));
+    if turning_radius.is_some() {
+        let maximum = radial_radius(camera, upper);
+        let tolerance = 64.0 * f64::EPSILON * (1.0 + maximum.abs());
+        if !maximum.is_finite() || distorted_radius >= maximum - tolerance {
+            return None;
+        }
+    } else {
+        loop {
+            let projected = radial_radius(camera, upper);
+            if !projected.is_finite() {
+                return None;
+            }
+            if projected >= distorted_radius {
+                break;
+            }
+            upper *= 2.0;
+            if !upper.is_finite() {
+                return None;
+            }
+        }
+    }
+
+    let tolerance = INVERSE_RELATIVE_TOLERANCE * (1.0 + distorted_radius);
+    let mut lower = 0.0;
+    let mut radius = distorted_radius.min(0.5 * upper);
+    for _ in 0..48 {
+        let value = radial_radius(camera, radius) - distorted_radius;
+        if value.abs() <= tolerance {
+            return bearing_from_radius(distorted, distorted_radius, radius);
+        }
+        if value < 0.0 {
+            lower = radius;
+        } else {
+            upper = radius;
+        }
+        let radius_squared = radius * radius;
+        let derivative = 1.0
+            + 3.0 * camera.k1 * radius_squared
+            + 5.0 * camera.k2 * radius_squared * radius_squared;
+        let newton = radius - value / derivative;
+        radius = if derivative.is_finite() && derivative > 0.0 && newton > lower && newton < upper {
+            newton
+        } else {
+            0.5 * (lower + upper)
+        };
+    }
+    None
+}
+
+fn bearing_from_radius(
+    distorted: [f64; 2],
+    distorted_radius: f64,
+    radius: f64,
+) -> Option<[f64; 3]> {
+    let scale = radius / distorted_radius;
+    let bearing = [distorted[0] * scale, distorted[1] * scale, 1.0];
+    let norm = bearing
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    (norm.is_finite() && norm > f64::MIN_POSITIVE).then(|| bearing.map(|value| value / norm))
+}
+
+fn radial_radius(camera: RadialCamera, radius: f64) -> f64 {
+    let radius_squared = radius * radius;
+    radius * (1.0 + camera.k1 * radius_squared + camera.k2 * radius_squared * radius_squared)
+}
+
+fn first_positive_radial_turn(camera: RadialCamera) -> Option<f64> {
+    let scale = camera.k1.abs().max(camera.k2.abs()).max(1.0);
+    let (a, b, c) = (
+        5.0 * (camera.k2 / scale),
+        3.0 * (camera.k1 / scale),
+        scale.recip(),
+    );
+    if a == 0.0 {
+        let root = -c / b;
+        return (b < 0.0 && root.is_finite() && root > 0.0).then_some(root);
+    }
+    let discriminant = b.mul_add(b, -4.0 * a * c);
+    if discriminant < 0.0 || !discriminant.is_finite() {
+        return None;
+    }
+    let square_root = discriminant.sqrt();
+    let q = -0.5 * (b + square_root.copysign(b));
+    let roots = if q == 0.0 {
+        [-b / (2.0 * a), f64::NAN]
+    } else {
+        [q / a, c / q]
+    };
+    roots
+        .into_iter()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .min_by(f64::total_cmp)
+}
+
+#[cfg(test)]
+fn radial_intrinsic_jacobian(camera: RadialCamera, point: &[f64; 3]) -> Option<[[f64; 3]; 2]> {
+    radial_intrinsic_jacobian_from_terms(camera, radial_terms(camera, point)?)
+}
+
+fn radial_intrinsic_jacobian_from_terms(
+    camera: RadialCamera,
+    terms: RadialTerms,
+) -> Option<[[f64; 3]; 2]> {
+    let jacobian: [[f64; 3]; 2] = std::array::from_fn(|row| {
+        [
+            terms.prediction[row],
+            camera.focal * terms.radius_squared * terms.normalized[row],
+            camera.focal * terms.radius_fourth * terms.normalized[row],
+        ]
+    });
+    jacobian
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite())
+        .then_some(jacobian)
+}
+
+impl RadialCamera {
+    /// The lens one step `delta` of `(log f, k1, k2)` away: `f·exp(δ₀)`, `k1 + δ₁`, `k2 + δ₂`.
+    #[cfg(any(test, feature = "faer"))]
+    pub(super) fn plus(self, delta: &[f64; 3]) -> Self {
+        Self::new(
+            self.focal * delta[0].exp(),
+            self.k1 + delta[1],
+            self.k2 + delta[2],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numerics::jet::Jet;
 
     #[test]
     fn fixed_perspective_validation_preserves_short_fixed_tracks_and_model_identity() {
-        use openmvg_core::camera::{Camera, SphericalCamera};
+        use openmvg_core::camera::SphericalCamera;
         let cameras = [
             Camera::try_pinhole(800.0, 600.0, 320.0, 240.0).unwrap(),
             Camera::Spherical(SphericalCamera::try_new(1024).unwrap()),
@@ -668,9 +1135,11 @@ mod tests {
             cameras: &cameras,
         });
         assert_eq!(model.identity(), ObservationModelIdentity::FixedPerspective);
-        assert_eq!(model.intrinsic_dimension(), 0);
         assert_eq!(model.intrinsic_group_count(), 0);
-        assert!(model.intrinsic_jacobian(0, &[0.0, 0.0, 1.0]).is_none());
+        assert!(matches!(
+            model.linearize(0, &[0.0, 0.0, 1.0]),
+            Some((_, None))
+        ));
         assert!(
             model
                 .validate_with_fixed_points(2, 2, &[true, true])
@@ -698,16 +1167,18 @@ mod tests {
             model.validate_with_fixed_points(2, 2, &[true]),
             Err(MultiViewBundleAdjustmentError::FixedBlockCountMismatch { .. })
         ));
+        // A spherical camera is a lens of its own, which validation accepts once observed.
         let wide_observation = [PixelObservation::new(1, [0.0, 0.0])];
         let observed_wide = ObservationModel::from(MultiViewMeasurements::FixedPerspective {
             observations: &wide_observation,
             point_offsets: &point_offsets,
             cameras: &cameras,
         });
-        assert!(matches!(
-            observed_wide.validate_with_fixed_points(2, 2, &[true, true]),
-            Err(MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: 1 })
-        ));
+        assert!(
+            observed_wide
+                .validate_with_fixed_points(2, 2, &[true, true])
+                .is_ok()
+        );
         let duplicates = [observations[0], observations[0]];
         let duplicate_offsets = [0, 2];
         let duplicate = ObservationModel::from(MultiViewMeasurements::FixedPerspective {
@@ -734,12 +1205,12 @@ mod tests {
             PixelObservation::new(2, [5.0, 6.0]),
         ];
         let point_offsets = [0, 2];
-        let cameras = [PinholeCamera::new(1.0, 1.0, 0.0, 0.0); 3];
+        let cameras = vec![Camera::try_pinhole(1.0, 1.0, 0.0, 0.0).unwrap(); 3];
         let angular_measurements = MultiViewMeasurements::Angular {
             observations: &angular_observations,
             point_offsets: &point_offsets,
         };
-        let pixel_measurements = MultiViewMeasurements::Pixel {
+        let pixel_measurements = MultiViewMeasurements::FixedPerspective {
             observations: &pixel_observations,
             point_offsets: &point_offsets,
             cameras: &cameras,
@@ -765,14 +1236,14 @@ mod tests {
     #[test]
     fn bearing_and_depth_rules_are_owned_by_the_model() {
         let angular_observations = [AngularObservation::new(0, [0.0, 3.0, 4.0])];
-        let pixel_observations = [PixelObservation::new(0, [17.0, 28.0])];
+        let pixel_observations = [PixelObservation::new(0, [16.0, 28.0])];
         let point_offsets = [0, 1];
-        let cameras = [PinholeCamera::new(2.0, 4.0, 10.0, 20.0).with_skew(0.5)];
+        let cameras = [Camera::try_pinhole(2.0, 4.0, 10.0, 20.0).unwrap()];
         let angular = ObservationModel::calibrated(MultiViewMeasurements::Angular {
             observations: &angular_observations,
             point_offsets: &point_offsets,
         });
-        let pixel = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+        let pixel = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
             observations: &pixel_observations,
             point_offsets: &point_offsets,
             cameras: &cameras,
@@ -832,24 +1303,50 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_models_do_not_run_inverse_domain_diagnostics() {
-        let observations = [PixelObservation::new(0, [1.0, 0.0])];
-        let offsets = [0, 1];
-        let cameras = [PinholeCamera::new(f64::MIN_POSITIVE, 1.0, 0.0, 0.0)];
-        let pixel = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    fn every_lens_counts_the_measurements_it_cannot_invert() {
+        use openmvg_core::camera::{RadialDistortion, TangentialDistortion};
+        // A valid pinhole inverts every finite pixel. A Brown-Conrady lens with k1 = -1 turns at
+        // the normalized radius 1/√3, where its distorted radius peaks near 0.385, so a pixel at
+        // 0.5 has no bearing on its principal branch. A bearing carries its own direction.
+        let cameras = [
+            Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap(),
+            Camera::try_brown_conrady(
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                RadialDistortion::K1(-1.0),
+                TangentialDistortion::None,
+            )
+            .unwrap(),
+        ];
+        let observations = [
+            PixelObservation::new(0, [1.0e6, -1.0e6]),
+            PixelObservation::new(1, [0.1, 0.0]),
+            PixelObservation::new(1, [0.5, 0.0]),
+        ];
+        let pixel = ObservationModel::from(MultiViewMeasurements::FixedPerspective {
             observations: &observations,
-            point_offsets: &offsets,
+            point_offsets: &[0, 3],
             cameras: &cameras,
         });
-
-        assert!(pixel.observation_bearing(0).is_none());
-        assert_eq!(pixel.noninvertible_measurement_count(), 0);
+        assert!(pixel.observation_bearing(0).is_some());
+        assert!(pixel.observation_bearing(1).is_some());
+        assert!(pixel.observation_bearing(2).is_none());
+        assert_eq!(pixel.noninvertible_measurement_count(), 1);
+        let bearings = [AngularObservation::new(0, [0.0, 0.0, -1.0]); 2];
+        let angular = ObservationModel::from(MultiViewMeasurements::Angular {
+            observations: &bearings,
+            point_offsets: &[0, 2],
+        });
+        assert_eq!(angular.noninvertible_measurement_count(), 0);
     }
+
     #[test]
     fn indexed_fixed_models_select_calibration_without_duplicating_pose() {
         let cameras = [
-            openmvg_core::camera::Camera::try_pinhole(500.0, 510.0, 10.0, 20.0).unwrap(),
-            openmvg_core::camera::Camera::try_pinhole(730.0, 680.0, 30.0, 40.0).unwrap(),
+            Camera::try_pinhole(500.0, 510.0, 10.0, 20.0).unwrap(),
+            Camera::try_pinhole(730.0, 680.0, 30.0, 40.0).unwrap(),
         ];
         let observations = [PixelObservation::new(0, [0.0; 2]); 2];
         let selectors = [0, 1];
@@ -895,5 +1392,807 @@ mod tests {
                 }
             )
         ));
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance * (1.0 + expected.abs()),
+            "actual={actual:e}, expected={expected:e}"
+        );
+    }
+
+    #[test]
+    fn radial_projection_uses_inverse_principal_branch() {
+        let camera = RadialCamera::new(500.0, -0.1, 0.0);
+        let folded = [10.0_f64.sqrt(), 0.0, 1.0];
+        assert!(radial_projection(camera, &[0.0, 0.0], &folded).is_none());
+        assert!(radial_linearization(camera, &[0.0, 0.0], &folded).is_none());
+        let point = [0.5, 0.2, 1.0];
+        let prediction = radial_terms(camera, &point).unwrap().prediction;
+        let bearing = radial_bearing(camera, &prediction).unwrap();
+        let norm = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+        for index in 0..3 {
+            assert!((bearing[index] - point[index] / norm).abs() < 1e-12);
+        }
+        let extreme = RadialCamera::new(1.0, -1e308, 0.0);
+        let bound = first_positive_radial_turn(extreme).unwrap();
+        assert!(bound.is_finite() && bound > 0.0);
+        assert!(radial_terms(extreme, &[(bound * 0.25).sqrt(), 0.0, 1.0]).is_some());
+        assert!(radial_terms(extreme, &[(bound * 2.0).sqrt(), 0.0, 1.0]).is_none());
+        let extreme_k2 = RadialCamera::new(1.0, 0.0, -1e308);
+        let bound_k2 = first_positive_radial_turn(extreme_k2).unwrap();
+        assert!(bound_k2.is_finite() && bound_k2 > 0.0);
+        assert!(
+            radial_projection(
+                extreme_k2,
+                &[0.0, 0.0],
+                &[(bound_k2 * 0.25).sqrt(), 0.0, 1.0]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn point_jacobian_matches_central_differences() {
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let observation = [17.0, -23.0];
+        let point = [0.71, -0.43, 2.4];
+        let analytic = radial_projection(camera, &observation, &point)
+            .expect("positive-depth point must project")
+            .jacobian;
+        let epsilon: f64 = 1e-6;
+        for coordinate in 0..3 {
+            let mut plus = point;
+            let mut minus = point;
+            plus[coordinate] += epsilon;
+            minus[coordinate] -= epsilon;
+            let plus = radial_projection(camera, &observation, &plus)
+                .expect("perturbed point must project")
+                .residual;
+            let minus = radial_projection(camera, &observation, &minus)
+                .expect("perturbed point must project")
+                .residual;
+            for row in 0..2 {
+                assert_close(
+                    analytic[row][coordinate],
+                    (plus[row] - minus[row]) / (2.0 * epsilon),
+                    2e-8,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intrinsic_jacobian_matches_log_focal_retraction() {
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let point = [0.71, -0.43, 2.4];
+        let analytic =
+            radial_intrinsic_jacobian(camera, &point).expect("positive-depth point must project");
+        let analytic_columns: [[f64; 2]; 3] =
+            std::array::from_fn(|column| [analytic[0][column], analytic[1][column]]);
+        let epsilon: f64 = 1e-6;
+        for (parameter, analytic_column) in analytic_columns.iter().enumerate() {
+            let mut plus = camera;
+            let mut minus = camera;
+            match parameter {
+                0 => {
+                    plus.focal *= epsilon.exp();
+                    minus.focal *= (-epsilon).exp();
+                }
+                1 => {
+                    plus.k1 += epsilon;
+                    minus.k1 -= epsilon;
+                }
+                2 => {
+                    plus.k2 += epsilon;
+                    minus.k2 -= epsilon;
+                }
+                _ => unreachable!(),
+            }
+            let plus = radial_terms(plus, &point)
+                .expect("perturbed camera must project")
+                .prediction;
+            let minus = radial_terms(minus, &point)
+                .expect("perturbed camera must project")
+                .prediction;
+            for row in 0..2 {
+                assert_close(
+                    analytic_column[row],
+                    (plus[row] - minus[row]) / (2.0 * epsilon),
+                    2e-8,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_bearing_inverts_projection_direction() {
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let point = [0.71, -0.43, 2.4];
+        let measurement = radial_projection(camera, &[0.0; 2], &point)
+            .expect("positive-depth point must project")
+            .residual;
+        let actual = camera
+            .bearing(measurement)
+            .expect("radial inverse must converge");
+        let norm = point.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let expected = point.map(|value| value / norm);
+        for coordinate in 0..3 {
+            assert_close(actual[coordinate], expected[coordinate], 2.0e-13);
+        }
+    }
+
+    #[test]
+    fn radial_bearing_rejects_a_folded_inverse() {
+        let camera = RadialCamera::new(1.0, -1.0, 0.0);
+        assert_eq!(camera.bearing([0.5, 0.0]), None);
+    }
+
+    #[test]
+    fn radial_forward_inverse_property_sweep_covers_valid_domain_boundary() {
+        let bounded = [
+            RadialCamera::new(730.0, -1.0, 0.0),
+            RadialCamera::new(730.0, 0.08, -0.025),
+        ];
+        let fractions = [0.0, 1.0e-6, 0.05, 0.25, 0.75, 0.95, 0.99, 0.999];
+        let azimuths = [
+            0.0,
+            std::f64::consts::FRAC_PI_6,
+            std::f64::consts::FRAC_PI_2,
+            2.3,
+        ];
+        let depths = [0.2, 1.0, 17.0];
+        for camera in bounded {
+            let boundary = first_orientation_fold(camera)
+                .expect("bounded test camera must have an orientation fold");
+            for fraction in fractions {
+                let radius = fraction * boundary;
+                for azimuth in azimuths {
+                    for depth in depths {
+                        assert_round_trip(camera, radius, azimuth, depth, 2.0e-10);
+                    }
+                }
+            }
+        }
+
+        for camera in [
+            RadialCamera::new(500.0, 0.0, 0.0),
+            RadialCamera::new(700.0, 0.12, 0.02),
+        ] {
+            for radius in [0.0, 1.0e-8, 0.1, 0.5, 1.0, 2.0, 4.0] {
+                for azimuth in azimuths {
+                    for depth in depths {
+                        assert_round_trip(camera, radius, azimuth, depth, 2.0e-12);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radial_inverse_accepts_just_inside_and_rejects_beyond_the_first_fold() {
+        let camera = RadialCamera::new(1.0, -1.0, 0.0);
+        let fold = first_orientation_fold(camera).unwrap();
+        let inside = fold * (1.0 - 1.0e-6);
+        let inside_measurement = inside * (1.0 + camera.k1 * inside * inside);
+        assert!(radial_bearing(camera, &[inside_measurement, 0.0]).is_some());
+
+        let maximum = fold * (1.0 + camera.k1 * fold * fold);
+        assert_eq!(
+            radial_bearing(camera, &[maximum * (1.0 + 1.0e-10), 0.0]),
+            None
+        );
+    }
+
+    fn assert_round_trip(
+        camera: RadialCamera,
+        radius: f64,
+        azimuth: f64,
+        depth: f64,
+        tolerance: f64,
+    ) {
+        let point = [
+            radius * azimuth.cos() * depth,
+            radius * azimuth.sin() * depth,
+            depth,
+        ];
+        let measurement = radial_projection(camera, &[0.0; 2], &point)
+            .expect("valid property sample must project")
+            .residual;
+        let actual = radial_bearing(camera, &measurement)
+            .expect("orientation-preserving property sample must invert");
+        let norm = point.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let expected = point.map(|value| value / norm);
+        for coordinate in 0..3 {
+            assert_close(actual[coordinate], expected[coordinate], tolerance);
+        }
+    }
+
+    fn first_orientation_fold(camera: RadialCamera) -> Option<f64> {
+        let derivative = |radius: f64| {
+            let radius_squared = radius * radius;
+            1.0 + 3.0 * camera.k1 * radius_squared
+                + 5.0 * camera.k2 * radius_squared * radius_squared
+        };
+        let mut lower = 0.0;
+        let mut upper = 1.0;
+        while derivative(upper) > 0.0 && upper < 1.0e6 {
+            lower = upper;
+            upper *= 2.0;
+        }
+        if derivative(upper) > 0.0 {
+            return None;
+        }
+        for _ in 0..80 {
+            let middle = 0.5 * (lower + upper);
+            if derivative(middle) > 0.0 {
+                lower = middle;
+            } else {
+                upper = middle;
+            }
+        }
+        Some(0.5 * (lower + upper))
+    }
+
+    #[test]
+    fn point_and_log_intrinsic_jacobians_match_dual_oracle() {
+        const PARAMETERS: usize = 6;
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let observation = [17.0, -23.0];
+        let point = [0.71, -0.43, 2.4];
+        let point_dual: [Jet<PARAMETERS>; 3] =
+            std::array::from_fn(|coordinate| Jet::variable(point[coordinate], coordinate));
+        let log_focal = Jet::variable(camera.focal.ln(), 3);
+        let k1 = Jet::variable(camera.k1, 4);
+        let k2 = Jet::variable(camera.k2, 5);
+        let inverse_depth = point_dual[2].recip();
+        let normalized = [point_dual[0] * inverse_depth, point_dual[1] * inverse_depth];
+        let radius_squared = normalized[0] * normalized[0] + normalized[1] * normalized[1];
+        let distortion =
+            Jet::constant(1.0) + k1 * radius_squared + k2 * radius_squared * radius_squared;
+        let focal = log_focal.exp();
+        let residual = [
+            focal * distortion * normalized[0] - Jet::constant(observation[0]),
+            focal * distortion * normalized[1] - Jet::constant(observation[1]),
+        ];
+        let projection = radial_projection(camera, &observation, &point).unwrap();
+        let intrinsic = radial_intrinsic_jacobian(camera, &point).unwrap();
+        for row in 0..2 {
+            assert_close(residual[row].value, projection.residual[row], 5e-12);
+            for coordinate in 0..3 {
+                assert_close(
+                    residual[row].deriv[coordinate],
+                    projection.jacobian[row][coordinate],
+                    5e-12,
+                );
+            }
+            for (parameter, expected) in intrinsic[row].iter().enumerate() {
+                assert_close(residual[row].deriv[3 + parameter], *expected, 5e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn radial_derivative_overflow_fails_closed() {
+        let overflowing_point_jacobian = RadialCamera::new(f64::MAX / 2.0, 100.0, 0.0);
+        assert!(
+            radial_projection(overflowing_point_jacobian, &[0.0; 2], &[0.1, 0.0, 1.0]).is_none()
+        );
+
+        let overflowing_intrinsic_jacobian = RadialCamera::new(f64::MAX / 8.0, 0.1, 0.0);
+        assert!(
+            radial_intrinsic_jacobian(overflowing_intrinsic_jacobian, &[2.0, 0.0, 1.0]).is_none()
+        );
+    }
+
+    #[test]
+    fn fused_analytic_linearization_preserves_projection_and_intrinsic_bits() {
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let observation = [17.0, -23.0];
+        let point = [0.71, -0.43, 2.4];
+        let (fused_projection, fused_intrinsics) =
+            radial_linearization(camera, &observation, &point).unwrap();
+        let separate_projection = radial_projection(camera, &observation, &point).unwrap();
+        let separate_intrinsics = radial_intrinsic_jacobian(camera, &point).unwrap();
+
+        for (fused, separate) in fused_projection
+            .residual
+            .iter()
+            .chain(fused_projection.jacobian.iter().flatten())
+            .zip(
+                separate_projection
+                    .residual
+                    .iter()
+                    .chain(separate_projection.jacobian.iter().flatten()),
+            )
+        {
+            assert_eq!(fused.to_bits(), separate.to_bits());
+        }
+        for (fused, separate) in fused_intrinsics
+            .iter()
+            .flatten()
+            .zip(separate_intrinsics.iter().flatten())
+        {
+            assert_eq!(fused.to_bits(), separate.to_bits());
+        }
+    }
+
+    #[test]
+    fn radial_plus_preserves_retraction_bits() {
+        let camera = RadialCamera::new(730.0, 0.08, -0.025);
+        let delta = [0.013, -0.004, 0.0007];
+        let actual = camera.plus(&delta);
+        let expected = RadialCamera::new(
+            camera.focal * delta[0].exp(),
+            camera.k1 + delta[1],
+            camera.k2 + delta[2],
+        );
+
+        assert_eq!(actual.focal.to_bits(), expected.focal.to_bits());
+        assert_eq!(actual.k1.to_bits(), expected.k1.to_bits());
+        assert_eq!(actual.k2.to_bits(), expected.k2.to_bits());
+    }
+
+    fn assert_projection_bits_equal(actual: Projection, expected: Projection) {
+        for (actual, expected) in actual
+            .residual
+            .iter()
+            .chain(actual.jacobian.as_flattened())
+            .zip(
+                expected
+                    .residual
+                    .iter()
+                    .chain(expected.jacobian.as_flattened()),
+            )
+        {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn fixed_lens_preserves_core_projection_and_bearing() {
+        use openmvg_core::camera::{RadialDistortion, TangentialDistortion};
+        let brown_conrady = |radial, tangential| {
+            Camera::try_brown_conrady(800.0, 600.0, 320.0, 240.0, radial, tangential).unwrap()
+        };
+        // Pinhole and undistorted Brown-Conrady cameras take Core's arithmetic as well.
+        let cameras = [
+            Camera::try_pinhole(800.0, 600.0, 320.0, 240.0).unwrap(),
+            brown_conrady(RadialDistortion::None, TangentialDistortion::None),
+            brown_conrady(
+                RadialDistortion::K1K2K3(-0.08, 0.012, -0.001),
+                TangentialDistortion::P1P2(0.0007, -0.0004),
+            ),
+        ];
+        let point = [0.71, -0.43, 2.4];
+        let observation = [17.0, -23.0];
+        for camera in &cameras {
+            let lens = Lens::Fixed(camera);
+            assert!(lens.is_valid());
+            let (pixel, jacobian) = camera.project_with_jacobian(&Vector3::from(point)).unwrap();
+            let expected = Projection {
+                residual: [pixel.x - observation[0], pixel.y - observation[1]],
+                jacobian: std::array::from_fn(|row| {
+                    std::array::from_fn(|column| jacobian[(row, column)])
+                }),
+            };
+            assert_projection_bits_equal(lens.project(&observation, &point).unwrap(), expected);
+            let (linearized, intrinsics) = lens.linearize(&observation, &point).unwrap();
+            assert_projection_bits_equal(linearized, expected);
+            assert!(
+                intrinsics.is_none(),
+                "a fixed lens has no intrinsic variables"
+            );
+            let bearing = lens.bearing(&[pixel.x, pixel.y]).unwrap();
+            let core = camera.bearing(&Point2::new(pixel.x, pixel.y)).unwrap();
+            assert_eq!(bearing, [core.x, core.y, core.z]);
+            let direction = Vector3::from(point).normalize();
+            assert!((Vector3::from(bearing) - direction).norm() < 1e-12);
+            // Core's domain, with no relative depth floor of its own.
+            let shallow = [1.0, 0.0, 1.0e-15];
+            assert_eq!(
+                lens.project(&observation, &shallow).is_some(),
+                camera.project(&Vector3::from(shallow)).is_ok()
+            );
+            assert!(lens.project(&observation, &[0.1, 0.2, -1.0]).is_none());
+            assert!(lens.project(&[f64::NAN, 0.0], &point).is_none());
+        }
+
+        // An independent one-axis derivative checks the k3 and unequal-focal contract.
+        let radial = Camera::try_brown_conrady(
+            800.0,
+            600.0,
+            0.0,
+            0.0,
+            RadialDistortion::K1K2K3(-0.08, 0.012, -0.001),
+            TangentialDistortion::None,
+        )
+        .unwrap();
+        let x = 0.4_f64;
+        let q = x * x;
+        let projection = Lens::Fixed(&radial)
+            .project(&[0.0, 0.0], &[x, 0.0, 1.0])
+            .unwrap();
+        let factor = 1.0 - 0.08 * q + 0.012 * q * q - 0.001 * q * q * q;
+        let slope = 1.0 - 3.0 * 0.08 * q + 5.0 * 0.012 * q * q - 7.0 * 0.001 * q * q * q;
+        assert!((projection.residual[0] - 800.0 * x * factor).abs() < 1e-12);
+        assert!((projection.jacobian[0][0] - 800.0 * slope).abs() < 1e-12);
+        assert!((projection.jacobian[1][1] - 600.0 * factor).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_fixed_lens_on_raw_pixels_matches_the_radial_lens_on_centered_pixels() {
+        use openmvg_core::camera::{RadialDistortion, TangentialDistortion};
+        // An isotropic K1K2 Brown-Conrady camera is the radial lens moved to its principal point.
+        let principal = [320.0, 240.0];
+        let camera = Camera::try_brown_conrady(
+            730.0,
+            730.0,
+            principal[0],
+            principal[1],
+            RadialDistortion::K1K2(0.08, -0.025),
+            TangentialDistortion::None,
+        )
+        .unwrap();
+        let radial = RadialCamera::new(730.0, 0.08, -0.025);
+        let point = [0.71, -0.43, 2.4];
+        let centered = [17.0, -23.0];
+        let raw = [centered[0] + principal[0], centered[1] + principal[1]];
+        let fixed = Lens::Fixed(&camera).project(&raw, &point).unwrap();
+        let expected = Lens::Radial(radial).project(&centered, &point).unwrap();
+        for (actual, expected) in fixed
+            .residual
+            .iter()
+            .chain(fixed.jacobian.as_flattened())
+            .zip(
+                expected
+                    .residual
+                    .iter()
+                    .chain(expected.jacobian.as_flattened()),
+            )
+        {
+            assert_close(*actual, *expected, 1e-12);
+        }
+        let measured = [raw[0] + fixed.residual[0], raw[1] + fixed.residual[1]];
+        let fixed_bearing = Lens::Fixed(&camera).bearing(&measured).unwrap();
+        let radial_bearing = Lens::Radial(radial)
+            .bearing(&[measured[0] - principal[0], measured[1] - principal[1]])
+            .unwrap();
+        for coordinate in 0..3 {
+            assert_close(fixed_bearing[coordinate], radial_bearing[coordinate], 1e-12);
+        }
+
+        // One table: group 0 sees through the fixed camera on raw pixels, group 1 keeps its
+        // radial lens on centered pixels, and the radial value of group 0 is ignored.
+        let observations = [
+            PixelObservation::new(0, raw),
+            PixelObservation::new(1, centered),
+        ];
+        let groups = [RadialCamera::new(1.0, 0.0, 0.0), radial];
+        let lenses = [Some(camera.clone()), None];
+        let model = ObservationModel::radial_grouped(&observations, &[0, 2], &groups, &[0, 1])
+            .with_fixed_lenses(&lenses);
+        assert!(model.has_fixed_lens(0) && !model.has_fixed_lens(1));
+        assert_eq!(model.intrinsic_group_count(), 2);
+        let (projection, intrinsics) = model.linearize(0, &point).unwrap();
+        assert_projection_bits_equal(projection, fixed);
+        assert!(
+            intrinsics.is_none(),
+            "a fixed camera has no intrinsic variables"
+        );
+        let (projection, intrinsics) = model.linearize(1, &point).unwrap();
+        assert_projection_bits_equal(projection, expected);
+        assert!(intrinsics.is_some());
+        assert_eq!(model.noninvertible_measurement_count(), 0);
+        assert!(model.validate(2, 1).is_ok());
+    }
+
+    #[test]
+    fn a_group_seen_through_a_fixed_camera_must_be_a_valid_fixed_block() {
+        use super::super::{BundleAdjustmentPriors, FixedVariableBlocks, ScaleGauge, validation};
+        use openmvg_core::camera::{FisheyeCamera, FisheyeDistortion};
+        let anisotropic = Camera::try_pinhole(730.0, 700.0, 320.0, 240.0).unwrap();
+        let observations = [
+            PixelObservation::new(0, [350.0, 260.0]),
+            PixelObservation::new(1, [12.0, 9.0]),
+        ];
+        let groups = [
+            RadialCamera::new(1.0, 0.0, 0.0),
+            RadialCamera::new(700.0, 0.0, 0.0),
+        ];
+        let lenses = [Some(anisotropic), None];
+        let model = ObservationModel::radial_grouped(&observations, &[0, 2], &groups, &[0, 1])
+            .with_fixed_lenses(&lenses);
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let poses = [
+            RelativePose::new(identity, [0.0; 3]),
+            RelativePose::new(identity, [-0.5, 0.0, 0.0]),
+        ];
+        let points = [[0.1, 0.2, 3.0]];
+        let priors = BundleAdjustmentPriors::NONE;
+        let free = FixedVariableBlocks::NONE;
+        assert!(matches!(
+            validation::factors(&poses, &points, model, ScaleGauge::Free, free, priors),
+            Err(MultiViewBundleAdjustmentError::FixedLensNotHeld { group: 0 })
+        ));
+        let held = FixedVariableBlocks {
+            intrinsics: &[true, false],
+            ..FixedVariableBlocks::NONE
+        };
+        assert!(
+            validation::factors(&poses, &points, model, ScaleGauge::Free, held, priors).is_ok()
+        );
+        assert!(model.validate(2, 1).is_ok());
+
+        // The table has one entry per group, and holds only cameras the kernel projects through.
+        assert!(matches!(
+            model.with_fixed_lenses(&lenses[..1]).validate(2, 1),
+            Err(MultiViewBundleAdjustmentError::IntrinsicsCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        // A fisheye camera is a fixed lens like the others: valid, and refused unless held.
+        let fisheye = [
+            Some(Camera::Fisheye(
+                FisheyeCamera::try_with_focal(400.0, 320.0, 240.0, FisheyeDistortion::K1(-0.05))
+                    .unwrap(),
+            )),
+            None,
+        ];
+        let wide = model.with_fixed_lenses(&fisheye);
+        assert!(wide.validate(2, 1).is_ok());
+        assert!(matches!(
+            validation::factors(&poses, &points, wide, ScaleGauge::Free, free, priors),
+            Err(MultiViewBundleAdjustmentError::FixedLensNotHeld { group: 0 })
+        ));
+        assert!(validation::factors(&poses, &points, wide, ScaleGauge::Free, held, priors).is_ok());
+    }
+
+    #[test]
+    fn radial_lenses_preserve_projection_and_jacobian_bits() {
+        let groups = [
+            RadialCamera::new(410.0, -0.03, 0.004),
+            RadialCamera::new(730.0, 0.08, -0.025),
+        ];
+        let observation = [17.0, -23.0];
+        let point = [0.71, -0.43, 2.4];
+        let expected_projection = radial_projection(groups[1], &observation, &point).unwrap();
+        let expected_intrinsics = radial_intrinsic_jacobian(groups[1], &point).unwrap();
+        // Camera 1 has lens 1 of its own; camera 2 shares group 1.
+        let per_camera_observations = [PixelObservation::new(1, observation)];
+        let grouped_observations = [PixelObservation::new(2, observation)];
+        let offsets = [0, 1];
+        let camera_to_group = [0, 0, 1];
+        let per_camera = ObservationModel::radial(&per_camera_observations, &offsets, &groups);
+        let grouped = ObservationModel::radial_grouped(
+            &grouped_observations,
+            &offsets,
+            &groups,
+            &camera_to_group,
+        );
+        assert_eq!(grouped.intrinsic_group(2), Some(1));
+        for model in [per_camera, grouped] {
+            assert_projection_bits_equal(model.project(0, &point).unwrap(), expected_projection);
+            let (projection, intrinsics) = model.linearize(0, &point).unwrap();
+            assert_projection_bits_equal(projection, expected_projection);
+            for (actual, expected) in intrinsics
+                .unwrap()
+                .iter()
+                .flatten()
+                .zip(expected_intrinsics.iter().flatten())
+            {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        let lens = Lens::Radial(groups[1]);
+        assert!(lens.is_valid());
+        assert_projection_bits_equal(
+            lens.project(&observation, &point).unwrap(),
+            expected_projection,
+        );
+        assert_eq!(lens.bearing(&[0.0, 0.0]), Some([0.0, 0.0, 1.0]));
+    }
+
+    fn wide_angle_cameras() -> (Camera, Camera) {
+        use openmvg_core::camera::{
+            FisheyeCamera, FisheyeDistortion, PinholeCamera, SphericalCamera,
+        };
+        let fisheye = Camera::Fisheye(
+            FisheyeCamera::try_new(
+                PinholeCamera::try_new(300.0, 302.0, 512.0, 500.0).unwrap(),
+                FisheyeDistortion::K1K2K3K4(0.02, -0.003, 0.0004, -0.00002),
+            )
+            .unwrap(),
+        );
+        let spherical = Camera::Spherical(SphericalCamera::try_new(2048).unwrap());
+        (fisheye, spherical)
+    }
+
+    /// The camera-frame point at `angle` radians from the optical axis, at azimuth `azimuth`.
+    fn ray_at(angle: f64, azimuth: f64, distance: f64) -> [f64; 3] {
+        [
+            distance * angle.sin() * azimuth.cos(),
+            distance * angle.sin() * azimuth.sin(),
+            distance * angle.cos(),
+        ]
+    }
+
+    #[test]
+    fn wide_angle_fixed_lenses_project_through_core_beyond_ninety_degrees() {
+        let (fisheye, spherical) = wide_angle_cameras();
+        // In front, at 90 degrees and behind the image plane, and all around for the sphere.
+        let fisheye_points = [
+            ray_at(0.3, 0.4, 2.0),
+            ray_at(std::f64::consts::FRAC_PI_2, 2.0, 3.0),
+            ray_at(1.9, -2.6, 5.0),
+        ];
+        let spherical_points = [
+            ray_at(0.3, 0.4, 2.0),
+            ray_at(2.4, 1.1, 3.0),
+            ray_at(3.0, -2.6, 5.0),
+            [-4.0, 0.5, -0.2],
+        ];
+        for (camera, points) in [
+            (&fisheye, &fisheye_points[..]),
+            (&spherical, &spherical_points),
+        ] {
+            let lens = Lens::Fixed(camera);
+            assert!(lens.is_valid());
+            for point in points {
+                let (pixel, jacobian) = camera
+                    .project_with_jacobian(&Vector3::from(*point))
+                    .unwrap();
+                let observation = [pixel.x + 0.75, pixel.y - 0.5];
+                let projection = lens.project(&observation, point).unwrap();
+                // Offsets shorter than half a spherical image keep Core's bits.
+                assert_eq!(projection.residual[0], pixel.x - observation[0]);
+                assert_eq!(projection.residual[1], pixel.y - observation[1]);
+                for row in 0..2 {
+                    for column in 0..3 {
+                        assert_close(
+                            projection.jacobian[row][column],
+                            jacobian[(row, column)],
+                            1e-12,
+                        );
+                    }
+                }
+                let (linearized, intrinsics) = lens.linearize(&observation, point).unwrap();
+                assert_projection_bits_equal(linearized, projection);
+                assert!(
+                    intrinsics.is_none(),
+                    "a fixed lens has no intrinsic variables"
+                );
+                // The measured ray inverts to the point's direction, behind the image plane too,
+                // where the point lies in front of the lens.
+                let bearing = lens.bearing(&[pixel.x, pixel.y]).unwrap();
+                let direction = Vector3::from(*point).normalize();
+                assert!((Vector3::from(bearing) - direction).norm() < 1e-12);
+                assert!(lens.positive_depth(&[pixel.x, pixel.y], point));
+                assert!(!lens.positive_depth(&[pixel.x, pixel.y], &point.map(|value| -value)));
+            }
+        }
+        // Each lens's own domain: the fisheye axis behind the camera and a fisheye polynomial past
+        // its turn, and the sphere's poles, where the longitude has no derivative.
+        let observation = [400.0, 300.0];
+        assert!(
+            Lens::Fixed(&fisheye)
+                .project(&observation, &[0.0, 0.0, -1.0])
+                .is_none()
+        );
+        let folded = Camera::Fisheye(
+            openmvg_core::camera::FisheyeCamera::try_with_focal(
+                300.0,
+                512.0,
+                500.0,
+                openmvg_core::camera::FisheyeDistortion::K1(-0.2),
+            )
+            .unwrap(),
+        );
+        assert!(
+            Lens::Fixed(&folded)
+                .project(&observation, &ray_at(1.6, 0.0, 1.0))
+                .is_none()
+        );
+        assert!(
+            Lens::Fixed(&folded)
+                .project(&observation, &ray_at(0.6, 0.0, 1.0))
+                .is_some()
+        );
+        for pole in [[0.0, 2.0, 0.0], [0.0, -2.0, 0.0]] {
+            assert!(
+                Lens::Fixed(&spherical)
+                    .project(&observation, &pole)
+                    .is_none()
+            );
+        }
+        assert!(
+            Lens::Fixed(&spherical)
+                .project(&[f64::NAN, 0.0], &[1.0, 0.0, 1.0])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_spherical_offset_takes_the_shorter_way_around_the_image() {
+        let (_, spherical) = wide_angle_cameras();
+        let lens = Lens::Fixed(&spherical);
+        let width = 2048.0;
+        // Just left of straight behind the camera, the prediction sits at the right edge of the
+        // image; the same ray measured a pixel across the seam, at the left edge, is one pixel off.
+        let point = [0.003, 0.2, -1.0];
+        let pixel = spherical.project(&Vector3::from(point)).unwrap();
+        assert!(pixel.x > width - 4.0);
+        let across = [pixel.x + 1.0 - width, pixel.y];
+        let projection = lens.project(&across, &point).unwrap();
+        assert_close(projection.residual[0], -1.0, 1e-12);
+        assert_eq!(projection.residual[1], 0.0);
+        // A measurement given one turn away is the same pixel.
+        let turned = lens
+            .project(&[across[0] + 2.0 * width, across[1]], &point)
+            .unwrap();
+        assert_close(turned.residual[0], -1.0, 1e-9);
+        // The wrapped offset is differentiable across the seam, with Core's Jacobian.
+        let step = 1e-7;
+        for coordinate in 0..3 {
+            let mut plus = point;
+            let mut minus = point;
+            plus[coordinate] += step;
+            minus[coordinate] -= step;
+            let plus = lens.project(&across, &plus).unwrap().residual;
+            let minus = lens.project(&across, &minus).unwrap().residual;
+            for row in 0..2 {
+                assert_close(
+                    projection.jacobian[row][coordinate],
+                    (plus[row] - minus[row]) / (2.0 * step),
+                    1e-5,
+                );
+            }
+        }
+        // The shared residual leaves a short offset's bits and every other camera alone.
+        let residual =
+            |predicted| crate::kernel::pixel_residual(&spherical, predicted, &[3.0, 2.0]);
+        assert_eq!(residual([1000.25, 7.5]), [997.25, 5.5]);
+        assert_eq!(residual([2000.25, 7.5]), [1997.25 - width, 5.5]);
+        let pinhole = Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap();
+        assert_eq!(
+            crate::kernel::pixel_residual(&pinhole, [3000.0, 7.5], &[3.0, 2.0]),
+            [2997.0, 5.5]
+        );
+    }
+
+    #[test]
+    fn wide_angle_lenses_count_the_measurements_they_cannot_invert() {
+        let (fisheye, spherical) = wide_angle_cameras();
+        let folded = Camera::Fisheye(
+            openmvg_core::camera::FisheyeCamera::try_with_focal(
+                300.0,
+                512.0,
+                500.0,
+                openmvg_core::camera::FisheyeDistortion::K1(-0.2),
+            )
+            .unwrap(),
+        );
+        let cameras = [fisheye, spherical, folded];
+        // A fisheye pixel 1.9 rad off axis inverts; the folded polynomial's distorted angle peaks
+        // near 0.86, so a pixel one focal length off its center has no bearing. A spherical pixel
+        // left of the seam wraps, and one above the top pole has no latitude.
+        let observations = [
+            PixelObservation::new(0, [512.0 + 300.0 * 1.9, 500.0]),
+            PixelObservation::new(1, [-3.0, 100.0]),
+            PixelObservation::new(1, [100.0, -1.0]),
+            PixelObservation::new(2, [512.0 + 300.0, 500.0]),
+        ];
+        let model = ObservationModel::from(MultiViewMeasurements::FixedPerspective {
+            observations: &observations,
+            point_offsets: &[0, 4],
+            cameras: &cameras,
+        });
+        assert!(model.observation_bearing(0).is_some());
+        assert!(model.observation_bearing(1).is_some());
+        assert!(model.observation_bearing(2).is_none());
+        assert!(model.observation_bearing(3).is_none());
+        assert_eq!(model.noninvertible_measurement_count(), 2);
+        assert!(model.validate(3, 1).is_ok());
     }
 }

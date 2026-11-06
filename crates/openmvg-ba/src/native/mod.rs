@@ -6,6 +6,8 @@
 mod calibrated;
 mod fixed_rotation;
 mod gauge;
+mod lower;
+mod raise;
 mod reporting;
 mod self_calibration;
 #[cfg(test)]
@@ -15,7 +17,6 @@ mod world_rebase;
 
 use std::collections::BTreeSet;
 
-use crate::kernel::PinholeCamera;
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::sparse::RetainedSchurMatvec;
 use crate::kernel::multi_view::sparse::{
@@ -30,10 +31,12 @@ use crate::{
     BundleAdjuster, BundleProblem, LinearSolver, Observability, ResidualScale, ResidualSpace,
     Solution, SolveConfig, SolveError, SolveStatus, quarantine,
 };
-use calibrated::{PreparedCalibratedProblem, raise_solution, solve_angular};
-use fixed_rotation::probe_prepared;
+use calibrated::solve_angular;
+use fixed_rotation::probe_lowered;
 use gauge::common_pose_variables;
+use lower::Lowered;
 use openmvg_core::camera::Camera;
+use raise::raise;
 use reporting::map_native_error;
 use self_calibration::solve_self_calibrating;
 use two_view::{can_use_two_view, solve_two_view};
@@ -42,11 +45,11 @@ use two_view::{can_use_two_view, solve_two_view};
 /// [`BundleProblem`].
 ///
 /// This is the default implementation of the checked [`BundleProblem`] contract. With fixed
-/// intrinsics it keeps the complete pinhole or Brown-Conrady calibration, and it honors each
-/// pose's rotation and center masks. Fixed world points that cameras observe (control points)
-/// can set the reference frame without a fixed pose. What nothing fixes, it holds at its
-/// starting value, as [`Gauge`](crate::Gauge) explains, so the camera system it reports on is
-/// fully determined: a well-observed scene reports
+/// intrinsics it keeps the complete pinhole, Brown-Conrady, fisheye or spherical calibration, and
+/// it honors each pose's rotation and center masks. Fixed world points that cameras observe
+/// (control points) can set the reference frame without a fixed pose. What nothing fixes, it holds
+/// at its starting value, as [`Gauge`](crate::Gauge) explains, so the camera system it reports on
+/// is fully determined: a well-observed scene reports
 /// [`Observability::FullRank`](crate::Observability::FullRank) even with every pose free.
 ///
 /// The solver *quarantines* the points it cannot place and leaves them at their input
@@ -105,9 +108,10 @@ use two_view::{can_use_two_view, solve_two_view};
 ///
 /// | Problem | Native support |
 /// |---|---|
-/// | Bundle adjustment in pixels with fixed intrinsics | Pinhole and complete Brown-Conrady calibration, including unequal focal lengths, `k3` and tangential distortion |
+/// | Bundle adjustment in pixels with fixed intrinsics | Pinhole and complete Brown-Conrady calibration, including unequal focal lengths, `k3` and tangential distortion; fisheye cameras beyond 90 degrees, to the end of their polynomial's increasing branch; spherical cameras in every direction but the poles, with the horizontal pixel offset taken the shorter way around the image |
 /// | Shared physical poses with fixed intrinsics | Observations that share one pose may select different supported lens groups |
-/// | Intrinsic refinement | Pixel residuals; full-pose or fixed cameras; pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
+/// | Intrinsic refinement | Pixel residuals; full-pose or fixed cameras; refined groups of pinhole or Brown-Conrady cameras with one focal length (`f_x = f_y`), no tangential distortion and no `k3` term (a `K1K2K3` model with free radial coefficients is rejected even when `k3` is zero); the focal length free, alone or with `k1` and `k2`; the principal point fixed |
+/// | Mixed lenses | Fixed pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye or spherical groups next to refined radial groups; one group per observed pose |
 /// | Angular bundle adjustment | Fixed intrinsics; measured pixels must define unique bearings |
 /// | Pose masks with fixed intrinsics | Per-pose full, translation-only, rotation-only and fixed blocks, in any mixture; a held translation holds the world camera center |
 /// | Fixed world points with fixed intrinsics | Known control points constrain the poses without triangulation; every pose can stay free |
@@ -207,13 +211,14 @@ impl NativeBundleAdjuster {
 const _: () =
     assert!(NativeBundleAdjuster::AUTO_WORKSPACE_BYTES == SparseWorkspaceMemoryBudget::AUTO_BYTES);
 
-/// The observability probe of a translation-only problem on the sparse path's prepared frame.
-/// It needs a scale coordinate and one camera model per pose; without them it lets the solve
-/// proceed uncertified.
+/// The observability probe of a translation-only problem on the sparse path's lowered frame.
+/// It needs a scale coordinate, one camera model per pose and perspective cameras; without them
+/// it lets the solve proceed uncertified.
 fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, SolveError> {
-    let prepared = PreparedCalibratedProblem::try_new(problem)?;
-    if matches!(prepared.gauge, crate::kernel::multi_view::ScaleGauge::Free)
-        || !prepared.observation_intrinsics.is_empty()
+    let lowered = Lowered::try_calibrated(problem)?;
+    if matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
+        || !lowered.observation_intrinsics.is_empty()
+        || has_wide_angle_camera(&lowered.cameras)
         || !can_probe_scale_representative(problem)
     {
         return Ok(NativePreflight {
@@ -224,7 +229,7 @@ fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, Solv
             dense_observability_escalation: false,
         });
     }
-    probe_prepared(problem, &prepared)
+    probe_lowered(problem, &lowered)
 }
 
 impl BundleAdjuster for NativeBundleAdjuster {
@@ -253,14 +258,15 @@ const HELD_OUT_SCALE_TOLERANCE: f64 = 1.0e-9;
 ///
 /// Free points seen fewer than twice, on a camera center, or without parallax are removed before
 /// the solve; when that leaves no point, the solve returns [`SolveError::Unsupported`]. Weak
-/// points found afterwards trigger bounded warm-started re-solves. Held-out points retain
-/// their input positions and explicit identities in [`Solution::quarantined_points`]. Initial
-/// and final metrics both use the final retained observations; rank and stationarity certify
-/// that same system.
+/// points found afterwards trigger bounded warm-started re-solves. A solve in which a point vetoed
+/// a step of the cameras was held back by it, so its re-solve gets the full iteration budget: at
+/// most [`quarantine::MAX_RESOLVES`] + 1 budgets in all. Held-out points retain their input positions and explicit identities in
+/// [`Solution::quarantined_points`]. Initial and final metrics both use the final retained
+/// observations; rank and stationarity certify that same system.
 fn solve_with_quarantine(
     problem: &BundleProblem,
     config: SolveConfig,
-    solve_once: &dyn Fn(&BundleProblem, SolveConfig) -> Result<Solution, SolveError>,
+    solve_once: &dyn Fn(&BundleProblem, SolveConfig) -> Solved,
 ) -> Result<Solution, SolveError> {
     config.validate()?;
     let input_degenerate: BTreeSet<usize> = quarantine::degenerate_input_points(problem)
@@ -290,7 +296,7 @@ fn solve_with_quarantine(
             "native BA cannot change its physical baseline while holding out points".to_owned(),
         ));
     }
-    let mut solution = solve_once(working, config)?;
+    let (mut solution, mut rejected_candidate) = solve_once(working, config)?;
     // Each re-solve starts from the previous solution without the points that made it fail its
     // certificate, so the work shrinks with every round.
     let retry =
@@ -298,7 +304,10 @@ fn solve_with_quarantine(
     let mut restricted: Option<BundleProblem> = None;
     let mut origin = None;
     for _ in 0..quarantine::MAX_RESOLVES {
-        if !needs_resolve(&solution) {
+        // A point that vetoed a step of the cameras is weak at the end and held the whole solve
+        // back, so the re-solve without the weak points gets the full iteration budget.
+        let vetoed = !changes_physical_scale && rejected_candidate;
+        if !vetoed && !needs_resolve(&solution) {
             break;
         }
         let current = restricted.as_ref().unwrap_or(working);
@@ -313,9 +322,12 @@ fn solve_with_quarantine(
         let Ok((next, next_kept)) = current.without_points(Some(&solution), &weak) else {
             break;
         };
-        let Ok(resolved) = solve_once(&next, retry) else {
+        let Ok((resolved, resolved_rejected_candidate)) =
+            solve_once(&next, if vetoed { config } else { retry })
+        else {
             break;
         };
+        rejected_candidate = resolved_rejected_candidate;
         kept = next_kept.iter().map(|&point| kept[point]).collect();
         quarantined += weak.len();
         let previous = std::mem::replace(&mut solution, resolved);
@@ -349,56 +361,59 @@ fn needs_resolve(solution: &Solution) -> bool {
         || matches!(solution.report().status(), SolveStatus::Degenerate)
 }
 
-fn solve_once(problem: &BundleProblem, config: SolveConfig) -> Result<Solution, SolveError> {
+/// A solve's solution, and whether the pass that produced it rejected a trial state it could not
+/// form or score ([`crate::StepRejections::candidate`]).
+type Solved = Result<(Solution, bool), SolveError>;
+
+/// One solve of `problem`, without holding out points.
+fn solve_once(problem: &BundleProblem, config: SolveConfig) -> Solved {
     config.validate()?;
-    if matches!(problem.residual_space(), ResidualSpace::Angular) {
-        return solve_angular(problem, &config)
-            .map(|solution| solution.canonicalize_roundoff_non_descent(problem));
-    }
-    if has_free_intrinsics(problem) {
-        return solve_self_calibrating(problem, &config)
-            .map(|solution| solution.canonicalize_roundoff_non_descent(problem));
-    }
-    if can_use_two_view(problem) {
-        return solve_two_view(problem, &config)
-            .map(|solution| solution.canonicalize_roundoff_non_descent(problem));
-    }
-    solve_calibrated(problem, &config)
+    let solution = if matches!(problem.residual_space(), ResidualSpace::Angular) {
+        solve_angular(problem, &config)?.canonicalize_roundoff_non_descent(problem)
+    } else if has_free_intrinsics(problem) {
+        // The report adds up every hold pass, so the veto flag comes from the last pass, whose
+        // state the solution holds.
+        let (solution, rejected_candidate) = solve_self_calibrating(problem, &config)?;
+        return Ok((
+            solution.canonicalize_roundoff_non_descent(problem),
+            rejected_candidate,
+        ));
+    } else if can_use_two_view(problem) {
+        solve_two_view(problem, &config)?.canonicalize_roundoff_non_descent(problem)
+    } else {
+        solve_calibrated(problem, &config)?
+    };
+    let rejected_candidate = solution.report().diagnostics().step_rejections().candidate > 0;
+    Ok((solution, rejected_candidate))
 }
 
 /// The sparse multi-view solve of a problem with fixed intrinsics.
 fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Solution, SolveError> {
-    let mut prepared = PreparedCalibratedProblem::try_new(problem)?;
-    let measurements = if !prepared.observation_intrinsics.is_empty() {
-        MultiViewMeasurements::FixedPerspectiveIndexed {
-            observations: &prepared.observations,
-            point_offsets: &prepared.point_offsets,
-            cameras: &prepared.fixed_perspective_cameras,
-            observation_intrinsics: &prepared.observation_intrinsics,
-        }
-    } else if prepared.fixed_perspective_cameras.is_empty() {
-        MultiViewMeasurements::Pixel {
-            observations: &prepared.observations,
-            point_offsets: &prepared.point_offsets,
-            cameras: &prepared.cameras,
+    let mut lowered = Lowered::try_calibrated(problem)?;
+    let measurements = if lowered.observation_intrinsics.is_empty() {
+        MultiViewMeasurements::FixedPerspective {
+            observations: &lowered.observations,
+            point_offsets: &lowered.point_offsets,
+            cameras: &lowered.cameras,
         }
     } else {
-        MultiViewMeasurements::FixedPerspective {
-            observations: &prepared.observations,
-            point_offsets: &prepared.point_offsets,
-            cameras: &prepared.fixed_perspective_cameras,
+        MultiViewMeasurements::FixedPerspectiveIndexed {
+            observations: &lowered.observations,
+            point_offsets: &lowered.point_offsets,
+            cameras: &lowered.cameras,
+            observation_intrinsics: &lowered.observation_intrinsics,
         }
     };
     let fixed = FixedVariableBlocks {
-        camera_poses: &prepared.fixed_poses,
-        points: &prepared.fixed_points,
+        camera_poses: &lowered.fixed_poses,
+        points: &lowered.fixed_points,
         intrinsics: &[],
         intrinsic_dimensions: &[],
     };
     // A translation-only solve serves as the metric-core rank check, and its reduced system
     // has only three unknowns per camera: resolve Auto to the direct solver so the audit gets
     // the exact camera rank that the diagnostic-free iterative speed path never computes.
-    let workspace_options = if prepared.pose_variables == CameraPoseVariables::TranslationOnly
+    let workspace_options = if lowered.pose_variables() == CameraPoseVariables::TranslationOnly
         && matches!(config.linear_solver(), LinearSolver::Auto)
     {
         direct_workspace_options()
@@ -407,10 +422,10 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
     };
     let mut workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated_with_pose_masks(
-            prepared.poses.len(),
+            lowered.poses.len(),
             measurements,
-            prepared.gauge,
-            &prepared.pose_masks,
+            lowered.gauge,
+            &lowered.pose_masks,
         )
         .with_fixed_blocks(fixed),
         workspace_options,
@@ -423,10 +438,10 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
     )?;
     let options = solver_options(problem, config)?;
     let report = refine_ba_multi_view_sparse_with_factors(
-        &mut prepared.poses,
-        &mut prepared.points,
+        &mut lowered.poses,
+        &mut lowered.points,
         measurements,
-        prepared.gauge,
+        lowered.gauge,
         fixed,
         BundleAdjustmentPriors::NONE,
         &mut workspace,
@@ -434,26 +449,37 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
         crate::numerics::refine::NoiseModel::Unit,
     )
     .map_err(map_native_error)?;
-    let observability = if prepared.pose_variables == CameraPoseVariables::TranslationOnly
-        && !prepared.fixed_points.iter().any(|fixed| *fixed)
-        && prepared.fixed_perspective_cameras.is_empty()
+    let observability = if lowered.pose_variables() == CameraPoseVariables::TranslationOnly
+        && !lowered.fixed_points.iter().any(|fixed| *fixed)
+        && !lowered
+            .cameras
+            .iter()
+            .any(|camera| matches!(camera, Camera::BrownConrady(camera) if camera.has_distortion()))
+        && !has_wide_angle_camera(&lowered.cameras)
         && can_probe_scale_representative(problem)
-        && !matches!(prepared.gauge, crate::kernel::multi_view::ScaleGauge::Free)
+        && !matches!(lowered.gauge, crate::kernel::multi_view::ScaleGauge::Free)
     {
-        Some(probe_prepared(problem, &prepared)?)
+        Some(probe_lowered(problem, &lowered)?)
     } else {
         None
     };
-    raise_solution(
-        &prepared.rebase,
+    raise(
         problem,
-        &prepared.poses,
-        &prepared.points,
-        &prepared.camera_source_order,
+        &lowered,
         &report,
         observability,
+        None,
+        unobserved_free_intrinsics(problem),
     )
     .map(|solution| solution.canonicalize_roundoff_non_descent(problem))
+}
+
+/// Whether a fixed camera of `cameras` is fisheye or spherical, which the fixed-rotation
+/// observability probe does not model: such a solve relies on its own rank assessment.
+fn has_wide_angle_camera(cameras: &[Camera]) -> bool {
+    cameras
+        .iter()
+        .any(|camera| matches!(camera, Camera::Fisheye(_) | Camera::Spherical(_)))
 }
 
 pub(super) fn has_free_intrinsics(problem: &BundleProblem) -> bool {
@@ -520,28 +546,6 @@ fn can_probe_scale_representative(problem: &BundleProblem) -> bool {
             && !pose.variables().translation()
             && pose.pose().center() != problem.poses()[first].pose().center()
     })
-}
-
-fn pinhole(camera: &Camera) -> Result<PinholeCamera, SolveError> {
-    match camera {
-        Camera::Pinhole(camera) => Ok(PinholeCamera::new(
-            camera.focal_x(),
-            camera.focal_y(),
-            camera.principal_x(),
-            camera.principal_y(),
-        )),
-        Camera::BrownConrady(camera) if !camera.has_distortion() => Ok(PinholeCamera::new(
-            camera.focal_x(),
-            camera.focal_y(),
-            camera.principal_x(),
-            camera.principal_y(),
-        )),
-        Camera::BrownConrady(_) | Camera::Fisheye(_) | Camera::Spherical(_) => {
-            Err(SolveError::Unsupported(
-                "direct calibrated lowering requires an undistorted perspective camera".to_owned(),
-            ))
-        }
-    }
 }
 
 /// Sparse planning budget of `config`: automatic when unset, otherwise its byte count

@@ -5,14 +5,16 @@
 use crate::numerics::sparse::SymmetricPattern;
 
 #[cfg(feature = "parallel")]
+use crate::kernel::RelativePose;
+#[cfg(feature = "parallel")]
 use crate::kernel::multi_view::{
     BundleAdjustmentPriors, FixedVariableBlocks, MultiViewMeasurements, PixelObservation,
     ScaleGauge,
 };
 #[cfg(feature = "parallel")]
-use crate::kernel::{PinholeCamera, RelativePose};
-#[cfg(feature = "parallel")]
 use crate::numerics::refine::{Loss, NoiseModel};
+#[cfg(feature = "parallel")]
+use openmvg_core::camera::Camera;
 
 #[cfg(feature = "parallel")]
 use super::super::super::model::ObservationModel;
@@ -221,7 +223,7 @@ struct FullPointFixture {
     point_offsets: Vec<usize>,
     observation_cameras: Vec<u32>,
     point_cross_offsets: Vec<usize>,
-    cameras: Vec<PinholeCamera>,
+    cameras: Vec<Camera>,
 }
 
 #[cfg(feature = "parallel")]
@@ -243,7 +245,7 @@ fn full_point_fixture(point_count: usize) -> FullPointFixture {
         RelativePose::new(identity, [0.0; 3]),
         RelativePose::new(identity, [0.2, 0.0, 0.0]),
     ];
-    let cameras = vec![PinholeCamera::new(500.0, 500.0, 0.0, 0.0); 2];
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 2];
     let mut points = Vec::with_capacity(point_count);
     let mut observations = Vec::with_capacity(2 * point_count);
     let mut point_offsets = Vec::with_capacity(point_count + 1);
@@ -258,13 +260,13 @@ fn full_point_fixture(point_count: usize) -> FullPointFixture {
             4.0 + 0.001 * (point % 17) as f64,
         ];
         points.push(value);
-        for camera in 0..2 {
-            let camera_point = [value[0] + poses[camera].translation[0], value[1], value[2]];
+        for (camera, pose) in poses.iter().enumerate() {
+            let camera_point = [value[0] + pose.translation[0], value[1], value[2]];
             observations.push(PixelObservation::new(
                 camera,
                 [
-                    cameras[camera].fx * camera_point[0] / camera_point[2],
-                    cameras[camera].fy * camera_point[1] / camera_point[2],
+                    500.0 * camera_point[0] / camera_point[2],
+                    500.0 * camera_point[1] / camera_point[2],
                 ],
             ));
             observation_cameras.push(camera as u32);
@@ -351,7 +353,7 @@ fn run_full_point_assembly(
     direct: &mut DirectSchurAssemblyWorkspace,
     fixture: &FullPointFixture,
 ) -> FullPointResult {
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.point_offsets,
         cameras: &fixture.cameras,

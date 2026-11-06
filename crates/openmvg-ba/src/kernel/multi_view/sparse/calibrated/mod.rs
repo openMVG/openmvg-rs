@@ -86,12 +86,12 @@ pub fn refine_ba_multi_view_sparse_with_factors(
 #[cfg(all(test, feature = "parallel"))]
 mod calibrated_exact_final_information_tests {
     use super::*;
-    use crate::kernel::PinholeCamera;
     use crate::kernel::multi_view::PixelObservation;
     use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, RetainedSchurMatvec};
     use crate::kernel::multi_view::sparse::{
         IterativeSchurOptions, SparseTopology, SparseWorkspaceOptions,
     };
+    use openmvg_core::camera::Camera;
 
     #[test]
     fn calibrated_exact_final_information_avoids_parallel_f32_cross_rows() {
@@ -109,7 +109,7 @@ mod calibrated_exact_final_information_tests {
             [0.3, -0.6, 6.3],
             [0.8, 0.4, 4.5],
         ];
-        let cameras = [PinholeCamera::new(401.3, 397.1, 0.0, 0.0); 3];
+        let cameras = vec![Camera::try_pinhole(401.3, 397.1, 0.0, 0.0).unwrap(); 3];
         let observations = (0..initial_points.len())
             .flat_map(|_| {
                 [
@@ -120,7 +120,7 @@ mod calibrated_exact_final_information_tests {
             })
             .collect::<Vec<_>>();
         let offsets = [0, 3, 6, 9, 12, 15, 18];
-        let measurements = MultiViewMeasurements::Pixel {
+        let measurements = MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -182,12 +182,12 @@ mod calibrated_exact_final_information_tests {
 #[cfg(all(test, feature = "parallel"))]
 mod zero_dimension_point_major_tests {
     use super::*;
-    use crate::kernel::PinholeCamera;
     use crate::kernel::multi_view::PixelObservation;
     use crate::kernel::multi_view::sparse::api::RetainedSchurMatvec;
     use crate::kernel::multi_view::sparse::{
         IterativeSchurOptions, SparseTopology, SparseWorkspaceOptions,
     };
+    use openmvg_core::camera::Camera;
 
     #[test]
     fn point_major_all_fixed_cameras_can_still_refine_free_points() {
@@ -206,25 +206,19 @@ mod zero_dimension_point_major_tests {
             [0.8, 0.4, 4.5],
         ];
         let points = truth.map(|point| [point[0] + 0.02, point[1], point[2]]);
-        let cameras = [PinholeCamera::new(401.3, 397.1, 0.0, 0.0); 3];
+        let cameras = vec![Camera::try_pinhole(401.3, 397.1, 0.0, 0.0).unwrap(); 3];
         let observations = truth
             .iter()
             .flat_map(|point| {
                 poses.iter().enumerate().map(move |(camera, pose)| {
                     let q: [f64; 3] =
                         std::array::from_fn(|axis| point[axis] + pose.translation[axis]);
-                    PixelObservation::new(
-                        camera,
-                        [
-                            cameras[camera].fx * q[0] / q[2],
-                            cameras[camera].fy * q[1] / q[2],
-                        ],
-                    )
+                    PixelObservation::new(camera, [401.3 * q[0] / q[2], 397.1 * q[1] / q[2]])
                 })
             })
             .collect::<Vec<_>>();
         let offsets = [0, 3, 6, 9, 12, 15, 18];
-        let measurements = MultiViewMeasurements::Pixel {
+        let measurements = MultiViewMeasurements::FixedPerspective {
             observations: &observations,
             point_offsets: &offsets,
             cameras: &cameras,

@@ -7,6 +7,7 @@ use super::point::{
 };
 use super::priors::{pose_prior_jacobian, pose_prior_residual};
 use super::*;
+use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::CameraPoseVariables;
 #[cfg(feature = "faer")]
@@ -17,10 +18,10 @@ use crate::kernel::multi_view::{
     AngularObservation, BundleAdjustmentPriors, FixedVariableBlocks, MultiViewMeasurements,
     PixelObservation, ScaleGauge,
 };
-use crate::kernel::{PinholeCamera, RelativePose};
 use crate::numerics::jet::Jet;
 use crate::numerics::manifold;
 use crate::numerics::refine::{Loss, NoiseModel};
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
@@ -52,14 +53,14 @@ fn block_without_curvature_keeps_a_damping_floor_that_survives_small_lambda() {
 #[cfg(feature = "faer")]
 #[test]
 fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
-    let camera = PinholeCamera::new(430.0, 415.0, 0.0, 0.0);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 0.0, 0.0).unwrap();
     let observations = [
         PixelObservation::new(0, [10.0, 5.0]),
         PixelObservation::new(1, [-10.0, 5.0]),
     ];
     let offsets = [0, 2];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -102,11 +103,11 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
 
 #[test]
 fn fixed_baseline_pixel_jacobian_matches_the_retraction() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observation = [PixelObservation::new(1, [91.3, -37.1])];
     let offsets = [0, 1];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observation,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -127,23 +128,23 @@ fn free_scale_angular_jacobian_matches_the_retraction() {
 
 #[test]
 fn local_pose_and_point_charts_match_dual_oracle() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observation = [PixelObservation::new(1, [91.3, -37.1])];
     let offsets = [0, 1];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observation,
         point_offsets: &offsets,
         cameras: &cameras,
     });
     for gauge in [ScaleGauge::Free, ScaleGauge::FixedBaseline { camera: 1 }] {
-        check_dual_retraction_jacobian(model, camera, observation[0].point, gauge);
+        check_dual_retraction_jacobian(model, &camera, observation[0].point, gauge);
     }
 }
 
 #[test]
 fn tiny_global_normal_equations_match_dual_oracle() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
@@ -152,8 +153,8 @@ fn tiny_global_normal_equations_match_dual_oracle() {
         PixelObservation::new(1, [91.3, -37.1]),
     ];
     let point_offsets = [0, 2];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -203,8 +204,8 @@ fn tiny_global_normal_equations_match_dual_oracle() {
         oracle_fixed_camera_point(poses[0], point, camera_dimension, gauge.scene_scale);
     let moving_camera_point = oracle_camera_point(pose, point, gauge, camera_dimension);
     let dual_residuals = [
-        oracle_pixel_residual(camera, observations[0].point, &fixed_camera_point),
-        oracle_pixel_residual(camera, observations[1].point, &moving_camera_point),
+        oracle_pixel_residual(&camera, observations[0].point, &fixed_camera_point),
+        oracle_pixel_residual(&camera, observations[1].point, &moving_camera_point),
     ];
     let mut dual_gradient = [0.0; 8];
     let mut dual_hessian = [[0.0; 8]; 8];
@@ -374,7 +375,7 @@ fn pose_prior_jacobian_matches_each_translation_chart() {
 #[test]
 fn free_scale_direction_is_a_schur_null_vector() {
     let (poses, points, observations, point_offsets, cameras) = pixel_fixture(12, false);
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -384,12 +385,7 @@ fn free_scale_direction_is_a_schur_null_vector() {
     let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
     let mut workspace =
         DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(
-        &mut workspace,
-        poses.len(),
-        gauge_kind,
-        model.intrinsic_dimension(),
-    );
+    let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
     let assembly = assemble_problem(
         BaProblemView {
             model,
@@ -531,17 +527,16 @@ fn oracle_mat_vec(matrix: &[[OracleJet; 3]; 3], vector: &[OracleJet; 3]) -> [Ora
 }
 
 fn oracle_pixel_residual(
-    camera: PinholeCamera,
+    camera: &PinholeCamera,
     observation: [f64; 2],
     point: &[OracleJet; 3],
 ) -> [OracleJet; 2] {
     let inverse_depth = point[2].recip();
-    let x_numerator =
-        OracleJet::constant(camera.fx) * point[0] + OracleJet::constant(camera.skew) * point[1];
     [
-        x_numerator * inverse_depth + OracleJet::constant(camera.cx - observation[0]),
-        OracleJet::constant(camera.fy) * point[1] * inverse_depth
-            + OracleJet::constant(camera.cy - observation[1]),
+        OracleJet::constant(camera.focal_x()) * point[0] * inverse_depth
+            + OracleJet::constant(camera.principal_x() - observation[0]),
+        OracleJet::constant(camera.focal_y()) * point[1] * inverse_depth
+            + OracleJet::constant(camera.principal_y() - observation[1]),
     ]
 }
 
@@ -602,7 +597,7 @@ fn oracle_fixed_camera_point(
 
 fn check_dual_retraction_jacobian(
     model: ObservationModel<'_>,
-    camera: PinholeCamera,
+    camera: &PinholeCamera,
     observation: [f64; 2],
     gauge_kind: ScaleGauge,
 ) {
@@ -663,7 +658,7 @@ type PixelFixture = (
     Vec<[f64; 3]>,
     Vec<PixelObservation>,
     Vec<usize>,
-    [PinholeCamera; 3],
+    Vec<Camera>,
 );
 
 fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture {
@@ -672,7 +667,7 @@ fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture
         RelativePose::new(manifold::exp_so3(&[0.01, -0.04, 0.02]), [1.0, 0.08, 0.03]),
         RelativePose::new(manifold::exp_so3(&[-0.03, 0.02, 0.01]), [0.22, 0.91, 0.11]),
     ];
-    let cameras = [PinholeCamera::new(470.0, 450.0, 8.0, -5.0); 3];
+    let cameras = vec![Camera::try_pinhole(470.0, 450.0, 8.0, -5.0).unwrap(); 3];
     let points: Vec<_> = (0..point_count)
         .map(|index| {
             let x = index as f64;
@@ -687,15 +682,12 @@ fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture
     let mut point_offsets = Vec::with_capacity(point_count + 1);
     point_offsets.push(0);
     for (point_index, point) in points.iter().enumerate() {
-        for camera in 0..3 {
-            let camera_point = transform(&poses[camera], point);
-            let intrinsics = cameras[camera];
+        for (camera, pose) in poses.iter().enumerate() {
+            let camera_point = transform(pose, point);
             let inverse_z = camera_point[2].recip();
             let mut pixel = [
-                intrinsics.fx * camera_point[0] * inverse_z
-                    + intrinsics.skew * camera_point[1] * inverse_z
-                    + intrinsics.cx,
-                intrinsics.fy * camera_point[1] * inverse_z + intrinsics.cy,
+                470.0 * camera_point[0] * inverse_z + 8.0,
+                450.0 * camera_point[1] * inverse_z - 5.0,
             ];
             if perturb_observations {
                 let sign = if (point_index + camera) % 2 == 0 {
@@ -748,10 +740,10 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
     ];
     let point = [0.3, 0.2, 6.0];
     let measurement = [20.0, -10.0];
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observations = [PixelObservation::new(0, measurement)];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &[0, 1],
         cameras: &cameras,
@@ -853,7 +845,8 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
 ///
 /// The per-observation Jacobian tests above check one residual at a time. This one checks the
 /// assembly built on them: robust-loss weights, the gauge chart, and camera priors, for the
-/// reduced camera gradient (points held fixed) and for every point block's gradient.
+/// reduced camera gradient (points held fixed) and for every point block's gradient. `model` is
+/// calibrated: the layout has no intrinsic block.
 #[cfg(feature = "faer")]
 fn check_assembled_gradient(
     model: ObservationModel<'_>,
@@ -867,12 +860,7 @@ fn check_assembled_gradient(
     let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
     let mut workspace =
         DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(
-        &mut workspace,
-        poses.len(),
-        gauge_kind,
-        model.intrinsic_dimension(),
-    );
+    let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
     let total_cost = |poses: &[RelativePose], points: &[[f64; 3]]| -> f64 {
         let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit);
         observation_cost + prior_cost(model, poses, points, priors).expect("prior camera exists")
@@ -986,7 +974,7 @@ fn check_pixel_gradient(loss: Loss, with_pose_prior: bool) {
             *value += 0.004 * ((3 * index + coordinate) as f64).sin();
         }
     }
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,

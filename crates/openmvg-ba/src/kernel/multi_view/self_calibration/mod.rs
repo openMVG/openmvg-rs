@@ -83,6 +83,15 @@
 //! priors, and the LM loop are those of the calibrated kernel; only the
 //! Jacobian blocks, the retraction, and the projection domain differ.
 //!
+//! A rig can mix lenses: `SelfCalibratingMeasurements::with_fixed_lenses` sees
+//! some groups through a fixed Core camera, a pinhole or Brown-Conrady camera
+//! with unequal focal lengths, `k3`, tangential distortion and its own
+//! principal point, or a fisheye or spherical camera in its own wide domain,
+//! next to the radial groups the solve refines. Such a group must be a fixed
+//! intrinsic block (`FixedLensNotHeld` otherwise), contributes no intrinsic
+//! column, and its observations are raw image pixels where a radial group's
+//! are centered.
+//!
 //! Projection is rejected for `Z ≤ 0`, for `r²` at or beyond the first positive
 //! root of `1 + 3 k1 r² + 5 k2 r⁴` (the end of the increasing radial branch),
 //! and where the radial Jacobian determinant is at most 1e-12.
@@ -94,9 +103,9 @@
 //!
 //! # Failure modes
 //!
-//! Input errors are `InvalidIntrinsics`, `IntrinsicGroupMapCountMismatch`,
-//! `InvalidIntrinsicGroupCount`, `InvalidIntrinsicGroup`,
-//! `UnusedIntrinsicGroup`, and `PointNotProjectable`;
+//! Input errors are `InvalidIntrinsics`, `FixedLensNotHeld`,
+//! `IntrinsicGroupMapCountMismatch`, `InvalidIntrinsicGroupCount`,
+//! `InvalidIntrinsicGroup`, `UnusedIntrinsicGroup`, and `PointNotProjectable`;
 //! the calibrated failure modes (rejected iterations, `Stalled`, `Degenerate`)
 //! apply otherwise. A
 //! full-rank final system does not certify the intrinsics: near-critical motion
@@ -120,11 +129,14 @@
 //! module does not refine the principal
 //! point, aspect ratio, skew, tangential distortion, or `k3`; the native
 //! adjuster sends a problem with a free intrinsic block here only for pixel
-//! residuals, perspective cameras with equal `fx` and `fy`, zero `k3` and
-//! tangential terms, a fixed principal point, and full-pose camera blocks, and
-//! returns `SolveError::Unsupported` otherwise. It uses the sparse grouped
-//! solver, where `LinearSolver::Auto` picks LLT while it fits the memory budget
-//! and cached retained PCG otherwise; `RecomputedParallel` is rejected for
+//! residuals, free groups of perspective cameras with equal `fx` and `fy`,
+//! zero `k3` and tangential terms and a fixed principal point, and full-pose
+//! camera blocks, and returns `SolveError::Unsupported` otherwise. Its fixed groups
+//! may be any Core camera: a group the radial model cannot represent, every
+//! fisheye and spherical group included, is seen through its fixed camera, on
+//! raw pixels. It uses the sparse grouped solver, where `LinearSolver::Auto`
+//! picks LLT while it fits the memory budget and cached retained PCG
+//! otherwise; `RecomputedParallel` is rejected for
 //! self-calibration.
 //!
 //! # References
@@ -136,7 +148,6 @@
 mod api;
 #[cfg(feature = "unstable-internals")]
 mod covariance;
-pub(super) mod model;
 
 #[cfg(feature = "unstable-internals")]
 pub use super::api::{

@@ -11,7 +11,7 @@ use crate::kernel::multi_view::{PointPrior, PosePrior};
 #[test]
 fn retained_materialization_matches_direct_schur() {
     let fixture = fixture(8, 96, 5);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -94,7 +94,7 @@ fn packed_retained_storage_is_smaller_than_the_previous_layout() {
     let camera_count = 32;
     let point_count = 128;
     let fixture = fixture(camera_count, point_count, 5);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -121,7 +121,7 @@ fn packed_retained_storage_is_smaller_than_the_previous_layout() {
 #[test]
 fn recomputed_parallel_schur_takes_its_direct_fallback() {
     let fixture = fixture(8, 96, 5);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -164,7 +164,7 @@ fn recomputed_parallel_schur_takes_its_direct_fallback() {
 fn parallel_retained_assembly_with_fixed_cameras_matches_serial() {
     let fixture = fixture(24, 768, 9);
     let camera_count = fixture.poses.len();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

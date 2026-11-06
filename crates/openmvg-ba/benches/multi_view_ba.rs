@@ -30,9 +30,10 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use nalgebra::Vector3;
 use openmvg_ba::kernel::multi_view::sparse::{IterativeSchurOptions, SparseTopology};
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
+    RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge,
 };
 #[cfg(feature = "faer")]
@@ -43,13 +44,14 @@ use openmvg_ba::kernel::{
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{NoiseModel, Options};
+use openmvg_core::camera::{Camera, CameraModel};
 
 struct Fixture {
     initial_poses: Vec<RelativePose>,
     initial_points: Vec<[f64; 3]>,
     observations: Vec<PixelObservation>,
     point_offsets: Vec<usize>,
-    cameras: Vec<PinholeCamera>,
+    cameras: Vec<Camera>,
 }
 
 fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
@@ -61,11 +63,14 @@ fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
     })
 }
 
-fn pixel(camera: PinholeCamera, point: &[f64; 3]) -> [f64; 2] {
-    [
-        (camera.fx * point[0] + camera.skew * point[1]) / point[2] + camera.cx,
-        camera.fy * point[1] / point[2] + camera.cy,
-    ]
+/// The pixel of a camera-frame point through Core's projection of `camera`, the arithmetic the
+/// solver projects with, so the exact observations of camera 0 add no rounding of another formula
+/// to the solve.
+fn pixel(camera: &Camera, point: &[f64; 3]) -> [f64; 2] {
+    let pixel = camera
+        .project(&Vector3::new(point[0], point[1], point[2]))
+        .expect("every bench point is in front of every camera");
+    [pixel.x, pixel.y]
 }
 
 fn fixture(camera_count: usize, point_count: usize, observations_per_point: usize) -> Fixture {
@@ -129,7 +134,7 @@ fn fixture(camera_count: usize, point_count: usize, observations_per_point: usiz
             ]
         })
         .collect();
-    let cameras = vec![PinholeCamera::new(500.0, 505.0, 320.0, 240.0); camera_count];
+    let cameras = vec![Camera::try_pinhole(500.0, 505.0, 320.0, 240.0).unwrap(); camera_count];
     let track_length = observations_per_point.min(camera_count).max(2);
     let mut observations = Vec::with_capacity(track_length * point_count);
     let mut point_offsets = Vec::with_capacity(point_count + 1);
@@ -137,11 +142,11 @@ fn fixture(camera_count: usize, point_count: usize, observations_per_point: usiz
     for (point_index, point) in truth_points.iter().enumerate() {
         observations.push(PixelObservation::new(
             0,
-            pixel(cameras[0], &transform(&truth_poses[0], point)),
+            pixel(&cameras[0], &transform(&truth_poses[0], point)),
         ));
         for track_camera in 1..track_length {
             let camera = 1 + (point_index + track_camera - 1) % (camera_count - 1);
-            let mut measurement = pixel(cameras[camera], &transform(&truth_poses[camera], point));
+            let mut measurement = pixel(&cameras[camera], &transform(&truth_poses[camera], point));
             measurement[0] += 0.08 * (0.17 * (point_index + camera) as f64).sin();
             measurement[1] += 0.08 * (0.23 * (point_index + 2 * camera) as f64).cos();
             observations.push(PixelObservation::new(camera, measurement));
@@ -166,7 +171,7 @@ fn benchmark_sparse(
     camera_solver: SparseCameraSolver,
 ) {
     let fixture = fixture(camera_count, point_count, observations_per_point);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.point_offsets,
         cameras: &fixture.cameras,

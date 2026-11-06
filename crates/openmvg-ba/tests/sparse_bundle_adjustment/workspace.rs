@@ -10,7 +10,7 @@ use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 #[test]
 fn direct_solve_is_bitwise_stable_across_ambient_pool_widths() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -53,7 +53,7 @@ fn direct_solve_is_bitwise_stable_across_ambient_pool_widths() {
 #[test]
 fn borrowed_problem_and_unified_sparse_options_preserve_workspace_policy() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -91,7 +91,7 @@ fn borrowed_problem_and_unified_sparse_options_preserve_workspace_policy() {
 #[test]
 fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -175,7 +175,7 @@ fn sparse_workspace_rejects_a_changed_visibility_graph() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -187,7 +187,7 @@ fn sparse_workspace_rejects_a_changed_visibility_graph() {
     .expect("fixture topology is valid");
     let mut changed = observations.clone();
     changed[0].camera = 1;
-    let changed_measurements = MultiViewMeasurements::Pixel {
+    let changed_measurements = MultiViewMeasurements::FixedPerspective {
         observations: &changed,
         point_offsets: &offsets,
         cameras: &cameras,

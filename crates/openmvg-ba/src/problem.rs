@@ -286,7 +286,8 @@ impl BundleObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResidualSpace {
-    /// Reprojection error: projected point minus measured pixel, in pixels.
+    /// Reprojection error: projected point minus measured pixel, in pixels. Longitude is
+    /// periodic, so a spherical camera's horizontal offset takes the shorter way around its image.
     Pixels,
     /// Tangent-plane residual at the measured pixel's bearing whose norm is the angle, in
     /// radians, between that bearing and the direction to the point.

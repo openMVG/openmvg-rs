@@ -86,6 +86,32 @@ pub fn pixel_projection(
         .then_some(projection)
 }
 
+/// Return the pixel residual `predicted - observed` of `camera`.
+///
+/// Longitude is periodic, so a spherical camera's horizontal offset takes the shorter way around
+/// the image: it is reduced to at most half the width, which leaves a smaller offset's bits
+/// unchanged.
+#[inline]
+pub(crate) fn pixel_residual(
+    camera: &openmvg_core::camera::Camera,
+    predicted: [f64; 2],
+    observed: &[f64; 2],
+) -> [f64; 2] {
+    let mut residual = [predicted[0] - observed[0], predicted[1] - observed[1]];
+    if let openmvg_core::camera::Camera::Spherical(camera) = camera {
+        let width = f64::from(camera.width());
+        residual[0] -= width * (residual[0] / width).round();
+    }
+    residual
+}
+
+/// Return the angular residual of the camera point `point` against the bearing `raw_observation`,
+/// and its derivative with respect to `point`.
+///
+/// The residual is the sphere logarithm of the predicted direction at the observed one, in the
+/// [`tangent_basis`] of the observation: `(θ / sin θ) (a, b)`, where `(a, b)` are the tangent
+/// components of the unit prediction and `θ` the angle between the rays. `None` when either
+/// vector cannot be normalized or the point is nearly antipodal to the observation.
 pub fn angular_projection(raw_observation: &[f64; 3], point: &[f64; 3]) -> Option<Projection> {
     let observation = normalize(raw_observation)?;
     let prediction = normalize(point)?;
@@ -95,9 +121,8 @@ pub fn angular_projection(raw_observation: &[f64; 3], point: &[f64; 3]) -> Optio
     let c = dot(&observation, &prediction);
     let sine_squared = a * a + b * b;
     let sine = sine_squared.sqrt();
-    // Near the antipode the angle is close to pi while the small-angle series
-    // below assumes it is close to zero, and the exact factor `angle / sine`
-    // diverges; treat such a point as unprojectable.
+    // Near the antipode the angle approaches pi, where the exact factor `angle / sine` diverges
+    // and the small-angle series below does not apply: the point is unprojectable.
     if c < 0.0 && sine < 1e-6 {
         return None;
     }
@@ -153,6 +178,9 @@ fn dot(left: &[f64; 3], right: &[f64; 3]) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
+/// Return `vector` scaled to unit norm, or `None` when it is not finite or nearly zero.
+///
+/// A vector already unit within `8 ε` keeps its bits.
 #[inline]
 pub fn normalize(vector: &[f64; 3]) -> Option<[f64; 3]> {
     let norm_squared = dot(vector, vector);
@@ -168,6 +196,10 @@ pub fn normalize(vector: &[f64; 3]) -> Option<[f64; 3]> {
     Some(vector.map(|value| value * inverse_norm))
 }
 
+/// Return an orthonormal basis of the plane orthogonal to the unit vector `unit`.
+///
+/// The first axis is `unit` crossed with the coordinate axis least aligned with it, so the basis
+/// is well conditioned for every direction and depends only on `unit`.
 #[inline]
 pub fn tangent_basis(unit: &[f64; 3]) -> [[f64; 3]; 2] {
     let reference = if unit[0].abs() <= unit[1].abs() && unit[0].abs() <= unit[2].abs() {

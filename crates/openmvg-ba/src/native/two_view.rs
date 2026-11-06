@@ -5,10 +5,12 @@
 
 use super::gauge::gauge_plan;
 use super::reporting::two_view_solve_report;
+use super::solver_options;
 use super::world_rebase::WorldRebase;
-use super::{pinhole, solver_options};
+use crate::kernel::PinholeCamera;
 use crate::kernel::two_view::{TwoViewMeasurements, refine_ba_2view};
 use crate::{BundleProblem, ResidualSpace, Solution, SolveConfig, SolveError};
+use openmvg_core::camera::Camera;
 
 /// Select the relative-pose fast path only when its complete variable/track model fits.
 pub(super) fn can_use_two_view(problem: &BundleProblem) -> bool {
@@ -198,4 +200,24 @@ fn two_view_bearings(
             Ok([bearing.x, bearing.y, bearing.z])
         })
         .collect()
+}
+
+/// The kernel pinhole matrix of an undistorted perspective camera, which the two-view kernel
+/// takes.
+fn pinhole(camera: &Camera) -> Result<PinholeCamera, SolveError> {
+    let camera = match camera {
+        Camera::Pinhole(camera) => camera,
+        Camera::BrownConrady(camera) if !camera.has_distortion() => camera.pinhole(),
+        Camera::BrownConrady(_) | Camera::Fisheye(_) | Camera::Spherical(_) => {
+            return Err(SolveError::Unsupported(
+                "two-view lowering requires an undistorted perspective camera".to_owned(),
+            ));
+        }
+    };
+    Ok(PinholeCamera::new(
+        camera.focal_x(),
+        camera.focal_y(),
+        camera.principal_x(),
+        camera.principal_y(),
+    ))
 }

@@ -30,7 +30,7 @@
 //! `(initial_cost - final_cost) / last_gain_ratio`.
 
 use super::super::*;
-use super::fixture::fixture;
+use super::fixture::{FOCAL, PRINCIPAL, fixture};
 use crate::PoseVariables;
 use crate::kernel::multi_view::factors::{PointPrior, PosePrior, RadialIntrinsicPrior};
 use crate::kernel::multi_view::model::transform;
@@ -330,7 +330,8 @@ fn evaluate(
                 && let Some(column) = columns.intrinsics[block]
             {
                 let derivative = model
-                    .intrinsic_jacobian(observation, &camera_point)
+                    .linearize(observation, &camera_point)
+                    .and_then(|(_, intrinsics)| intrinsics)
                     .expect("oracle states stay in the intrinsic domain");
                 let free = problem.fixed.intrinsic_dimension(block);
                 for axis in 0..2 {
@@ -652,8 +653,19 @@ struct Scene {
     pixels: Vec<PixelObservation>,
     bearings: Vec<AngularObservation>,
     centered: Vec<PixelObservation>,
+    /// The centered pixels, except group 0's, which are raw pixels through the fixed camera of
+    /// `lenses`.
+    mixed: Vec<PixelObservation>,
+    /// Group 0 seen through a fixed Brown-Conrady camera with unequal focal lengths, `k3` and
+    /// tangential distortion; groups 1 and 2 keep their radial lens.
+    lenses: Vec<Option<openmvg_core::camera::Camera>>,
     offsets: Vec<usize>,
-    cameras: Vec<crate::kernel::PinholeCamera>,
+    cameras: Vec<openmvg_core::camera::Camera>,
+    /// The truth seen through `wide_cameras`, the pinhole fixture camera, a fisheye or a spherical
+    /// camera by pose, with every other spherical pixel given one turn to the right: the same
+    /// pixel, which the residual brings back across the seam.
+    wide_pixels: Vec<PixelObservation>,
+    wide_cameras: Vec<openmvg_core::camera::Camera>,
     pixel_sigmas: Vec<f64>,
     angular_sigmas: Vec<f64>,
     fixed_cameras: Vec<bool>,
@@ -678,7 +690,36 @@ fn scene() -> Scene {
         RadialCamera::new(520.0, 0.04, -0.008),
         RadialCamera::new(480.0, -0.02, 0.004),
     ];
+    let fixed_lens = openmvg_core::camera::Camera::try_brown_conrady(
+        510.0,
+        495.0,
+        322.0,
+        236.0,
+        openmvg_core::camera::RadialDistortion::K1K2K3(-0.05, 0.01, 0.002),
+        openmvg_core::camera::TangentialDistortion::P1P2(0.0009, -0.0006),
+    )
+    .unwrap();
+    let spherical_width = 2048_u32;
+    let wide_cameras: Vec<_> = (0..CAMERA_TO_GROUP.len())
+        .map(|camera| match camera % 3 {
+            0 => truth.cameras[camera].clone(),
+            1 => openmvg_core::camera::Camera::Fisheye(
+                openmvg_core::camera::FisheyeCamera::try_new(
+                    openmvg_core::camera::PinholeCamera::try_new(300.0, 302.0, 330.0, 236.0)
+                        .unwrap(),
+                    openmvg_core::camera::FisheyeDistortion::K1K2K3K4(
+                        0.02, -0.003, 0.0004, -0.00002,
+                    ),
+                )
+                .unwrap(),
+            ),
+            _ => openmvg_core::camera::Camera::Spherical(
+                openmvg_core::camera::SphericalCamera::try_new(spherical_width).unwrap(),
+            ),
+        })
+        .collect();
     let (mut pixels, mut bearings, mut centered) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut mixed, mut wide_pixels) = (Vec::new(), Vec::new());
     for (observation, measured) in truth.observations.iter().enumerate() {
         let camera = measured.camera;
         let point = truth
@@ -693,15 +734,14 @@ fn scene() -> Scene {
             0.3 * (1.7 * phase + 0.2).sin() + outlier,
             0.3 * (2.3 * phase).cos() - 0.5 * outlier,
         ];
-        let pinhole = truth.cameras[camera];
         let pixel = [
-            pinhole.fx * normalized[0] + pinhole.cx + noise[0],
-            pinhole.fy * normalized[1] + pinhole.cy + noise[1],
+            FOCAL[0] * normalized[0] + PRINCIPAL[0] + noise[0],
+            FOCAL[1] * normalized[1] + PRINCIPAL[1] + noise[1],
         ];
         pixels.push(PixelObservation::new(camera, pixel));
         let ray = [
-            (pixel[0] - pinhole.cx) / pinhole.fx,
-            (pixel[1] - pinhole.cy) / pinhole.fy,
+            (pixel[0] - PRINCIPAL[0]) / FOCAL[0],
+            (pixel[1] - PRINCIPAL[1]) / FOCAL[1],
             1.0,
         ];
         bearings.push(AngularObservation::new(camera, ray));
@@ -711,6 +751,32 @@ fn scene() -> Scene {
         let distorted =
             std::array::from_fn(|axis| radial.focal * distortion * normalized[axis] + noise[axis]);
         centered.push(PixelObservation::new(camera, distorted));
+        let seen_through_lens = if CAMERA_TO_GROUP[camera] == 0 {
+            let raw = openmvg_core::camera::CameraModel::project(
+                &fixed_lens,
+                &nalgebra::Vector3::from(seen),
+            )
+            .unwrap();
+            [raw.x + noise[0], raw.y + noise[1]]
+        } else {
+            distorted
+        };
+        mixed.push(PixelObservation::new(camera, seen_through_lens));
+        let wide = openmvg_core::camera::CameraModel::project(
+            &wide_cameras[camera],
+            &nalgebra::Vector3::from(seen),
+        )
+        .unwrap();
+        let turn = match wide_cameras[camera] {
+            openmvg_core::camera::Camera::Spherical(_) if observation % 2 == 0 => {
+                f64::from(spherical_width)
+            }
+            _ => 0.0,
+        };
+        wide_pixels.push(PixelObservation::new(
+            camera,
+            [wide.x + noise[0] + turn, wide.y + noise[1]],
+        ));
     }
     let poses = truth.poses.iter().enumerate().map(|(camera, pose)| {
         let phase = camera as f64;
@@ -748,8 +814,12 @@ fn scene() -> Scene {
         pixels,
         bearings,
         centered,
+        mixed,
+        lenses: vec![Some(fixed_lens), None, None],
         offsets: truth.offsets,
         cameras: truth.cameras,
+        wide_pixels,
+        wide_cameras,
         angular_sigmas: sigmas.iter().map(|sigma| 2e-3 * sigma).collect(),
         pixel_sigmas: sigmas,
         fixed_cameras: (0..cameras).map(|camera| camera == 3).collect(),
@@ -839,11 +909,12 @@ impl Scene {
     }
 
     /// Pixel and angular problems over gauges, fixed blocks, priors, per-observation noise,
-    /// structure only, translation only and pose masks.
+    /// structure only, translation only and pose masks, and pixels through fisheye and spherical
+    /// cameras last.
     fn calibrated_problems(&self) -> Vec<Problem<'_>> {
         let pixel = Self::problem(
             "pixel",
-            Measurements::Calibrated(MultiViewMeasurements::Pixel {
+            Measurements::Calibrated(MultiViewMeasurements::FixedPerspective {
                 observations: &self.pixels,
                 point_offsets: &self.offsets,
                 cameras: &self.cameras,
@@ -859,6 +930,14 @@ impl Scene {
                 }),
             )
         };
+        let wide = Self::problem(
+            "pixel, fisheye and spherical cameras",
+            Measurements::Calibrated(MultiViewMeasurements::FixedPerspective {
+                observations: &self.wide_pixels,
+                point_offsets: &self.offsets,
+                cameras: &self.wide_cameras,
+            }),
+        );
         let fixed = FixedVariableBlocks {
             camera_poses: &self.fixed_cameras,
             points: &self.fixed_points,
@@ -935,13 +1014,26 @@ impl Scene {
                 gauge: ScaleGauge::FixedBaseline { camera: 1 },
                 ..angular
             },
+            wide,
+            Problem {
+                name: "pixel, fisheye and spherical cameras, pose masks, per-observation noise, \
+                       fixed baseline",
+                poses: Poses::Masks(&self.masks),
+                gauge: baseline,
+                noise: NoiseModel::PerObservation {
+                    standard_deviations: &self.pixel_sigmas,
+                },
+                ..wide
+            },
         ])
     }
 
     /// Grouped radial problems over gauges, fixed blocks, priors, per-observation noise,
-    /// partially free intrinsics and structure only.
+    /// partially free intrinsics, structure only and a group seen through a fixed camera.
     fn radial_problems(&self) -> Vec<Problem<'_>> {
         let measurements = SelfCalibratingMeasurements::new(&self.centered, &self.offsets);
+        let mixed = SelfCalibratingMeasurements::new(&self.mixed, &self.offsets)
+            .with_fixed_lenses(&self.lenses);
         let grouped = Self::problem(
             "grouped",
             Measurements::Radial(measurements, &CAMERA_TO_GROUP),
@@ -984,6 +1076,20 @@ impl Scene {
                     camera_poses: &self.all_cameras,
                     intrinsics: &self.all_intrinsics,
                     ..FixedVariableBlocks::NONE
+                },
+                ..grouped
+            },
+            Problem {
+                name: "grouped, mixed lenses, priors, per-observation noise, fixed baseline",
+                measurements: Measurements::Radial(mixed, &CAMERA_TO_GROUP),
+                gauge: baseline,
+                fixed: FixedVariableBlocks {
+                    intrinsics: &self.fixed_intrinsics,
+                    ..FixedVariableBlocks::NONE
+                },
+                priors: self.priors(true),
+                noise: NoiseModel::PerObservation {
+                    standard_deviations: &self.pixel_sigmas,
                 },
                 ..grouped
             },

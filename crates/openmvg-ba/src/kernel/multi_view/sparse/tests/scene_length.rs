@@ -9,7 +9,7 @@
 //! and every other point was then held at its input position while only the cameras moved.
 
 use super::super::*;
-use super::fixture::{Fixture, fixture};
+use super::fixture::{FOCAL, Fixture, PRINCIPAL, fixture, project};
 use crate::kernel::multi_view::PixelObservation;
 use crate::kernel::multi_view::model::transform;
 use crate::kernel::multi_view::self_calibration::{RadialCamera, SelfCalibratingMeasurements};
@@ -21,17 +21,12 @@ const NEAR_POINTS: usize = 24;
 fn fixture_with_a_far_point() -> Fixture {
     let mut fixture = fixture(4, NEAR_POINTS, 4);
     let far = [0.3, -0.2, 1.0e7];
-    let camera = fixture.cameras[0];
     fixture.points.push(far);
     for observing in [0, 1] {
         let seen = transform(&fixture.poses[observing], &far);
-        fixture.observations.push(PixelObservation::new(
-            observing,
-            [
-                camera.fx * seen[0] / seen[2] + camera.cx,
-                camera.fy * seen[1] / seen[2] + camera.cy,
-            ],
-        ));
+        fixture
+            .observations
+            .push(PixelObservation::new(observing, project(&seen)));
     }
     fixture.offsets.push(fixture.observations.len());
     fixture
@@ -56,7 +51,7 @@ fn assert_every_near_point_moved(
 #[test]
 fn one_far_point_does_not_hold_the_others() {
     let fixture = fixture_with_a_far_point();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -106,7 +101,6 @@ fn one_far_point_does_not_hold_the_others() {
 fn one_far_point_does_not_hold_the_others_in_self_calibration() {
     let fixture = fixture_with_a_far_point();
     // Centered pixels of one radial camera with the fixture's focal length.
-    let camera = fixture.cameras[0];
     let centered: Vec<PixelObservation> = fixture
         .observations
         .iter()
@@ -114,8 +108,8 @@ fn one_far_point_does_not_hold_the_others_in_self_calibration() {
             PixelObservation::new(
                 observation.camera,
                 [
-                    observation.point[0] - camera.cx,
-                    (observation.point[1] - camera.cy) * camera.fx / camera.fy,
+                    observation.point[0] - PRINCIPAL[0],
+                    (observation.point[1] - PRINCIPAL[1]) * FOCAL[0] / FOCAL[1],
                 ],
             )
         })
@@ -148,7 +142,7 @@ fn one_far_point_does_not_hold_the_others_in_self_calibration() {
     for kind in 0..3 {
         let mut poses = fixture.poses.clone();
         let mut points = fixture.points.clone();
-        let mut groups = [RadialCamera::new(camera.fx, 0.0, 0.0)];
+        let mut groups = [RadialCamera::new(FOCAL[0], 0.0, 0.0)];
         let mut workspace = workspace(kind).expect("grouped fixture topology is valid");
 
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(

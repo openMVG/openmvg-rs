@@ -9,7 +9,7 @@ use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 #[test]
 fn calibrated_iterative_schur_supports_fixed_blocks_and_priors() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -75,7 +75,7 @@ fn cached_and_recomputed_point_back_substitution_agree() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -180,7 +180,7 @@ fn opt_in_f32_retained_cross_cache_preserves_the_bounded_solve() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -268,7 +268,7 @@ fn recomputed_schur_rows_match_retained_pcg_without_a_cross_cache() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -462,7 +462,7 @@ fn iterative_schur_is_explicit_opt_in_and_converges_without_required_fallback() 
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -564,7 +564,7 @@ fn retained_schur_matvec_policy_is_explicit_and_auto_is_conservative() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -751,7 +751,7 @@ fn iterative_schur_confirms_cost_convergence_without_direct_fallback() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,

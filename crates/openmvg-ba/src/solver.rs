@@ -1162,10 +1162,19 @@ impl Solution {
                 .project_to_camera(&self.points[observation.point()])
                 .coords;
             let linearized = match self.residual_space {
-                ResidualSpace::Pixels => camera
-                    .project_with_jacobian(&camera_point)
-                    .ok()
-                    .map(|(pixel, jacobian)| ((pixel - observation.pixel()).norm(), jacobian)),
+                ResidualSpace::Pixels => {
+                    camera
+                        .project_with_jacobian(&camera_point)
+                        .ok()
+                        .map(|(pixel, jacobian)| {
+                            let residual = crate::kernel::pixel_residual(
+                                camera,
+                                [pixel.x, pixel.y],
+                                &[observation.pixel().x, observation.pixel().y],
+                            );
+                            (nalgebra::Vector2::from(residual).norm(), jacobian)
+                        })
+                }
                 ResidualSpace::Angular => {
                     camera
                         .bearing(observation.pixel())
@@ -1416,8 +1425,12 @@ fn residual_norm(
     let camera_point = pose.project_to_camera(point).coords;
     let norm = match space {
         ResidualSpace::Pixels => camera.project(&camera_point).ok().map(|pixel| {
-            let residual = pixel - observation.pixel();
-            residual.x.hypot(residual.y)
+            let [x, y] = crate::kernel::pixel_residual(
+                camera,
+                [pixel.x, pixel.y],
+                &[observation.pixel().x, observation.pixel().y],
+            );
+            x.hypot(y)
         }),
         ResidualSpace::Angular => camera
             .bearing(observation.pixel())

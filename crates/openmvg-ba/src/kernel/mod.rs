@@ -37,4 +37,4 @@ pub use fixed_rotation::{
 };
 pub(crate) use point_block::POINT_BLOCK_QUARANTINE_RCOND;
 pub(crate) use point_geometry::{TrackGeometry, scene_length};
-pub(crate) use projection::angular_projection;
+pub(crate) use projection::{angular_projection, pixel_residual};

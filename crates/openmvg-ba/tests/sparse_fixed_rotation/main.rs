@@ -17,7 +17,7 @@ use openmvg_ba::kernel::multi_view::sparse::{
 };
 
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::AngularObservation, multi_view::BundleAdjustmentBlock,
+    RelativePose, multi_view::AngularObservation, multi_view::BundleAdjustmentBlock,
     multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::MultiViewBundleAdjustmentError, multi_view::MultiViewMeasurements,
     multi_view::PixelObservation, multi_view::PosePrior, multi_view::ScaleGauge,
@@ -26,6 +26,7 @@ use openmvg_ba::kernel::{
     multi_view::sparse::SparseWorkspaceOptions, multi_view::sparse::refine_ba_multi_view_sparse,
     multi_view::sparse::refine_ba_multi_view_sparse_with_factors,
 };
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options};
@@ -65,7 +66,7 @@ struct Fixture {
     pixels: Vec<PixelObservation>,
     bearings: Vec<AngularObservation>,
     offsets: Vec<usize>,
-    cameras: Vec<PinholeCamera>,
+    cameras: Vec<Camera>,
 }
 
 struct ChainFixture {
@@ -73,7 +74,7 @@ struct ChainFixture {
     points: Vec<[f64; 3]>,
     pixels: Vec<PixelObservation>,
     offsets: Vec<usize>,
-    cameras: Vec<PinholeCamera>,
+    cameras: Vec<Camera>,
 }
 
 fn fixture() -> Fixture {
@@ -92,8 +93,8 @@ fn fixture() -> Fixture {
             ]
         })
         .collect::<Vec<_>>();
-    let camera = PinholeCamera::new(760.0, 735.0, 320.0, 240.0);
-    let cameras = vec![camera; truth_poses.len()];
+    let camera = PinholeCamera::try_new(760.0, 735.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); truth_poses.len()];
     let mut pixels = Vec::new();
     let mut bearings = Vec::new();
     let mut offsets = vec![0];
@@ -106,8 +107,8 @@ fn fixture() -> Fixture {
             pixels.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * camera_point[0] / camera_point[2] + camera.cx,
-                    camera.fy * camera_point[1] / camera_point[2] + camera.cy,
+                    camera.focal_x() * camera_point[0] / camera_point[2] + camera.principal_x(),
+                    camera.focal_y() * camera_point[1] / camera_point[2] + camera.principal_y(),
                 ],
             ));
             bearings.push(AngularObservation::new(
@@ -149,7 +150,7 @@ fn fixture() -> Fixture {
 fn chain_fixture(camera_count: usize, points_per_triplet: usize) -> ChainFixture {
     assert!(camera_count >= 3);
     let spacing = 0.025;
-    let camera = PinholeCamera::new(900.0, 900.0, 640.0, 480.0);
+    let camera = PinholeCamera::try_new(900.0, 900.0, 640.0, 480.0).unwrap();
     let truth_poses = (0..camera_count)
         .map(|camera_index| RelativePose::new(IDENTITY, [-spacing * camera_index as f64, 0.0, 0.0]))
         .collect::<Vec<_>>();
@@ -176,8 +177,8 @@ fn chain_fixture(camera_count: usize, points_per_triplet: usize) -> ChainFixture
                 pixels.push(PixelObservation::new(
                     camera_index,
                     [
-                        camera.fx * camera_point[0] / camera_point[2] + camera.cx,
-                        camera.fy * camera_point[1] / camera_point[2] + camera.cy,
+                        camera.focal_x() * camera_point[0] / camera_point[2] + camera.principal_x(),
+                        camera.focal_y() * camera_point[1] / camera_point[2] + camera.principal_y(),
                     ],
                 ));
             }
@@ -196,12 +197,12 @@ fn chain_fixture(camera_count: usize, points_per_triplet: usize) -> ChainFixture
         points,
         pixels,
         offsets,
-        cameras: vec![camera; camera_count],
+        cameras: vec![Camera::Pinhole(camera.clone()); camera_count],
     }
 }
 
 fn pixel_measurements(fixture: &Fixture) -> MultiViewMeasurements<'_> {
-    MultiViewMeasurements::Pixel {
+    MultiViewMeasurements::FixedPerspective {
         observations: &fixture.pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

@@ -10,7 +10,7 @@ use crate::kernel::multi_view::self_calibration::{RadialCamera, SelfCalibratingM
 #[test]
 fn calibrated_exact_rank_storage_failure_precedes_caller_mutation() {
     let fixture = fixture(4, 24, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -49,7 +49,7 @@ fn calibrated_exact_rank_storage_failure_precedes_caller_mutation() {
 #[test]
 fn calibrated_lazy_fallback_storage_failure_is_a_rejected_attempt() {
     let fixture = fixture(4, 24, 4);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

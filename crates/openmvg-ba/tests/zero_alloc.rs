@@ -27,8 +27,9 @@ use openmvg_ba::kernel::{
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{self, NoiseModel, Options};
+use openmvg_core::camera::Camera;
 #[cfg(feature = "faer")]
-use openmvg_core::camera::{BrownConradyCamera, Camera, RadialDistortion, TangentialDistortion};
+use openmvg_core::camera::{BrownConradyCamera, RadialDistortion, TangentialDistortion};
 
 struct CountingAllocator;
 
@@ -163,7 +164,8 @@ fn main() {
         PixelObservation::new(camera, project(value))
     });
     let multi_offsets: [usize; 9] = std::array::from_fn(|point| point * 3);
-    let multi_cameras = [ba_camera; 3];
+    let multi_cameras: [Camera; 3] =
+        std::array::from_fn(|_| Camera::try_pinhole(500.0, 500.0, 320.0, 240.0).unwrap());
     #[cfg(feature = "faer")]
     let mut sparse_poses = multi_poses;
     #[cfg(feature = "faer")]
@@ -172,7 +174,7 @@ fn main() {
     let mut sparse_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -190,7 +192,7 @@ fn main() {
     let mut parallel_direct_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -208,7 +210,7 @@ fn main() {
     let mut iterative_sparse_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -230,7 +232,7 @@ fn main() {
     let mut retained_only_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -250,7 +252,7 @@ fn main() {
     let mut f32_retained_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -272,7 +274,7 @@ fn main() {
     let mut recomputed_schur_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -298,7 +300,7 @@ fn main() {
     let mut parallel_recomputed_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -324,7 +326,7 @@ fn main() {
     let mut point_major_workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated(
             3,
-            MultiViewMeasurements::Pixel {
+            MultiViewMeasurements::FixedPerspective {
                 observations: &multi_observations,
                 point_offsets: &multi_offsets,
                 cameras: &multi_cameras,
@@ -489,7 +491,7 @@ fn main() {
         sqrt_information: identity3,
     }];
     let multi_problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &multi_observations,
             point_offsets: &multi_offsets,
             cameras: &multi_cameras,
@@ -498,7 +500,7 @@ fn main() {
     );
     #[cfg(feature = "faer")]
     let factor_problem = CalibratedBundleAdjustmentProblem::new(
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &multi_observations,
             point_offsets: &multi_offsets,
             cameras: &multi_cameras,
@@ -552,6 +554,32 @@ fn main() {
         )
     });
     #[cfg(feature = "faer")]
+    let wide_cameras = [
+        multi_cameras[0].clone(),
+        Camera::Fisheye(
+            openmvg_core::camera::FisheyeCamera::try_new(
+                openmvg_core::camera::PinholeCamera::try_new(300.0, 302.0, 320.0, 240.0).unwrap(),
+                openmvg_core::camera::FisheyeDistortion::K1K2(0.02, -0.003),
+            )
+            .unwrap(),
+        ),
+        Camera::Spherical(openmvg_core::camera::SphericalCamera::try_new(1024).unwrap()),
+    ];
+    // The same rays through the wide cameras: a projection depends on the direction alone.
+    #[cfg(feature = "faer")]
+    let wide_observations: [PixelObservation; 24] = std::array::from_fn(|observation| {
+        let measured = multi_observations[observation];
+        let direction = nalgebra::Vector3::new(
+            (measured.point[0] - 320.0) / 500.0,
+            (measured.point[1] - 240.0) / 500.0,
+            1.0,
+        );
+        let pixel =
+            openmvg_core::camera::CameraModel::project(&wide_cameras[measured.camera], &direction)
+                .unwrap();
+        PixelObservation::new(measured.camera, [pixel.x, pixel.y])
+    });
+    #[cfg(feature = "faer")]
     let (native_start, native_fixed, native_self_fixed, mut native_cases, mut native_grouped) = {
         let gauge = ScaleGauge::FixedBaseline { camera: 1 };
         let masks = [
@@ -571,7 +599,7 @@ fn main() {
             intrinsic_dimensions: &[3, 3],
             ..fixed
         };
-        let pixel = MultiViewMeasurements::Pixel {
+        let pixel = MultiViewMeasurements::FixedPerspective {
             observations: &multi_observations,
             point_offsets: &multi_offsets,
             cameras: &multi_cameras,
@@ -580,6 +608,11 @@ fn main() {
             observations: &multi_observations,
             point_offsets: &multi_offsets,
             cameras: &distorted_cameras,
+        };
+        let wide = MultiViewMeasurements::FixedPerspective {
+            observations: &wide_observations,
+            point_offsets: &multi_offsets,
+            cameras: &wide_cameras,
         };
         // Without `parallel` the point-major operator runs its shards in order.
         let iterative = IterativeSchurOptions::new()
@@ -607,6 +640,12 @@ fn main() {
                 SparseWorkspaceOptions::direct_auto(),
             ),
             (distorted, &masks, SparseWorkspaceOptions::direct_auto()),
+            (wide, &masks, SparseWorkspaceOptions::direct_auto()),
+            (
+                wide,
+                &masks,
+                SparseWorkspaceOptions::iterative_schur(iterative),
+            ),
         ]
         .map(|(measurements, masks, options)| {
             let workspace = SparseWorkspace::try_new(
@@ -652,6 +691,74 @@ fn main() {
         let start = (multi_poses, multi_points, self_cameras);
         (start, fixed, self_fixed, cases, grouped)
     };
+    // A rig that mixes lenses: camera 2's group is a fixed Brown-Conrady camera with unequal focal
+    // lengths, `k3` and tangential distortion, measured in raw pixels, next to the refined radial
+    // group of cameras 0 and 1, with the direct and the iterative policies.
+    #[cfg(feature = "faer")]
+    let mixed_lenses = [
+        None,
+        Some(Camera::BrownConrady(
+            BrownConradyCamera::try_new(
+                openmvg_core::camera::PinholeCamera::try_new(480.0, 470.0, 320.0, 240.0).unwrap(),
+                RadialDistortion::K1K2K3(0.01, -0.003, 0.001),
+                TangentialDistortion::P1P2(0.0004, -0.0002),
+            )
+            .unwrap(),
+        )),
+    ];
+    #[cfg(feature = "faer")]
+    let mixed_observations: [PixelObservation; 24] = std::array::from_fn(|observation| {
+        let (point, camera) = (observation / 3, observation % 3);
+        let Some(lens) = &mixed_lenses[usize::from(camera == 2)] else {
+            return self_observations[observation];
+        };
+        let pose = multi_truth_poses[camera];
+        let seen = nalgebra::Vector3::from(std::array::from_fn(|row| {
+            (0..3)
+                .map(|column| pose.rotation[row][column] * ba_truth_points[point][column])
+                .sum::<f64>()
+                + pose.translation[row]
+        }));
+        let pixel = openmvg_core::camera::CameraModel::project(lens, &seen).unwrap();
+        PixelObservation::new(camera, [pixel.x, pixel.y])
+    });
+    #[cfg(feature = "faer")]
+    let mixed_measurements = SelfCalibratingMeasurements::new(&mixed_observations, &multi_offsets)
+        .with_fixed_lenses(&mixed_lenses);
+    #[cfg(feature = "faer")]
+    let mixed_fixed = FixedVariableBlocks {
+        intrinsics: &[false, true],
+        ..native_self_fixed
+    };
+    #[cfg(feature = "faer")]
+    let mut mixed_grouped = [
+        SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Auto,
+        ),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_relative_tolerance(1e-1)
+                .with_direct_fallback(false)
+                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 }),
+        ),
+    ]
+    .map(|options| {
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::grouped(
+                3,
+                2,
+                &[0, 0, 1],
+                mixed_measurements,
+                ScaleGauge::FixedBaseline { camera: 1 },
+            )
+            .with_fixed_blocks(mixed_fixed),
+            options,
+        )
+        .unwrap();
+        workspace.try_reserve_direct_storage().unwrap();
+        workspace
+    });
     // Each sparse solve runs on its workspace's pool, so the pool's job queue takes one job per
     // solve, far fewer than the 63 its first block holds, and allocates nothing.
     ALLOCATIONS.store(0, Ordering::SeqCst);
@@ -738,7 +845,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut sparse_poses,
                 &mut sparse_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -756,7 +863,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut parallel_direct_poses,
                 &mut parallel_direct_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -774,7 +881,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut point_major_poses,
                 &mut point_major_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -792,7 +899,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut iterative_sparse_poses,
                 &mut iterative_sparse_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -810,7 +917,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut retained_only_poses,
                 &mut retained_only_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -828,7 +935,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut f32_retained_poses,
                 &mut f32_retained_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -846,7 +953,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut recomputed_schur_poses,
                 &mut recomputed_schur_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -864,7 +971,7 @@ fn main() {
             openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
                 &mut parallel_recomputed_poses,
                 &mut parallel_recomputed_points,
-                MultiViewMeasurements::Pixel {
+                MultiViewMeasurements::FixedPerspective {
                     observations: &multi_observations,
                     point_offsets: &multi_offsets,
                     cameras: &multi_cameras,
@@ -987,6 +1094,33 @@ fn main() {
                     )
                 })
                 .unwrap();
+        }
+        for workspace in &mut mixed_grouped {
+            let (mut poses, mut points, cameras) = native_start;
+            let mut groups = [cameras[0], cameras[2]];
+            let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut poses,
+                &mut points,
+                &mut groups,
+                &[0, 0, 1],
+                mixed_measurements,
+                gauge,
+                mixed_fixed,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+            .unwrap();
+            assert!(report.accepted_step_count > 0);
+            // Camera 2's rows are pixels of its fixed lens: through the radial value its
+            // table entry replaces, they would not fit these bounds.
+            assert!(report.initial_rmse < 10.0);
+            assert!(report.final_rmse < 1.0);
+            assert_eq!(
+                groups[1], cameras[2],
+                "a fixed camera's group keeps its value"
+            );
         }
     }
 

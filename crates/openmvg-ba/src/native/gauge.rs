@@ -112,6 +112,24 @@ pub(super) struct GaugePlan {
     pub(super) native: ScaleGauge,
 }
 
+impl GaugePlan {
+    /// This plan over the problem's pose masks, with the anchor held whole.
+    pub(super) fn holding_anchor(self, problem: &BundleProblem) -> CalibratedGaugePlan {
+        let mut pose_masks = problem
+            .poses()
+            .iter()
+            .map(|pose| pose.variables())
+            .collect::<Vec<_>>();
+        pose_masks[self.anchor] = PoseVariables::FIXED;
+        CalibratedGaugePlan {
+            anchor: self.anchor,
+            scale: self.scale,
+            native: self.native,
+            pose_masks,
+        }
+    }
+}
+
 /// A fixed reference frame and the coordinates left after justified gauge choices.
 pub(super) struct CalibratedGaugePlan {
     pub(super) anchor: usize,
@@ -123,22 +141,15 @@ pub(super) struct CalibratedGaugePlan {
 pub(super) fn calibrated_gauge_plan(
     problem: &BundleProblem,
 ) -> Result<CalibratedGaugePlan, SolveError> {
+    if matches!(problem.gauge(), Gauge::FixedBaseline { .. }) {
+        return Ok(gauge_plan(problem)?.holding_anchor(problem));
+    }
     let observed = observed_cameras(problem);
     let mut pose_masks = problem
         .poses()
         .iter()
         .map(|pose| pose.variables())
         .collect::<Vec<_>>();
-    if matches!(problem.gauge(), Gauge::FixedBaseline { .. }) {
-        let plan = gauge_plan(problem)?;
-        pose_masks[plan.anchor] = PoseVariables::FIXED;
-        return Ok(CalibratedGaugePlan {
-            anchor: plan.anchor,
-            scale: plan.scale,
-            native: plan.native,
-            pose_masks,
-        });
-    }
 
     let first_observed = observed
         .iter()

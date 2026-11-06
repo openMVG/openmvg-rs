@@ -143,16 +143,7 @@ pub(super) fn map_refinement_status(status: RefinementStatus) -> SolveStatus {
 pub(super) fn two_view_solve_report(
     report: &TwoViewBundleAdjustmentReport,
 ) -> Result<SolveReport, SolveError> {
-    let status = match report.status {
-        RefinementStatus::Converged(reason) => SolveStatus::Converged(match reason {
-            crate::numerics::refine::ConvergenceCriterion::Cost => ConvergenceReason::Objective,
-            crate::numerics::refine::ConvergenceCriterion::Gradient => ConvergenceReason::Gradient,
-            crate::numerics::refine::ConvergenceCriterion::Step => ConvergenceReason::Step,
-        }),
-        RefinementStatus::MaxIterations => SolveStatus::MaxIterations,
-        RefinementStatus::Stalled => SolveStatus::Stalled,
-        RefinementStatus::Degenerate => SolveStatus::Degenerate,
-    };
+    let status = map_refinement_status(report.status);
     let observability = if report.diagnostics.camera_is_full_rank() {
         Observability::FullRank
     } else {

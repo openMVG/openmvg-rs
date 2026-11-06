@@ -52,7 +52,7 @@ fn retained_fixture_with_options(
     SparseWorkspace,
     RetainedSchurWorkspace,
 ) {
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -759,7 +759,7 @@ fn assert_materialization_close(
 #[test]
 fn retained_direct_relinearization_matches_serial_for_f64_and_f32() {
     let fixture = fixture(24, 768, 9);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -1063,7 +1063,7 @@ fn an_explicit_point_major_matvec_runs_the_topology_shards_at_any_requested_widt
 #[test]
 fn calibrated_auto_solve_is_bitwise_stable_across_executor_widths() {
     let fixture = fixture(16, 4_096, 8);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,

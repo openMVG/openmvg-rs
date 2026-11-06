@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Observability preflight of translation-only problems, in their prepared frame.
+//! Observability preflight of translation-only problems, in their lowered frame.
 //!
 //! With every rotation fixed, the kernel's probe factors the gauge-reduced camera system of a
 //! subset of the tracks. The other tracks only add positive-semidefinite terms, so a subset of
 //! full rank certifies the whole problem.
 
-use super::calibrated::PreparedCalibratedProblem;
+use super::lower::Lowered;
 use super::{NativePreflight, NativePreflightStatus, native_loss};
 use crate::kernel::multi_view::ScaleGauge;
 use crate::kernel::{
@@ -52,21 +52,21 @@ fn fixed_rotation_intrinsics(camera: &Camera) -> Result<FixedRotationIntrinsics,
 
 /// Probe the observability of `problem` at the state of its lowering `lowered`, with the anchor as
 /// lowered camera 0 and the plan's scale camera.
-pub(super) fn probe_prepared(
+pub(super) fn probe_lowered(
     problem: &BundleProblem,
-    prepared: &PreparedCalibratedProblem,
+    lowered: &Lowered,
 ) -> Result<NativePreflight, SolveError> {
-    if prepared.fixed_points.iter().any(|fixed| *fixed) {
+    if lowered.fixed_points.iter().any(|fixed| *fixed) {
         return Err(SolveError::Unsupported(
             "fixed-rotation observability requires every point to be free".to_owned(),
         ));
     }
-    let rotations = prepared
+    let rotations = lowered
         .poses
         .iter()
         .map(|pose| pose.rotation)
         .collect::<Vec<_>>();
-    let centers = prepared
+    let centers = lowered
         .poses
         .iter()
         .map(|pose| {
@@ -85,40 +85,21 @@ pub(super) fn probe_prepared(
             (-rotation.transpose() * translation).into()
         })
         .collect::<Vec<[f64; 3]>>();
-    if !prepared.observation_intrinsics.is_empty() {
+    if !lowered.observation_intrinsics.is_empty() {
         return Err(SolveError::Unsupported(
             "fixed-rotation observability needs one camera model per pose".to_owned(),
         ));
     }
-    // A distorted model comes as one full camera per pose; a pinhole model as its matrix.
-    let intrinsics = if prepared.fixed_perspective_cameras.is_empty() {
-        prepared
-            .cameras
-            .iter()
-            .map(|camera| FixedRotationIntrinsics {
-                focal_x: camera.fx,
-                focal_y: camera.fy,
-                principal_x: camera.cx,
-                principal_y: camera.cy,
-                k1: 0.0,
-                k2: 0.0,
-                k3: 0.0,
-                p1: 0.0,
-                p2: 0.0,
-            })
-            .collect::<Vec<_>>()
-    } else {
-        prepared
-            .fixed_perspective_cameras
-            .iter()
-            .map(fixed_rotation_intrinsics)
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let observations = prepared
+    let intrinsics = lowered
+        .cameras
+        .iter()
+        .map(fixed_rotation_intrinsics)
+        .collect::<Result<Vec<_>, _>>()?;
+    let observations = lowered
         .point_offsets
         .windows(2)
         .map(|range| {
-            prepared.observations[range[0]..range[1]]
+            lowered.observations[range[0]..range[1]]
                 .iter()
                 .map(|observation| FixedRotationObservation {
                     camera: observation.camera,
@@ -127,7 +108,7 @@ pub(super) fn probe_prepared(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let scale_camera = match prepared.gauge {
+    let scale_camera = match lowered.gauge {
         ScaleGauge::FixedBaseline { camera } => camera,
         ScaleGauge::Free => {
             return Err(SolveError::Unsupported(
@@ -150,17 +131,17 @@ pub(super) fn probe_prepared(
         FixedRotationProblem {
             rotations: &rotations,
             centers: &centers,
-            points: &prepared.points,
+            points: &lowered.points,
             intrinsics: &intrinsics,
             observations: &observations,
-            fixed_cameras: &prepared.fixed_poses,
+            fixed_cameras: &lowered.fixed_poses,
             gauge,
         },
         native_loss(problem)?,
         FixedRotationObservabilityProbeOptions::default(),
     )
     .map_err(|error| SolveError::Numerical(error.to_string()))?;
-    let required_covered_free_cameras = prepared
+    let required_covered_free_cameras = lowered
         .fixed_poses
         .iter()
         .enumerate()

@@ -8,6 +8,9 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 
 ## [Unreleased]
 
+Bundle adjustment changes after 0.1.0: self-calibration accepts more problems, and the linear
+solver choice no longer depends on the thread count.
+
 ### Added
 
 #### `openmvg-sfm`
@@ -22,7 +25,24 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 - `reconstruct(camera_model=..., share_intrinsics=...)`, with the names of the
   `openmvg-sfm` options: frames extracted from one video can share one estimated camera.
 
+#### `openmvg-ba`
+
+- Self-calibration accepts fixed lenses of every supported model next to the blocks it refines:
+  pinhole, complete Brown-Conrady (unequal focal lengths, `k3`, tangential distortion), fisheye and
+  spherical. Such problems returned `SolveError::Unsupported`.
+- The native adjuster solves pixel residuals through fixed fisheye and spherical cameras, where
+  it returned `SolveError::Unsupported` and asked for angular residuals.
+
 ### Changed
+
+#### `openmvg-core`
+
+- `PinholeCamera`, and a `BrownConradyCamera` without distortion, which projects like its pinhole
+  camera bit for bit, project without a fused multiply-add: their projections change at rounding
+  level, and so does everything built on them, such as SfM, the reprojection gate of track
+  triangulation and the errors the COLMAP export writes. The projection derivative is computed
+  from the normalized coordinate, so it no longer overflows where the projection succeeds, and
+  `CameraModel::project_with_jacobian` states that a returned pixel and derivative are finite.
 
 #### `openmvg-ba`
 
@@ -37,6 +57,11 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
   camera system in parallel, which changes their results at rounding level, and with the exact
   solver they evaluate candidate points in parallel. Results stay identical at every thread
   count.
+- A native solve with fixed intrinsics projects every camera through the `openmvg-core` camera
+  model: solves with pinhole or undistorted Brown-Conrady cameras change at rounding level and
+  accept any depth whose reciprocal is finite.
+- When self-calibration holds an uncertain intrinsic block and solves again, the report counts
+  the iterations and steps of every pass, not only the last one.
 
 ### Removed
 
@@ -54,11 +79,16 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
   Use the sparse drivers and `SparseWorkspace` instead.
 - Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
   observability probe never returned: a point it cannot project makes its track weak.
+- Breaking, with `unstable-internals`: `MultiViewMeasurements::Pixel` (give pinhole cameras as Core
+  cameras in `FixedPerspective`).
 
 ### Fixed
 
 #### `openmvg-ba`
 
+- `Solution` measures a pixel residual through a spherical camera the shorter way around the
+  image, where a prediction and a measurement a pixel apart across its left and right edges
+  counted almost a full image width.
 - With the iterative operator that recomputes its point terms on several threads, a
   conjugate-gradient step that misses its tolerance falls back to an exact step instead of being
   rejected.

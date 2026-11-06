@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
+    RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge, multi_view::sparse::SparseBundleAdjustmentReport,
     multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseWorkspace,
     multi_view::sparse::SparseWorkspaceOptions, multi_view::sparse::refine_ba_multi_view_sparse,
 };
 use openmvg_ba::numerics::refine::{NoiseModel, Options};
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 struct CountingAllocator;
 
@@ -57,7 +58,7 @@ fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
 
 /// Exact observations of every point by every camera, with point offsets.
 fn observe(
-    camera: PinholeCamera,
+    camera: &PinholeCamera,
     poses: &[RelativePose],
     points: &[[f64; 3]],
 ) -> (Vec<PixelObservation>, Vec<usize>) {
@@ -70,8 +71,8 @@ fn observe(
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
@@ -138,8 +139,8 @@ fn pooled_rank_certificate_is_allocation_free_and_pool_invariant() {
             RelativePose::new(IDENTITY, translation)
         })
         .collect();
-    let camera = PinholeCamera::new(700.0, 690.0, 320.0, 240.0);
-    let cameras = [camera; CAMERAS];
+    let camera = PinholeCamera::try_new(700.0, 690.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); CAMERAS];
     let truth_points: Vec<_> = (0..48)
         .map(|index| {
             [
@@ -149,8 +150,8 @@ fn pooled_rank_certificate_is_allocation_free_and_pool_invariant() {
             ]
         })
         .collect();
-    let (observations, point_offsets) = observe(camera, &truth_poses, &truth_points);
-    let measurements = MultiViewMeasurements::Pixel {
+    let (observations, point_offsets) = observe(&camera, &truth_poses, &truth_points);
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,

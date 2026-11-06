@@ -979,8 +979,26 @@ mod fixed_contract_regressions {
                 )
             })
             .collect();
+        // The angular solve starts off the exact solution: at it, the cost is already at the
+        // rounding floor, and whether a step still lowers it depends on the rounding of the
+        // observations.
+        let angular_poses = translation_poses
+            .iter()
+            .enumerate()
+            .map(|(pose, block)| {
+                if pose == 0 {
+                    return block.clone();
+                }
+                let start = WorldToCameraPose::from_rotation_center(
+                    *block.pose().rotation(),
+                    block.pose().center() + Vector3::new(2.0e-3, -1.0e-3, 1.5e-3),
+                )
+                .unwrap();
+                BundlePose::new(start, block.variables())
+            })
+            .collect();
         let angular = BundleProblem::builder(
-            translation_poses.clone(),
+            angular_poses,
             base.intrinsics().to_vec(),
             base.points().to_vec(),
             base.observations().to_vec(),

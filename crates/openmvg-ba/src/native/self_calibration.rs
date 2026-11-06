@@ -4,12 +4,12 @@
 //! Self-calibrating solves that refine shared intrinsic groups.
 
 use super::gauge::{common_pose_variables, gauge_plan};
+use super::lower::Lowered;
+use super::raise::raise;
 use super::reporting::{map_native_error, solve_report};
-use super::world_rebase::WorldRebase;
 use super::{
-    check_workspace_budget, iterative_schur_options, solver_options, sparse_memory_budget,
+    Solved, check_workspace_budget, iterative_schur_options, solver_options, sparse_memory_budget,
 };
-use crate::kernel::RelativePose;
 use crate::kernel::multi_view::sparse::{
     DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentReport,
     SparsePointBackSubstitution, SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
@@ -17,34 +17,24 @@ use crate::kernel::multi_view::sparse::{
     refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
-    BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, PixelObservation, ScaleGauge,
+    BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, PixelObservation,
     self_calibration::RadialCamera, self_calibration::SelfCalibratingMeasurements,
 };
 use crate::numerics::refine::Options;
-use crate::{BundleProblem, LinearSolver, ResidualSpace, Solution, SolveConfig, SolveError};
+use crate::{BundleProblem, LinearSolver, ResidualSpace, SolveConfig, SolveError};
 use openmvg_core::{
-    camera::{BrownConradyCamera, Camera, CameraModel, RadialDistortion},
+    camera::{BrownConradyCamera, Camera, CameraError, CameraModel, RadialDistortion},
     model::CameraIntrinsics,
 };
 
-struct PreparedSelfCalibratingProblem {
-    rebase: WorldRebase,
-    poses: Vec<RelativePose>,
-    points: Vec<[f64; 3]>,
-    intrinsics: Vec<RadialCamera>,
-    camera_to_intrinsic: Vec<usize>,
-    observations: Vec<PixelObservation>,
-    point_offsets: Vec<usize>,
-    camera_source_order: Vec<usize>,
-    fixed_poses: Vec<bool>,
-    fixed_points: Vec<bool>,
-    fixed_intrinsics: Vec<bool>,
-    intrinsic_dimensions: Vec<usize>,
-    gauge: ScaleGauge,
-}
-
-impl PreparedSelfCalibratingProblem {
-    fn try_new(problem: &BundleProblem) -> Result<Self, SolveError> {
+impl Lowered {
+    /// Lower a pixel problem that refines intrinsic groups, with their radial table.
+    ///
+    /// Pixels are measured from each group's principal point, which stays fixed. A fixed group the
+    /// radial model cannot represent keeps its camera instead, and its pixels stay raw: a fisheye
+    /// or spherical group, or a pinhole or Brown-Conrady group with unequal focal lengths, `k3` or
+    /// tangential distortion. Every other group takes the radial model.
+    pub(super) fn try_self_calibrating(problem: &BundleProblem) -> Result<Self, SolveError> {
         let intrinsic_indices = super::single_pose_intrinsics(problem).ok_or_else(|| {
             SolveError::Unsupported(
                 "native self-calibration requires one intrinsic group per observed pose".to_owned(),
@@ -83,82 +73,56 @@ impl PreparedSelfCalibratingProblem {
                 ));
             }
         }
-        let gauge_plan = gauge_plan(problem)?;
-        let rebase =
-            WorldRebase::try_new(problem.poses()[gauge_plan.anchor].pose(), gauge_plan.scale)?;
-        let camera_source_order = std::iter::once(gauge_plan.anchor)
-            .chain((0..problem.poses().len()).filter(|index| *index != gauge_plan.anchor))
-            .collect::<Vec<_>>();
-        let mut camera_destination = vec![0; problem.poses().len()];
-        for (destination, source) in camera_source_order.iter().copied().enumerate() {
-            camera_destination[source] = destination;
-        }
-        let poses = camera_source_order
-            .iter()
-            .map(|&source| rebase.pose_to_native(problem.poses()[source].pose()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let points = problem
-            .points()
-            .iter()
-            .map(|point| rebase.point_to_native(point.position()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let intrinsics = problem
+        let plan = gauge_plan(problem)?.holding_anchor(problem);
+        let fixed_lenses: Vec<Option<Camera>> = problem
             .intrinsics()
             .iter()
-            .map(|intrinsic| radial_camera(intrinsic.intrinsics().camera()))
+            .map(|intrinsic| {
+                let camera = intrinsic.intrinsics().camera();
+                (intrinsic.variables().is_fixed() && radial_camera(camera).is_err())
+                    .then(|| camera.clone())
+            })
+            .collect();
+        let mut lowered = Self::try_new(problem, plan, false, |row, camera| {
+            if fixed_lenses[row.intrinsic()].is_some() {
+                return Ok(PixelObservation::new(
+                    camera,
+                    [row.pixel().x, row.pixel().y],
+                ));
+            }
+            let principal = problem.intrinsics()[row.intrinsic()]
+                .intrinsics()
+                .camera()
+                .principal_point();
+            Ok(PixelObservation::new(
+                camera,
+                [row.pixel().x - principal.x, row.pixel().y - principal.y],
+            ))
+        })?;
+        lowered.intrinsics = problem
+            .intrinsics()
+            .iter()
+            .zip(&fixed_lenses)
+            .map(|(intrinsic, fixed_lens)| match fixed_lens {
+                // The kernel ignores a fixed lens's radial value.
+                Some(_) => Ok(RadialCamera::new(1.0, 0.0, 0.0)),
+                None => radial_camera(intrinsic.intrinsics().camera()),
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let camera_to_intrinsic = camera_source_order
+        if fixed_lenses.iter().any(Option::is_some) {
+            lowered.fixed_lenses = fixed_lenses;
+        }
+        lowered.camera_to_intrinsic = lowered
+            .camera_source_order
             .iter()
             .map(|&source| intrinsic_indices[source])
-            .collect::<Vec<_>>();
-        let principal_points = problem
-            .intrinsics()
-            .iter()
-            .map(|intrinsic| intrinsic.intrinsics().camera().principal_point())
-            .collect::<Vec<_>>();
-        let mut observation_source_order = (0..problem.observations().len()).collect::<Vec<_>>();
-        observation_source_order.sort_by_key(|&source| {
-            let observation = &problem.observations()[source];
-            (observation.point(), source)
-        });
-        let observations = observation_source_order
-            .iter()
-            .map(|&source| {
-                let observation = &problem.observations()[source];
-                let principal = principal_points[observation.intrinsic()];
-                PixelObservation::new(
-                    camera_destination[observation.pose()],
-                    [
-                        observation.pixel().x - principal.x,
-                        observation.pixel().y - principal.y,
-                    ],
-                )
-            })
             .collect();
-        let mut point_offsets = vec![0; problem.points().len() + 1];
-        for observation in problem.observations() {
-            point_offsets[observation.point() + 1] += 1;
-        }
-        for point in 0..problem.points().len() {
-            point_offsets[point + 1] += point_offsets[point];
-        }
-        let fixed_poses = camera_source_order
-            .iter()
-            .map(|&source| {
-                source == gauge_plan.anchor || problem.poses()[source].variables().is_fixed()
-            })
-            .collect();
-        let fixed_points = problem
-            .points()
-            .iter()
-            .map(|point| point.is_fixed())
-            .collect();
-        let fixed_intrinsics = problem
+        lowered.fixed_intrinsics = problem
             .intrinsics()
             .iter()
             .map(|intrinsic| intrinsic.variables().is_fixed())
             .collect();
-        let intrinsic_dimensions = problem
+        lowered.intrinsic_dimensions = problem
             .intrinsics()
             .iter()
             .map(|intrinsic| {
@@ -168,41 +132,12 @@ impl PreparedSelfCalibratingProblem {
                 )
             })
             .collect();
-        Ok(Self {
-            rebase,
-            poses,
-            points,
-            intrinsics,
-            camera_to_intrinsic,
-            observations,
-            point_offsets,
-            camera_source_order,
-            fixed_poses,
-            fixed_points,
-            fixed_intrinsics,
-            intrinsic_dimensions,
-            gauge: match gauge_plan.native {
-                ScaleGauge::FixedBaseline { camera } => ScaleGauge::FixedBaseline {
-                    camera: camera_destination[camera],
-                },
-                ScaleGauge::Free => ScaleGauge::Free,
-            },
-        })
+        Ok(lowered)
     }
-}
 
-impl PreparedSelfCalibratingProblem {
     fn measurements(&self) -> SelfCalibratingMeasurements<'_> {
         SelfCalibratingMeasurements::new(&self.observations, &self.point_offsets)
-    }
-
-    fn fixed(&self) -> FixedVariableBlocks<'_> {
-        FixedVariableBlocks {
-            camera_poses: &self.fixed_poses,
-            points: &self.fixed_points,
-            intrinsics: &self.fixed_intrinsics,
-            intrinsic_dimensions: &self.intrinsic_dimensions,
-        }
+            .with_fixed_lenses(&self.fixed_lenses)
     }
 }
 
@@ -214,43 +149,63 @@ impl PreparedSelfCalibratingProblem {
 /// is not constrained by its observations and keeps its input intrinsics.
 const MAX_INTRINSIC_CORNER_DISPLACEMENT_STD: f64 = 0.01;
 
-pub(super) fn solve_self_calibrating(
-    problem: &BundleProblem,
-    config: &SolveConfig,
-) -> Result<Solution, SolveError> {
-    let mut prepared = PreparedSelfCalibratingProblem::try_new(problem)?;
+/// Solve `problem`, holding the groups that the first pass leaves uncertain or invalid. The veto
+/// flag is the last pass's, whose state the solution returns.
+pub(super) fn solve_self_calibrating(problem: &BundleProblem, config: &SolveConfig) -> Solved {
+    let mut lowered = Lowered::try_self_calibrating(problem)?;
     let initial = (
-        prepared.poses.clone(),
-        prepared.points.clone(),
-        prepared.intrinsics.clone(),
+        lowered.poses.clone(),
+        lowered.points.clone(),
+        lowered.intrinsics.clone(),
     );
     let options = solver_options(problem, config)?;
-    let (report, mut workspace) = refine_self_calibrating(&mut prepared, config, options)?;
-    let mut unconstrained = unconstrained_intrinsics(problem, &prepared, &mut workspace, options);
+    let (report, mut workspace) = refine_self_calibrating(&mut lowered, config, options)?;
+    let mut unconstrained = unconstrained_intrinsics(problem, &lowered, &mut workspace, options);
     // A refined camera must still unproject its whole image, waived or certified: a group that ran
     // away from it is held like an uncertain one, rather than failing the whole solve.
-    // Holding a group re-solves the others, which gives no guarantee: a group that runs away in
-    // that solve fails it as before.
     unconstrained.extend(invalid_refined_groups(
         problem,
-        &prepared.intrinsics,
-        &prepared.fixed_intrinsics,
+        &lowered.intrinsics,
+        &lowered.fixed_intrinsics,
     ));
     unconstrained.sort_unstable();
     unconstrained.dedup();
     if unconstrained.is_empty() {
-        return raise_self_calibrating_solution(problem, prepared, &report, Vec::new());
+        let rejected_candidate = report.step_rejections.candidate > 0;
+        return raise(problem, &lowered, &report, None, None, Vec::new())
+            .map(|solution| (solution, rejected_candidate));
     }
     // Re-solve from the input state so the held groups' poses and points do not keep what the
     // first solve's drift along the weak direction absorbed. Fixing parameters only shrinks the
-    // other groups' marginals, so they stay constrained.
+    // other groups' marginals, so they stay constrained. Another group can still run away in that
+    // solve; it is held in turn, so every pass holds one more group and the passes end. The report
+    // counts the work of every pass.
     drop(workspace);
-    (prepared.poses, prepared.points, prepared.intrinsics) = initial;
-    for &group in &unconstrained {
-        prepared.fixed_intrinsics[group] = true;
+    let mut earlier = solve_report(&report, None, problem.gauge())?;
+    loop {
+        (lowered.poses, lowered.points, lowered.intrinsics) = initial.clone();
+        for &group in &unconstrained {
+            lowered.fixed_intrinsics[group] = true;
+        }
+        let (report, _) = refine_self_calibrating(&mut lowered, config, options)?;
+        let invalid =
+            invalid_refined_groups(problem, &lowered.intrinsics, &lowered.fixed_intrinsics);
+        if invalid.is_empty() {
+            let rejected_candidate = report.step_rejections.candidate > 0;
+            return raise(
+                problem,
+                &lowered,
+                &report,
+                None,
+                Some(&earlier),
+                unconstrained,
+            )
+            .map(|solution| (solution, rejected_candidate));
+        }
+        earlier = solve_report(&report, None, problem.gauge())?.continued_from(&earlier);
+        unconstrained.extend(invalid);
+        unconstrained.sort_unstable();
     }
-    let (report, _) = refine_self_calibrating(&mut prepared, config, options)?;
-    raise_self_calibrating_solution(problem, prepared, &report, unconstrained)
 }
 
 /// Free groups whose `refined` focal and distortion do not give a camera that unprojects every
@@ -288,32 +243,32 @@ thread_local! {
 /// when every free group is waived nothing is computed.
 fn unconstrained_intrinsics(
     problem: &BundleProblem,
-    prepared: &PreparedSelfCalibratingProblem,
+    lowered: &Lowered,
     workspace: &mut SparseWorkspace,
     options: Options,
 ) -> Vec<usize> {
     let requires_certificate = |group: usize| {
-        !prepared.fixed_intrinsics[group]
+        !lowered.fixed_intrinsics[group]
             && match problem.intrinsics()[group].certification() {
                 crate::IntrinsicCertification::Required => true,
                 crate::IntrinsicCertification::Waived => false,
             }
     };
-    let selected: Vec<bool> = (0..prepared.intrinsics.len())
+    let selected: Vec<bool> = (0..lowered.intrinsics.len())
         .map(requires_certificate)
         .collect();
     if !selected.contains(&true) {
         return Vec::new();
     }
     let marginals = intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
-        &prepared.poses,
-        &prepared.points,
-        &prepared.intrinsics,
+        &lowered.poses,
+        &lowered.points,
+        &lowered.intrinsics,
         &selected,
-        &prepared.camera_to_intrinsic,
-        prepared.measurements(),
-        prepared.gauge,
-        prepared.fixed(),
+        &lowered.camera_to_intrinsic,
+        lowered.measurements(),
+        lowered.gauge,
+        lowered.fixed(),
         workspace,
         options.loss,
         crate::numerics::refine::NoiseModel::Unit,
@@ -325,7 +280,7 @@ fn unconstrained_intrinsics(
         marginals
     };
     let Ok(marginals) = marginals else {
-        return (0..prepared.intrinsics.len())
+        return (0..lowered.intrinsics.len())
             .filter(|&group| requires_certificate(group))
             .collect();
     };
@@ -335,7 +290,7 @@ fn unconstrained_intrinsics(
             let data = problem.intrinsics()[marginal.group].intrinsics();
             let (width, height) = data.dimensions();
             let principal = data.camera().principal_point();
-            let focal = prepared.intrinsics[marginal.group].focal;
+            let focal = lowered.intrinsics[marginal.group].focal;
             let radius_squared = (principal.x.max(f64::from(width) - principal.x) / focal).powi(2)
                 + (principal.y.max(f64::from(height) - principal.y) / focal).powi(2);
             let scales = [1.0, radius_squared, radius_squared * radius_squared];
@@ -350,26 +305,43 @@ fn unconstrained_intrinsics(
         .collect()
 }
 
+/// The kernel report of one pass of the self-calibrating solve of `problem`: from the input
+/// state, with the `held` groups fixed.
+#[cfg(test)]
+pub(super) fn pass_report(problem: &BundleProblem, held: &[usize]) -> SparseBundleAdjustmentReport {
+    let config = SolveConfig::default();
+    let options = solver_options(problem, &config).expect("the test problem has valid options");
+    let mut lowered =
+        Lowered::try_self_calibrating(problem).expect("the test problem is supported");
+    for &group in held {
+        lowered.fixed_intrinsics[group] = true;
+    }
+    refine_self_calibrating(&mut lowered, &config, options)
+        .expect("the test problem solves")
+        .0
+}
+
 fn refine_self_calibrating(
-    prepared: &mut PreparedSelfCalibratingProblem,
+    lowered: &mut Lowered,
     config: &SolveConfig,
     options: Options,
 ) -> Result<(SparseBundleAdjustmentReport, SparseWorkspace), SolveError> {
     // Field borrows, not the helper methods: the solve mutates poses, points, and intrinsics.
     let measurements =
-        SelfCalibratingMeasurements::new(&prepared.observations, &prepared.point_offsets);
+        SelfCalibratingMeasurements::new(&lowered.observations, &lowered.point_offsets)
+            .with_fixed_lenses(&lowered.fixed_lenses);
     let fixed = FixedVariableBlocks {
-        camera_poses: &prepared.fixed_poses,
-        points: &prepared.fixed_points,
-        intrinsics: &prepared.fixed_intrinsics,
-        intrinsic_dimensions: &prepared.intrinsic_dimensions,
+        camera_poses: &lowered.fixed_poses,
+        points: &lowered.fixed_points,
+        intrinsics: &lowered.fixed_intrinsics,
+        intrinsic_dimensions: &lowered.intrinsic_dimensions,
     };
     let topology = SparseTopology::grouped(
-        prepared.poses.len(),
-        prepared.intrinsics.len(),
-        &prepared.camera_to_intrinsic,
+        lowered.poses.len(),
+        lowered.intrinsics.len(),
+        &lowered.camera_to_intrinsic,
         measurements,
-        prepared.gauge,
+        lowered.gauge,
     )
     .with_fixed_blocks(fixed);
     // Under Auto a self-calibrating solve keeps the default PCG tolerance, not the calibrated 1e-1.
@@ -394,12 +366,12 @@ fn refine_self_calibrating(
         config,
     )?;
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
-        &mut prepared.poses,
-        &mut prepared.points,
-        &mut prepared.intrinsics,
-        &prepared.camera_to_intrinsic,
+        &mut lowered.poses,
+        &mut lowered.points,
+        &mut lowered.intrinsics,
+        &lowered.camera_to_intrinsic,
         measurements,
-        prepared.gauge,
+        lowered.gauge,
         fixed,
         BundleAdjustmentPriors::NONE,
         &mut workspace,
@@ -408,69 +380,6 @@ fn refine_self_calibrating(
     )
     .map_err(map_native_error)?;
     Ok((report, workspace))
-}
-
-fn raise_self_calibrating_solution(
-    problem: &BundleProblem,
-    prepared: PreparedSelfCalibratingProblem,
-    report: &SparseBundleAdjustmentReport,
-    unconstrained_intrinsics: Vec<usize>,
-) -> Result<Solution, SolveError> {
-    let mut poses = problem
-        .poses()
-        .iter()
-        .map(|camera| camera.pose().clone())
-        .collect::<Vec<_>>();
-    for (native, &source) in prepared
-        .poses
-        .iter()
-        .copied()
-        .zip(&prepared.camera_source_order)
-    {
-        if !problem.poses()[source].variables().is_fixed() {
-            poses[source] = prepared.rebase.pose_from_native(native)?;
-        }
-    }
-    let points = prepared
-        .points
-        .into_iter()
-        .enumerate()
-        .map(|(index, point)| {
-            if problem.points()[index].is_fixed() {
-                Ok(*problem.points()[index].position())
-            } else {
-                prepared.rebase.point_from_native(point)
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let intrinsics = problem
-        .intrinsics()
-        .iter()
-        .zip(prepared.intrinsics)
-        .zip(&prepared.fixed_intrinsics)
-        .map(|((input, radial), &fixed)| {
-            if fixed {
-                return Ok(input.intrinsics().clone());
-            }
-            let (width, height) = input.intrinsics().dimensions();
-            CameraIntrinsics::try_new(
-                with_radial_parameters(input.intrinsics().camera(), radial)
-                    .map_err(|error| SolveError::Numerical(error.to_string()))?,
-                width,
-                height,
-            )
-            .map_err(|error| SolveError::Numerical(error.to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Solution::try_new(
-        problem,
-        poses,
-        intrinsics,
-        points,
-        solve_report(report, None, problem.gauge())?
-            .with_unconstrained_intrinsics(unconstrained_intrinsics),
-    )
-    .map_err(super::reporting::map_solution_error)
 }
 
 /// Free leading `(log focal, k1, k2)` parameters of a refined intrinsic block: exactly the
@@ -488,12 +397,45 @@ fn free_radial_dimension(camera: &Camera, radial: bool) -> usize {
     }
 }
 
+/// The radial camera a perspective `camera` self-calibrates; [`with_radial_parameters`] writes one
+/// back.
+fn radial_camera(camera: &Camera) -> Result<RadialCamera, SolveError> {
+    let (focal_x, focal_y, k1, k2, k3, p1, p2) = match camera {
+        Camera::Pinhole(camera) => (camera.focal_x(), camera.focal_y(), 0.0, 0.0, 0.0, 0.0, 0.0),
+        Camera::BrownConrady(camera) => {
+            let radial = camera.radial_distortion();
+            let tangential = camera.tangential_distortion();
+            (
+                camera.focal_x(),
+                camera.focal_y(),
+                radial.k1(),
+                radial.k2(),
+                radial.k3(),
+                tangential.p1(),
+                tangential.p2(),
+            )
+        }
+        Camera::Fisheye(_) | Camera::Spherical(_) => {
+            return Err(SolveError::Unsupported(
+                "self-calibration refines perspective cameras only".to_owned(),
+            ));
+        }
+    };
+    if focal_x != focal_y || k3 != 0.0 || p1 != 0.0 || p2 != 0.0 {
+        return Err(SolveError::Unsupported(
+            "self-calibration requires isotropic focal length, k1+k2 radial distortion, and no tangential distortion"
+                .to_owned(),
+        ));
+    }
+    Ok(RadialCamera::new(focal_x, k1, k2))
+}
+
 /// Write refined radial parameters back into the input camera model, keeping its declared
 /// distortion variant, principal point, and any parameters held fixed.
-fn with_radial_parameters(
+pub(super) fn with_radial_parameters(
     camera: &Camera,
     radial: RadialCamera,
-) -> Result<Camera, openmvg_core::camera::CameraError> {
+) -> Result<Camera, CameraError> {
     let principal = camera.principal_point();
     match camera {
         Camera::BrownConrady(camera) => {
@@ -516,35 +458,4 @@ fn with_radial_parameters(
         }
         _ => Camera::try_pinhole(radial.focal, radial.focal, principal.x, principal.y),
     }
-}
-
-fn radial_camera(camera: &Camera) -> Result<RadialCamera, SolveError> {
-    let (focal_x, focal_y, k1, k2, k3, p1, p2) = match camera {
-        Camera::Pinhole(camera) => (camera.focal_x(), camera.focal_y(), 0.0, 0.0, 0.0, 0.0, 0.0),
-        Camera::BrownConrady(camera) => {
-            let radial = camera.radial_distortion();
-            let tangential = camera.tangential_distortion();
-            (
-                camera.focal_x(),
-                camera.focal_y(),
-                radial.k1(),
-                radial.k2(),
-                radial.k3(),
-                tangential.p1(),
-                tangential.p2(),
-            )
-        }
-        Camera::Fisheye(_) | Camera::Spherical(_) => {
-            return Err(SolveError::Unsupported(
-                "self-calibration supports perspective cameras only".to_owned(),
-            ));
-        }
-    };
-    if focal_x != focal_y || k3 != 0.0 || p1 != 0.0 || p2 != 0.0 {
-        return Err(SolveError::Unsupported(
-            "self-calibration requires isotropic focal length, k1+k2 radial distortion, and no tangential distortion"
-                .to_owned(),
-        ));
-    }
-    Ok(RadialCamera::new(focal_x, k1, k2))
 }
