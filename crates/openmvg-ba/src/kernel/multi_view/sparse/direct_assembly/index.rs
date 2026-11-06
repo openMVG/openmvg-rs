@@ -3,16 +3,21 @@
 
 //! Direct-Schur topology validation and compact incidence-index construction.
 
+use super::super::retained::{BlockRun, BlockRuns};
 use super::*;
 impl DirectSchurAssemblyWorkspace {
-    /// Build the compact calibrated-camera index and deterministic work ranges.
+    /// Build the block index of each point's cross rows, which follow `runs`, and the
+    /// deterministic work ranges, the point shards balanced on `point_work_offsets`.
+    ///
+    /// `base_block_edges` lists the pose-to-intrinsic edges every camera adds, observed or not.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         threads: usize,
-        point_offsets: &[usize],
-        observation_cameras: &[u32],
-        camera_dimensions: &[usize],
+        point_work_offsets: &[usize],
         point_cross_offsets: &[usize],
+        runs: BlockRuns<'_>,
+        block_dimensions: &[usize],
+        base_block_edges: &[(usize, usize)],
         reduced_dimension: usize,
         reduced_value_count: usize,
         scatter: &SparseScatter,
@@ -20,22 +25,24 @@ impl DirectSchurAssemblyWorkspace {
         if threads == 0 {
             return Err(SparseBundleAdjustmentError::DirectSchurThreadsMustBePositive);
         }
-        let point_count = point_offsets.len().saturating_sub(1);
-        if point_offsets.len() != point_cross_offsets.len()
-            || point_offsets.last().copied().unwrap_or(0) != observation_cameras.len()
-            || camera_dimensions.len() != scatter.block_count()
-            || reduced_dimension != camera_dimensions.iter().copied().sum::<usize>()
+        let point_count = point_cross_offsets.len().saturating_sub(1);
+        if point_work_offsets.len() != point_count + 1
+            || point_work_offsets.first().copied() != Some(0)
+            || point_work_offsets
+                .windows(2)
+                .any(|range| range[0] > range[1])
+            || point_cross_offsets.first().copied() != Some(0)
+            || block_dimensions.len() != scatter.block_count()
+            || reduced_dimension != block_dimensions.iter().copied().sum::<usize>()
         {
             return Err(SparseBundleAdjustmentError::TopologyMismatch);
         }
 
-        let block_count = camera_dimensions.len();
         let mut point_block_offsets = Vec::with_capacity(point_count + 1);
         let mut point_blocks = Vec::new();
         let mut active_blocks = Vec::new();
-        let mut block_marks = vec![false; block_count];
+        let mut block_marks = vec![false; block_dimensions.len()];
         point_block_offsets.push(0);
-
         for point in 0..point_count {
             active_blocks.clear();
             let cross_start = point_cross_offsets[point];
@@ -44,31 +51,36 @@ impl DirectSchurAssemblyWorkspace {
                 point_block_offsets.push(point_blocks.len());
                 continue;
             }
-
             let mut cross_offset = cross_start;
-            for &camera in &observation_cameras[point_offsets[point]..point_offsets[point + 1]] {
-                let camera = usize::try_from(camera)
-                    .map_err(|_| SparseBundleAdjustmentError::TopologyMismatch)?;
-                let Some(&dimension) = camera_dimensions.get(camera) else {
-                    return Err(SparseBundleAdjustmentError::TopologyMismatch);
-                };
-                if dimension > 0 {
-                    if block_marks[camera] {
-                        return Err(SparseBundleAdjustmentError::TopologyMismatch);
+            let mut error = None;
+            runs.for_each(
+                point,
+                |BlockRun {
+                     block, dimension, ..
+                 }| {
+                    if error.is_some() {
+                        return;
                     }
-                    block_marks[camera] = true;
+                    if block_marks.get(block) != Some(&false) {
+                        error = Some(SparseBundleAdjustmentError::TopologyMismatch);
+                        return;
+                    }
+                    let (Ok(block_index), Ok(offset)) =
+                        (u32::try_from(block), u32::try_from(cross_offset))
+                    else {
+                        error = Some(SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow);
+                        return;
+                    };
+                    block_marks[block] = true;
                     active_blocks.push(PointBlockRef {
-                        block: u32::try_from(camera).map_err(|_| {
-                            SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow
-                        })?,
-                        cross_offset: u32::try_from(cross_offset).map_err(|_| {
-                            SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow
-                        })?,
+                        block: block_index,
+                        cross_offset: offset,
                     });
-                }
-                cross_offset = cross_offset
-                    .checked_add(dimension)
-                    .ok_or(SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow)?;
+                    cross_offset += dimension;
+                },
+            );
+            if let Some(error) = error {
+                return Err(error);
             }
             if cross_offset != cross_end {
                 return Err(SparseBundleAdjustmentError::TopologyMismatch);
@@ -84,107 +96,7 @@ impl DirectSchurAssemblyWorkspace {
 
         Self::try_new_from_point_blocks(
             threads,
-            point_offsets,
-            camera_dimensions,
-            point_cross_offsets,
-            point_block_offsets,
-            point_blocks,
-            Vec::new(),
-            reduced_dimension,
-            reduced_value_count,
-            scatter,
-        )
-    }
-}
-impl DirectSchurAssemblyWorkspace {
-    /// Build an index from each point's unique active scalar parameters.
-    ///
-    /// The parameter list must contain complete reduced blocks in local order.
-    /// This is the representation produced by grouped radial self-calibration,
-    /// where shared intrinsic blocks are deduplicated per point.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::kernel::multi_view::sparse) fn try_new_indexed(
-        threads: usize,
-        point_offsets: &[usize],
-        point_cross_offsets: &[usize],
-        point_parameters: &[u32],
-        block_dimensions: &[usize],
-        base_block_edges: &[(usize, usize)],
-        reduced_dimension: usize,
-        reduced_value_count: usize,
-        scatter: &SparseScatter,
-    ) -> Result<Self, SparseBundleAdjustmentError> {
-        if threads == 0 {
-            return Err(SparseBundleAdjustmentError::DirectSchurThreadsMustBePositive);
-        }
-        let point_count = point_cross_offsets.len().saturating_sub(1);
-        if point_offsets.len() != point_count + 1
-            || point_offsets.first().copied() != Some(0)
-            || point_offsets.windows(2).any(|range| range[0] > range[1])
-            || point_cross_offsets.first().copied() != Some(0)
-            || point_cross_offsets.last().copied() != Some(point_parameters.len())
-            || block_dimensions.len() != scatter.block_count()
-            || reduced_dimension != block_dimensions.iter().copied().sum::<usize>()
-        {
-            return Err(SparseBundleAdjustmentError::TopologyMismatch);
-        }
-
-        let mut point_block_offsets = Vec::with_capacity(point_count + 1);
-        let mut point_blocks = Vec::new();
-        let mut active_blocks = Vec::new();
-        let mut block_marks = vec![false; block_dimensions.len()];
-        point_block_offsets.push(0);
-        for point in 0..point_count {
-            active_blocks.clear();
-            let mut cross_offset = point_cross_offsets[point];
-            let cross_end = point_cross_offsets[point + 1];
-            while cross_offset < cross_end {
-                let parameter = usize::try_from(point_parameters[cross_offset])
-                    .map_err(|_| SparseBundleAdjustmentError::TopologyMismatch)?;
-                let Some((block, local)) = scatter.parameter_location(parameter) else {
-                    return Err(SparseBundleAdjustmentError::TopologyMismatch);
-                };
-                let Some(&dimension) = block_dimensions.get(block) else {
-                    return Err(SparseBundleAdjustmentError::TopologyMismatch);
-                };
-                if dimension == 0
-                    || local != 0
-                    || block_marks[block]
-                    || cross_offset.saturating_add(dimension) > cross_end
-                {
-                    return Err(SparseBundleAdjustmentError::TopologyMismatch);
-                }
-                for block_local in 0..dimension {
-                    let parameter = usize::try_from(point_parameters[cross_offset + block_local])
-                        .map_err(|_| SparseBundleAdjustmentError::TopologyMismatch)?;
-                    if scatter.parameter_location(parameter) != Some((block, block_local)) {
-                        return Err(SparseBundleAdjustmentError::TopologyMismatch);
-                    }
-                }
-                block_marks[block] = true;
-                active_blocks.push(PointBlockRef {
-                    block: u32::try_from(block).map_err(|_| {
-                        SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow
-                    })?,
-                    cross_offset: u32::try_from(cross_offset).map_err(|_| {
-                        SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow
-                    })?,
-                });
-                cross_offset = cross_offset
-                    .checked_add(dimension)
-                    .ok_or(SparseBundleAdjustmentError::DirectSchurIndexCapacityOverflow)?;
-            }
-            active_blocks.sort_unstable_by_key(|reference| reference.block);
-            point_blocks.extend_from_slice(&active_blocks);
-            for reference in &active_blocks {
-                block_marks[reference.block as usize] = false;
-            }
-            point_block_offsets.push(point_blocks.len());
-        }
-
-        Self::try_new_from_point_blocks(
-            threads,
-            point_offsets,
+            point_work_offsets,
             block_dimensions,
             point_cross_offsets,
             point_block_offsets,
@@ -372,7 +284,7 @@ impl DirectSchurAssemblyWorkspace {
             })
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(feature = "parallel")]
-        let pool = try_build_direct_schur_pool(threads)?;
+        let pool = std::sync::Arc::new(try_build_direct_schur_pool(threads)?);
 
         Ok(Self {
             block_point_offsets,

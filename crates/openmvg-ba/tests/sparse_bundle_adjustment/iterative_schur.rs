@@ -4,6 +4,7 @@
 //! Retained and recomputed Schur-PCG solves and their policies.
 
 use super::*;
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 
 #[test]
 fn calibrated_iterative_schur_supports_fixed_blocks_and_priors() {
@@ -36,11 +37,8 @@ fn calibrated_iterative_schur_supports_fixed_blocks_and_priors() {
     let iterative_options = IterativeSchurOptions::new()
         .with_relative_tolerance(1e-10)
         .with_exact_camera_rank_diagnostics(false);
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks(
-        4,
-        measurements,
-        gauge,
-        fixed,
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge).with_fixed_blocks(fixed),
         SparseWorkspaceOptions::iterative_schur(iterative_options),
     )
     .unwrap();
@@ -88,13 +86,16 @@ fn cached_and_recomputed_point_back_substitution_agree() {
     let mut cached_points = initial_points.clone();
     let mut recomputed_poses = initial_poses;
     let mut recomputed_points = initial_points;
-    let mut cached = SparseBundleAdjustmentWorkspace::try_new(4, measurements, gauge)
-        .expect("fixture topology is valid");
-    let mut recomputed = SparseBundleAdjustmentWorkspace::try_new_with_point_back_substitution(
-        4,
-        measurements,
-        gauge,
-        SparsePointBackSubstitution::Recompute,
+    let mut cached = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("fixture topology is valid");
+    let mut recomputed = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::direct_with_point_back_substitution(
+            SparsePointBackSubstitution::Recompute,
+        ),
     )
     .expect("fixture topology is valid");
     let cached_report = refine_ba_multi_view_sparse(
@@ -186,18 +187,16 @@ fn opt_in_f32_retained_cross_cache_preserves_the_bounded_solve() {
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let options = IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false);
-    let mut f64_workspace = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        options,
+    let mut f64_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(options),
     )
     .unwrap();
-    let mut f32_workspace = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        options.with_cross_precision(RetainedCrossPrecision::F32),
+    let mut f32_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            options.with_cross_precision(RetainedCrossPrecision::F32),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -276,24 +275,20 @@ fn recomputed_schur_rows_match_retained_pcg_without_a_cross_cache() {
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let common = IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false);
-    let mut retained = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        common,
+    let mut retained = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(common),
     )
     .unwrap();
-    let mut recomputed = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        common.with_matvec(RetainedSchurMatvec::Recomputed),
+    let mut recomputed = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            common.with_matvec(RetainedSchurMatvec::Recomputed),
+        ),
     )
     .unwrap();
-    let mut parallel = SparseBundleAdjustmentWorkspace::try_new_with_options(
-        4,
-        measurements,
-        gauge,
+    let mut parallel = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
         SparseWorkspaceOptions::low_memory(2),
     )
     .unwrap();
@@ -419,14 +414,14 @@ fn recomputed_schur_rows_match_retained_pcg_without_a_cross_cache() {
     );
 
     let (mut fallback_poses, mut fallback_points) = perturbed(&truth_poses, &truth_points);
-    let mut fallback = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        IterativeSchurOptions::new()
-            .with_matvec(RetainedSchurMatvec::Recomputed)
-            .with_maximum_iterations(1)
-            .with_exact_camera_rank_diagnostics(false),
+    let mut fallback = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::Recomputed)
+                .with_maximum_iterations(1)
+                .with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .unwrap();
     assert_eq!(fallback.direct_numeric_bytes(), 0);
@@ -478,13 +473,14 @@ fn iterative_schur_is_explicit_opt_in_and_converges_without_required_fallback() 
     let mut direct_points = initial_points.clone();
     let mut power_poses = initial_poses;
     let mut power_points = initial_points;
-    let mut direct = SparseBundleAdjustmentWorkspace::try_new(4, measurements, gauge)
-        .expect("fixture topology is valid");
-    let mut power = SparseBundleAdjustmentWorkspace::try_new_with_camera_solver(
-        4,
-        measurements,
-        gauge,
-        SparseCameraSolver::IterativeSchur,
+    let mut direct = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("fixture topology is valid");
+    let mut power = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
     )
     .expect("fixture topology is valid");
     assert_eq!(power.direct_numeric_bytes(), 0);
@@ -537,11 +533,9 @@ fn iterative_schur_is_explicit_opt_in_and_converges_without_required_fallback() 
         SparseCameraRankAssessment::FullRank
     );
     let (mut free_poses, mut free_points) = perturbed(&truth_poses, &truth_points);
-    let mut free = SparseBundleAdjustmentWorkspace::try_new_with_camera_solver(
-        4,
-        measurements,
-        ScaleGauge::Free,
-        SparseCameraSolver::IterativeSchur,
+    let mut free = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
     )
     .expect("retained Schur supports the damped free-scale system");
     let free_report = refine_ba_multi_view_sparse(
@@ -587,42 +581,41 @@ fn retained_schur_matvec_policy_is_explicit_and_auto_is_conservative() {
             ..
         } if f64::from_bits(iterative_relative_tolerance_bits) == automatic_tolerance
     ));
-    let mut fused = SparseBundleAdjustmentWorkspace::try_new_with_camera_solver(
-        4,
-        measurements,
-        gauge,
-        SparseCameraSolver::IterativeSchur,
+    let mut fused = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
     )
     .expect("fused iterative Schur topology is valid");
-    let mut point_major = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_matvec(
-        4,
-        measurements,
-        gauge,
-        RetainedSchurMatvec::PointMajorParallel { threads: 2 },
+    let mut point_major = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 }),
+        ),
     )
     .expect("parallel point-major iterative Schur topology is valid");
-    let automatic = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_matvec(
-        4,
-        measurements,
-        gauge,
-        RetainedSchurMatvec::Auto,
+    let automatic = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new().with_matvec(RetainedSchurMatvec::Auto),
+        ),
     )
     .expect("automatic iterative Schur topology is valid");
-    let tuned = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        IterativeSchurOptions::new()
-            .with_maximum_iterations(321)
-            .with_relative_tolerance(1e-4)
-            .with_matvec(RetainedSchurMatvec::Fused),
+    let tuned = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_maximum_iterations(321)
+                .with_relative_tolerance(1e-4)
+                .with_matvec(RetainedSchurMatvec::Fused),
+        ),
     )
     .expect("explicit iterative Schur options are valid");
-    let mut retained_only = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        4,
-        measurements,
-        gauge,
-        IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+    let mut retained_only = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("retained-only iterative Schur options are valid");
 
@@ -663,38 +656,37 @@ fn retained_schur_matvec_policy_is_explicit_and_auto_is_conservative() {
     assert!(lazy_pattern_bytes < fused.direct_pattern_bytes());
     assert!(retained_only.reduced_nonzero_count() > 0);
     assert!(matches!(
-        SparseBundleAdjustmentWorkspace::try_new_with_options(
-            4,
-            measurements,
-            gauge,
-            SparseWorkspaceOptions::low_memory(0),
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(4, measurements, gauge),
+            SparseWorkspaceOptions::low_memory(0)
         ),
         Err(SparseBundleAdjustmentError::RetainedSchurThreadsMustBePositive)
     ));
     assert!(matches!(
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_matvec(
-            4,
-            measurements,
-            gauge,
-            RetainedSchurMatvec::PointMajorParallel { threads: 0 },
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(4, measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new()
+                    .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 0 })
+            )
         ),
         Err(SparseBundleAdjustmentError::RetainedSchurThreadsMustBePositive)
     ));
     assert!(matches!(
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            4,
-            measurements,
-            gauge,
-            IterativeSchurOptions::new().with_maximum_iterations(0),
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(4, measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new().with_maximum_iterations(0)
+            )
         ),
         Err(SparseBundleAdjustmentError::IterativeSchurIterationsMustBePositive)
     ));
     assert!(matches!(
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            4,
-            measurements,
-            gauge,
-            IterativeSchurOptions::new().with_relative_tolerance(f64::NAN),
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(4, measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new().with_relative_tolerance(f64::NAN)
+            )
         ),
         Err(SparseBundleAdjustmentError::IterativeSchurToleranceInvalid)
     ));
@@ -766,13 +758,13 @@ fn iterative_schur_confirms_cost_convergence_without_direct_fallback() {
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let (mut poses, mut points) = perturbed(&truth_poses, &truth_points);
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        poses.len(),
-        measurements,
-        gauge,
-        IterativeSchurOptions::new()
-            .with_relative_tolerance(0.5)
-            .with_exact_camera_rank_diagnostics(false),
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_relative_tolerance(0.5)
+                .with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("the retained convergence fixture is valid");
     let options = Options::l2(4).with_convergence(ConvergenceCriteria::new(1e-30, 1e-30, 1.0));

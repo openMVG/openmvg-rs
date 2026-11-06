@@ -66,6 +66,7 @@ pub(super) fn problem_with_capacity(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn problem_with_capacity_and_fixed(
     poses: &[RelativePose],
@@ -151,17 +152,6 @@ fn camera_problem_with_fixed(
                 return Err(MultiViewBundleAdjustmentError::InvalidGaugeBaseline { camera });
             }
         }
-        ScaleGauge::FixedTranslationComponent { camera, component } => {
-            let value = poses[camera].translation[component.index()];
-            if !(value.is_finite() && value.abs() > 64.0 * f64::EPSILON) {
-                return Err(
-                    MultiViewBundleAdjustmentError::InvalidGaugeTranslationComponent {
-                        camera,
-                        component,
-                    },
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -203,6 +193,7 @@ fn validate_poses(poses: &[RelativePose]) -> Result<(), MultiViewBundleAdjustmen
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn topology(
     camera_count: usize,
     point_count: usize,
@@ -239,8 +230,7 @@ pub(super) fn topology_with_fixed_points(
     }
     match gauge {
         ScaleGauge::Free => {}
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => {
+        ScaleGauge::FixedBaseline { camera } => {
             if camera == 0 || camera >= camera_count {
                 return Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera });
             }
@@ -407,8 +397,7 @@ pub(super) fn fixed_topology(
     }
     let gauge_camera = match gauge {
         ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => Some(camera),
+        ScaleGauge::FixedBaseline { camera } => Some(camera),
     };
     if let Some(camera) = gauge_camera
         && is_fixed(fixed.camera_poses, camera)

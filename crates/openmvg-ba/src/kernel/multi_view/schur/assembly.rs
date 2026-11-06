@@ -10,7 +10,7 @@ use super::{MAX_CAMERA_BLOCK_DIMENSION, POINT_DIMENSION, dot3};
 use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::CameraPoseVariables;
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 use crate::kernel::multi_view::PointPrior;
 #[cfg(any(test, feature = "unstable-internals"))]
 use crate::kernel::multi_view::dense::DenseBundleAdjustmentWorkspace;
@@ -248,7 +248,7 @@ impl PointCrossCacheMut<'_> {
         }
     }
 
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn split_at_mut(self, middle: usize) -> (Self, Self) {
         match self {
             Self::F64(values) => {
@@ -315,7 +315,7 @@ impl Assembly {
         ))
     }
 
-    #[cfg(all(feature = "parallel", feature = "faer"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) const fn empty() -> Self {
         Self {
             valid: true,
@@ -329,6 +329,22 @@ impl Assembly {
             maximum_reduced_diagonal: 0.0,
             damping_floor_clamp_count: 0,
         }
+    }
+
+    /// Add the point terms of `shard`, the assembly of the next point shard, to this one.
+    ///
+    /// Shards merge in point order, whatever the thread count, so the sums are thread-identical.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) fn merge(&mut self, shard: Self) {
+        self.valid &= shard.valid;
+        self.weak_point_count += shard.weak_point_count;
+        self.minimum_point_rcond = self.minimum_point_rcond.min(shard.minimum_point_rcond);
+        self.scaled_gradient_inf_norm = self
+            .scaled_gradient_inf_norm
+            .max(shard.scaled_gradient_inf_norm);
+        self.point_model_reduction += shard.point_model_reduction;
+        self.cost += shard.cost;
+        self.squared_residual += shard.squared_residual;
     }
 
     #[cfg(feature = "faer")]
@@ -435,7 +451,7 @@ pub(in crate::kernel::multi_view) fn assemble_problem(
 /// model indexing. Damping of the reduced camera diagonal and final finite
 /// checks are deferred until the ordered worker reduction.
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulator>(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -486,7 +502,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulat
 
 /// Translation-only specialization of [`assemble_retained_range`].
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
     H: HessianAccumulator,
 >(
@@ -538,7 +554,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumulator>(
     model: ObservationModel<'_>,
     poses: &[RelativePose],

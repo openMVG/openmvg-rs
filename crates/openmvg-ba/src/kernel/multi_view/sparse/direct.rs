@@ -230,7 +230,7 @@ impl SparseHessian<'_> {
     }
 }
 
-/// `step' S step` for the assembled reduced system `S`; not finite before the direct pattern
+/// Return `stepᵀ S step` for the assembled reduced system `S`, or NaN before the direct pattern
 /// is built.
 pub(super) fn hessian_quadratic_form(workspace: &SparseWorkspaceCore, step: &[f64]) -> f64 {
     let Some(cholesky) = workspace.cholesky.as_ref() else {
@@ -270,10 +270,10 @@ pub(super) fn solve_factored_camera_system(workspace: &mut SparseWorkspaceCore) 
     solve_factored_right_hand_side(workspace)
 }
 
-/// Solve the already-factorized camera system for `workspace.step` in place.
+/// Solve the factored camera system for `workspace.step` in place.
 ///
-/// This is shared by the ordinary Newton right-hand side and opt-in selected
-/// covariance queries. It performs no symbolic analysis or allocation.
+/// The Newton step and the covariance queries share it; it does no symbolic analysis and no
+/// allocation.
 pub(super) fn solve_factored_right_hand_side(workspace: &mut SparseWorkspaceCore) -> bool {
     workspace
         .cholesky

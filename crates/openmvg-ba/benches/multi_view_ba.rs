@@ -30,6 +30,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use openmvg_ba::kernel::multi_view::sparse::{IterativeSchurOptions, SparseTopology};
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge,
@@ -37,8 +38,8 @@ use openmvg_ba::kernel::{
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::{
     multi_view::sparse::DirectSchurAssembly, multi_view::sparse::RetainedSchurMatvec,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace, multi_view::sparse::SparseCameraSolver,
-    multi_view::sparse::SparsePointBackSubstitution, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::SparseCameraSolver, multi_view::sparse::SparsePointBackSubstitution,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{NoiseModel, Options};
@@ -173,10 +174,8 @@ fn benchmark_sparse(
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let retained_matvec = selected_matvec();
     let mut workspace = match camera_solver {
-        SparseCameraSolver::DirectLlt => SparseBundleAdjustmentWorkspace::try_new_with_options(
-            camera_count,
-            measurements,
-            gauge,
+        SparseCameraSolver::DirectLlt => SparseWorkspace::try_new(
+            SparseTopology::calibrated(camera_count, measurements, gauge),
             SparseWorkspaceOptions::direct_with_assembly(
                 point_back_substitution,
                 if point_back_substitution == SparsePointBackSubstitution::Cached {
@@ -186,14 +185,12 @@ fn benchmark_sparse(
                 },
             ),
         ),
-        SparseCameraSolver::IterativeSchur => {
-            SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_matvec(
-                camera_count,
-                measurements,
-                gauge,
-                retained_matvec,
-            )
-        }
+        SparseCameraSolver::IterativeSchur => SparseWorkspace::try_new(
+            SparseTopology::calibrated(camera_count, measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new().with_matvec(retained_matvec),
+            ),
+        ),
     }
     .expect("benchmark topology must be valid");
     let mut poses = fixture.initial_poses.clone();

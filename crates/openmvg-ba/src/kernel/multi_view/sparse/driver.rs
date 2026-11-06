@@ -1,0 +1,579 @@
+// SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The Levenberg-Marquardt driver of sparse multi-view bundle adjustment, shared by calibrated
+//! and self-calibrating solves.
+//!
+//! Calibrated and self-calibrating solves run the loop the multi-view module docs draw: a
+//! calibrated solve is a self-calibrating one with no intrinsic block. [`ModelSource`] gives the
+//! observation model at the current lens values, and the workspace's `DriverQuirks` the numerical
+//! differences between the two kinds.
+//!
+//! Every entry point checks its input in this order, and an error leaves the caller's state
+//! unchanged:
+//!
+//! 1. the options, then the workspace's initial damping;
+//! 2. the topology against the workspace: a self-calibrating solve first checks its fixed-block
+//!    masks against its lens groups, which a calibrated workspace checked at construction;
+//! 3. the noise model against the observations;
+//! 4. the problem: the camera and point counts and the gauge camera, the tracks and the cameras
+//!    or lens groups they observe through, the poses, the anchor and the gauge baseline, then
+//!    the workspace capacities and finite points;
+//! 5. the factors: the fixed blocks and every prior, then, under explicit pose masks, that every
+//!    pose prior targets a free pose;
+//! 6. that every observed point projects;
+//! 7. the direct storage the exact final rank certificate needs.
+
+use super::api::{
+    SparseBundleAdjustmentDiagnostics, SparseBundleAdjustmentError, SparseBundleAdjustmentReport,
+    SparseCameraRankAssessment, SparseCameraSolver,
+};
+use super::assembly::assemble_sparse;
+use super::camera_step::{
+    CameraSolveStatistics, CameraStep, CameraStepOutcome, retained_damped_reduction,
+    solve_camera_step,
+};
+use super::candidate::{CandidateInputs, EvaluatedCandidate, evaluate_candidate};
+use super::direct::assess_camera_rank_with_expected_nullity;
+use super::prediction::predicted_reduction;
+use super::retained::RecomputedSchurContext;
+use super::workspace::SparseWorkspace;
+use crate::kernel::RelativePose;
+use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::schur::{self, GaugeState};
+use crate::kernel::multi_view::self_calibration::{
+    RadialCamera, SelfCalibratingMeasurements, radial_model,
+};
+use crate::kernel::multi_view::{
+    BundleAdjustmentBlock, BundleAdjustmentPriors, FixedVariableBlocks,
+    MultiViewBundleAdjustmentError, MultiViewMeasurements, ScaleGauge, optimizer, validation,
+};
+use crate::numerics::refine::nonlinear::{LmRunState, StepRejection, final_stage_index, stages};
+use crate::numerics::refine::{NoiseModel, Options};
+
+/// Upper bound on the true relative residual that confirms a convergence an iterative step met. The
+/// solve tightens it to `√relative_cost` when smaller: the error of the quadratic model is
+/// second order in the linear residual.
+const MAXIMUM_ITERATIVE_CONVERGENCE_RELATIVE_TOLERANCE: f64 = 1e-6;
+
+/// Where a sparse solve takes its observation model from.
+#[derive(Clone, Copy)]
+pub(super) enum ModelSource<'a> {
+    /// Calibrated cameras: one model for every state.
+    Calibrated(MultiViewMeasurements<'a>),
+    /// Radial lens groups that the solve refines: the model at the current lens values.
+    Grouped {
+        measurements: SelfCalibratingMeasurements<'a>,
+        camera_to_group: &'a [usize],
+    },
+}
+
+impl<'a> ModelSource<'a> {
+    /// The observation model at `lenses`, which a calibrated source ignores.
+    fn model<'b>(self, lenses: &'b [RadialCamera]) -> ObservationModel<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Calibrated(measurements) => ObservationModel::from(measurements),
+            Self::Grouped {
+                measurements,
+                camera_to_group,
+            } => radial_model(measurements, lenses, Some(camera_to_group)),
+        }
+    }
+
+    /// Check that `workspace` was built for this problem's topology, gauge and fixed blocks.
+    fn check_topology(
+        self,
+        workspace: &SparseWorkspace,
+        state: &BundleState<'_>,
+        gauge: ScaleGauge,
+        fixed: FixedVariableBlocks<'_>,
+    ) -> Result<(), SparseBundleAdjustmentError> {
+        let (camera_count, point_count) = (state.poses.len(), state.points.len());
+        let matches = match self {
+            Self::Calibrated(measurements) => {
+                workspace.matches_calibrated(camera_count, measurements, gauge, fixed)
+            }
+            Self::Grouped {
+                measurements,
+                camera_to_group,
+            } => {
+                let group_count = state.lenses.len();
+                validation::fixed_topology(camera_count, point_count, group_count, gauge, fixed)?;
+                workspace.matches_self_calibrating(
+                    camera_count,
+                    group_count,
+                    camera_to_group,
+                    measurements,
+                    gauge,
+                    fixed,
+                )
+            }
+        };
+        if !matches || point_count != workspace.core.signature.point_count() {
+            return Err(SparseBundleAdjustmentError::TopologyMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// The caller's state a solve refines in place.
+pub(super) struct BundleState<'a> {
+    pub(super) poses: &'a mut [RelativePose],
+    pub(super) points: &'a mut [[f64; 3]],
+    /// The radial lens groups of a self-calibrating solve; empty for calibrated cameras.
+    pub(super) lenses: &'a mut [RadialCamera],
+}
+
+/// What a solve minimizes: the measurements, the gauge, the fixed blocks, the priors and the
+/// observation noise.
+#[derive(Clone, Copy)]
+pub(super) struct SparseProblem<'a> {
+    pub(super) source: ModelSource<'a>,
+    pub(super) gauge: ScaleGauge,
+    pub(super) fixed: FixedVariableBlocks<'a>,
+    pub(super) priors: BundleAdjustmentPriors<'a>,
+    pub(super) noise: NoiseModel<'a>,
+}
+
+/// Refine `state` with the workspace's sparse Schur solver.
+///
+/// The workspace must have been built for the problem's topology, gauge, fixed blocks and, for
+/// self-calibration, intrinsic grouping. An error leaves `state` unchanged.
+pub(super) fn refine(
+    state: BundleState<'_>,
+    problem: SparseProblem<'_>,
+    workspace: &mut SparseWorkspace,
+    options: Options,
+) -> Result<SparseBundleAdjustmentReport, SparseBundleAdjustmentError> {
+    let SparseProblem {
+        source,
+        gauge,
+        fixed,
+        priors,
+        noise,
+    } = problem;
+    options
+        .try_validate()
+        .map_err(MultiViewBundleAdjustmentError::from)?;
+    if !(workspace.core.initial_damping.is_finite() && workspace.core.initial_damping > 0.0) {
+        return Err(SparseBundleAdjustmentError::InitialDampingInvalid);
+    }
+    source.check_topology(workspace, &state, gauge, fixed)?;
+    let BundleState {
+        poses,
+        points,
+        lenses,
+    } = state;
+    let model = source.model(lenses);
+    noise
+        .try_validate(model.observation_count())
+        .map_err(MultiViewBundleAdjustmentError::from)?;
+    let explicit_pose_masks = workspace.core.signature.explicit_pose_masks();
+    validation::problem_with_capacity_and_fixed(
+        poses,
+        points,
+        model,
+        gauge,
+        workspace.core.signature.camera_count(),
+        workspace.core.signature.point_count(),
+        fixed.points,
+        !explicit_pose_masks,
+    )?;
+    validation::factors(poses, points, model, gauge, fixed, priors)?;
+    if explicit_pose_masks
+        && let Some(prior) = priors.poses.iter().find(|prior| {
+            workspace.core.signature.pose_masks()[prior.camera] != crate::PoseVariables::FREE
+        })
+    {
+        return Err(MultiViewBundleAdjustmentError::InvalidPriorTarget {
+            block: BundleAdjustmentBlock::WorldToCameraPose,
+            index: prior.camera,
+        }
+        .into());
+    }
+    let fixed = if explicit_pose_masks {
+        fixed.canonical_with_camera_zero()
+    } else {
+        fixed.canonical()
+    };
+    validation::projection_domain(model, poses, points)?;
+    // Exact final rank assessment is a configured part of this solve. Prepare its fallible
+    // symbolic and numeric storage before an accepted LM step can mutate caller-owned state.
+    // Retained-only workspaces keep this storage lazy when exact rank diagnostics are explicitly
+    // disabled.
+    if workspace.core.exact_camera_rank_diagnostics {
+        workspace.ensure_direct_storage()?;
+    }
+    let quirks = workspace.quirks();
+    let dimension = workspace.core.layout.dimension();
+    let scene_scale = if explicit_pose_masks {
+        optimizer::observed_scene_scale(poses, points, model, gauge)
+    } else {
+        optimizer::scene_scale(poses, points, gauge)
+    };
+    let scene_length = model.scene_length(poses, points);
+    let schedule = stages(options);
+    let reuse_initial_assembly = schedule
+        .iter()
+        .find(|stage| stage.max_iterations > 0)
+        .is_some_and(|stage| stage.loss == options.loss);
+    let mut initial_metrics = None;
+    if !reuse_initial_assembly {
+        let (observation_cost, initial_rmse) =
+            schur::metrics(model, poses, points, options.loss, noise);
+        let initial_cost = observation_cost
+            + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
+        initial_metrics = Some((initial_cost, initial_rmse));
+    }
+    let fixed_baseline = match gauge {
+        ScaleGauge::Free => None,
+        ScaleGauge::FixedBaseline { camera } => Some(optimizer::norm(&poses[camera].translation)),
+    };
+    let target_stage = final_stage_index(&schedule);
+    let iterative_convergence_tolerance = options
+        .convergence
+        .relative_cost
+        .sqrt()
+        .min(MAXIMUM_ITERATIVE_CONVERGENCE_RELATIVE_TOLERANCE);
+    // Workspace construction resolves Auto before selecting the route-aware initial damping. An
+    // explicit workspace override remains authoritative.
+    let mut run = LmRunState::with_initial_damping(workspace.core.initial_damping);
+    let mut convergence_confirmation_relative_residual = None;
+    let mut camera_solve_statistics = CameraSolveStatistics::default();
+
+    'optimization: for (stage_index, stage) in schedule.into_iter().enumerate() {
+        let mut failed_retained_lambda: Option<f64> = None;
+        let mut confirm_iterative_convergence = false;
+        for _ in 0..stage.max_iterations {
+            run.begin_iteration();
+            let gauge_state =
+                GaugeState::new(gauge, poses, scene_scale).with_scene_length(scene_length);
+            let model = source.model(lenses);
+            let context = RecomputedSchurContext {
+                model,
+                poses,
+                points,
+                gauge: gauge_state,
+                loss: stage.loss,
+                noise,
+            };
+            let attempt_retained = workspace.camera_solver() == SparseCameraSolver::IterativeSchur
+                && failed_retained_lambda.is_none_or(|failed| run.damping() > failed);
+            let assembly = assemble_sparse(
+                model,
+                poses,
+                points,
+                gauge_state,
+                stage.loss,
+                noise,
+                run.damping(),
+                attempt_retained,
+                fixed,
+                priors,
+                workspace,
+            );
+            if initial_metrics.is_none() {
+                initial_metrics = assembly.objective_metrics(model.observation_count());
+            }
+            if !assembly.valid {
+                run.reject_failure(StepRejection::Linearization);
+                continue;
+            }
+            let current_cost = assembly.cost;
+            if stage_index == target_stage
+                && run.gradient_converged(
+                    assembly.scaled_gradient_inf_norm,
+                    current_cost,
+                    options.convergence,
+                )
+            {
+                break 'optimization;
+            }
+            let confirmation_tolerance = (confirm_iterative_convergence
+                && workspace.camera_solver() == SparseCameraSolver::IterativeSchur)
+                .then(|| {
+                    workspace
+                        .iterative_schur_relative_tolerance()
+                        .unwrap_or(iterative_convergence_tolerance)
+                        .min(iterative_convergence_tolerance)
+                });
+            let camera_step = match solve_camera_step(
+                context,
+                fixed,
+                priors,
+                workspace,
+                run.damping(),
+                attempt_retained,
+                confirmation_tolerance,
+            ) {
+                CameraStepOutcome::Step(step) => step,
+                CameraStepOutcome::Rejected => {
+                    run.reject_failure(StepRejection::StepSolve);
+                    continue;
+                }
+                CameraStepOutcome::IterativeRetry(evidence) => {
+                    camera_solve_statistics.retry(evidence);
+                    run.reject_failure(StepRejection::StepSolve);
+                    continue;
+                }
+                CameraStepOutcome::DirectFallbackUnavailable(evidence) => {
+                    camera_solve_statistics.unavailable_fallback(evidence);
+                    run.reject_failure(StepRejection::StepSolve);
+                    continue;
+                }
+            };
+            match camera_step {
+                CameraStep::Direct => {}
+                CameraStep::Iterative(result) => {
+                    camera_solve_statistics.accept(result);
+                }
+                CameraStep::DirectFallback(evidence) => {
+                    failed_retained_lambda = Some(run.damping());
+                    camera_solve_statistics.fallback(evidence);
+                }
+            }
+            let SparseWorkspace {
+                core,
+                lenses: candidate_lenses,
+                ..
+            } = &mut *workspace;
+            quirks.step_bound.apply(core, poses.len());
+            optimizer::retract(
+                core.layout.variable_layout(&core.signature),
+                gauge_state,
+                &core.step,
+                poses,
+                &mut core.candidate_poses,
+                candidate_lenses
+                    .as_mut()
+                    .map(|candidates| (&*lenses, candidates.candidates.as_mut_slice())),
+            );
+            let route = workspace.candidate_route();
+            let candidate = evaluate_candidate(
+                route.core,
+                CandidateInputs {
+                    current: context,
+                    candidate_model: source.model(route.lenses),
+                    damping: run.damping(),
+                    fixed_points: fixed.points,
+                    priors,
+                },
+                route.executor,
+                quirks,
+            );
+            let Some(EvaluatedCandidate {
+                point_step_rms,
+                point_damping_norm,
+                cost: candidate_cost,
+            }) = candidate
+            else {
+                run.reject_failure(StepRejection::Candidate);
+                continue;
+            };
+            let SparseWorkspace { core, backend, .. } = &mut *workspace;
+            let predicted_reduction = predicted_reduction(
+                core,
+                quirks.prediction,
+                camera_step,
+                assembly.point_model_reduction,
+                run.damping(),
+                point_damping_norm,
+                || {
+                    retained_damped_reduction(
+                        quirks.prediction,
+                        context,
+                        assembly.point_model_reduction,
+                        core,
+                        backend,
+                    )
+                },
+            );
+            let reduction = current_cost - candidate_cost;
+            if run.accept_gain(reduction, predicted_reduction) {
+                poses.copy_from_slice(&workspace.core.candidate_poses);
+                points.copy_from_slice(&workspace.core.candidate_points);
+                if let Some(candidates) = &workspace.lenses {
+                    lenses.copy_from_slice(&candidates.candidates);
+                }
+                if matches!(camera_step, CameraStep::DirectFallback(_)) {
+                    // The failed retained solve described the previous state. Once its exact
+                    // fallback step is accepted, retry retained Schur on the newly linearized
+                    // state instead of pinning all later iterations to the expensive direct path.
+                    failed_retained_lambda = None;
+                }
+                let camera_step_rms = (optimizer::squared_norm(&workspace.core.step)
+                    / dimension.max(1) as f64)
+                    .sqrt();
+                let step_norm =
+                    (camera_step_rms * camera_step_rms + point_step_rms * point_step_rms).sqrt();
+                let is_target = stage_index == target_stage;
+                let candidate_convergence = run.record_accepted_step(
+                    step_norm,
+                    reduction,
+                    current_cost,
+                    is_target,
+                    options.convergence,
+                );
+                if is_target {
+                    let converged = match camera_step {
+                        CameraStep::Iterative(result)
+                            if candidate_convergence.is_some()
+                                && result.relative_residual > iterative_convergence_tolerance =>
+                        {
+                            confirm_iterative_convergence = true;
+                            run.certify_convergence(None)
+                        }
+                        CameraStep::Iterative(_)
+                        | CameraStep::Direct
+                        | CameraStep::DirectFallback(_) => {
+                            confirm_iterative_convergence = false;
+                            run.certify_convergence(candidate_convergence)
+                        }
+                    };
+                    if converged {
+                        if let CameraStep::Iterative(result) = camera_step {
+                            convergence_confirmation_relative_residual =
+                                Some(result.relative_residual);
+                        }
+                        break 'optimization;
+                    }
+                }
+            }
+        }
+    }
+
+    let model = source.model(lenses);
+    let final_gauge = GaugeState::new(gauge, poses, scene_scale);
+    // Exact diagnostics use a fresh f64 assembly, whatever precision the retained steps used, so
+    // a rounded cross-row cache cannot add curvature to a null direction and certify its rank.
+    let final_assembly = assemble_sparse(
+        model,
+        poses,
+        points,
+        final_gauge,
+        options.loss,
+        noise,
+        0.0,
+        !workspace.core.exact_camera_rank_diagnostics,
+        fixed,
+        priors,
+        workspace,
+    );
+    let expected_gauge_nullity = if explicit_pose_masks {
+        // Native preparation removes only proved similarity symmetries. Any remaining null
+        // direction belongs to requested coordinates.
+        0
+    } else {
+        schur::expected_gauge_nullity(gauge, poses, points, fixed, priors)
+    };
+    let camera_rank = if !workspace.core.exact_camera_rank_diagnostics {
+        SparseCameraRankAssessment::NotAssessed
+    } else if final_assembly.valid {
+        assess_camera_rank_with_expected_nullity(
+            &mut workspace.core,
+            workspace.backend.direct_executor(),
+            poses,
+            expected_gauge_nullity,
+        )
+    } else {
+        SparseCameraRankAssessment::RankDeficientOrIndefinite
+    };
+    let diagnostics = SparseBundleAdjustmentDiagnostics {
+        pose_dimension: dimension,
+        reduced_nonzero_count: workspace.reduced_nonzero_count(),
+        pose_rank: camera_rank,
+        weak_point_count: final_assembly.weak_point_count,
+        minimum_point_hessian_reciprocal_condition_number: final_assembly.minimum_point_rcond,
+        minimum_reduced_diagonal: final_assembly.minimum_reduced_diagonal,
+        maximum_reduced_diagonal: final_assembly.maximum_reduced_diagonal,
+        damping_floor_clamp_count: final_assembly.damping_floor_clamp_count,
+    };
+    let status = run.status(diagnostics.is_well_constrained());
+    // A singular undamped point or camera block invalidates observability, not necessarily the
+    // objective at the accepted state.
+    let (final_cost, final_rmse) = if final_assembly.valid {
+        final_assembly
+            .objective_metrics(model.observation_count())
+            .unwrap_or((f64::INFINITY, f64::INFINITY))
+    } else {
+        let (observation_cost, final_rmse) =
+            schur::metrics(model, poses, points, options.loss, noise);
+        let final_cost = observation_cost
+            + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
+        (final_cost, final_rmse)
+    };
+    let gradient_inf_norm = if final_assembly.valid {
+        final_assembly.scaled_gradient_inf_norm
+    } else {
+        let core = &workspace.core;
+        schur::unreduced_scaled_gradient_inf_norm(
+            schur::BaProblemView {
+                model,
+                poses,
+                points,
+                fixed,
+                priors,
+            },
+            schur::LinearizationPolicy {
+                gauge: final_gauge,
+                loss: options.loss,
+                noise,
+                damping: 0.0,
+                prior_sqrt_scale: 1.0,
+            },
+            dimension,
+            core.layout.variable_layout(&core.signature),
+        )
+    };
+    #[cfg(feature = "parallel")]
+    let noninvertible_measurement_count = workspace
+        .backend
+        .install_parallel(|| model.noninvertible_measurement_count_parallel())
+        .unwrap_or_else(|| model.noninvertible_measurement_count());
+    #[cfg(not(feature = "parallel"))]
+    let noninvertible_measurement_count = model.noninvertible_measurement_count();
+    let (initial_cost, initial_rmse) = initial_metrics.unwrap_or((f64::INFINITY, f64::INFINITY));
+
+    Ok(SparseBundleAdjustmentReport {
+        loss: options.loss,
+        status,
+        scale_gauge: gauge,
+        normalization_scale: scene_scale,
+        camera_pose_variables: workspace.camera_pose_variables(),
+        fixed_baseline,
+        pose_count: poses.len(),
+        point_count: points.len(),
+        observation_count: model.observation_count(),
+        noninvertible_measurement_count,
+        iteration_count: run.iterations(),
+        accepted_step_count: run.accepted_steps(),
+        rejected_step_count: run.rejected_steps(),
+        step_rejections: run.rejections(),
+        initial_cost,
+        final_cost,
+        initial_rmse,
+        final_rmse,
+        gradient_inf_norm,
+        step_norm: run.step_norm(),
+        initial_damping: workspace.core.initial_damping,
+        final_damping: run.damping(),
+        last_gain_ratio: run.last_gain_ratio(),
+        camera_solve_quality: camera_solve_statistics.quality(workspace.camera_solver()),
+        retained_camera_steps: camera_solve_statistics.accepted_steps,
+        direct_fallback_steps: camera_solve_statistics.fallback_steps,
+        iterative_retry_steps: camera_solve_statistics.retry_steps,
+        unavailable_direct_fallback_steps: camera_solve_statistics
+            .unavailable_direct_fallback_steps,
+        retained_inner_iterations: camera_solve_statistics.terms,
+        maximum_retained_relative_residual: camera_solve_statistics.maximum_relative_residual,
+        convergence_confirmation_relative_residual,
+        maximum_rejected_iterative_relative_residual: camera_solve_statistics
+            .maximum_rejected_relative_residual,
+        diagnostics,
+        execution_decision: workspace.execution_decision(),
+        solver_working_set_bytes: workspace.solver_specific_working_set_bytes(),
+    })
+}

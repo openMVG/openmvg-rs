@@ -488,7 +488,7 @@ pub enum ConvergenceCriterion {
     Cost,
 }
 
-/// Explicit quality/status of the returned estimate.
+/// Quality status of the returned estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefinementStatus {
     /// A declared stopping tolerance was satisfied.
@@ -529,7 +529,7 @@ pub struct RefinementReport<State> {
     pub state: State,
     /// Loss used for refinement.
     pub loss: Loss,
-    /// Explicit solution-quality status.
+    /// Solution-quality status.
     pub status: RefinementStatus,
     /// Completed LM iterations.
     pub iteration_count: usize,
@@ -592,10 +592,8 @@ impl<State> RefinementReport<State> {
     /// Whether solver status and objective evidence permit using this result.
     ///
     /// This checks a finite non-increasing objective, rejects degeneracy, and requires
-    /// accepted progress when the solve stalls or exhausts its budget. It does
-    /// not impose application-specific physical or pipeline commit policy;
-    /// those checks remain the caller's responsibility. Built-in OpenMVG BA
-    /// retractions preserve their declared model manifold.
+    /// accepted progress when the solve stalls or exhausts its budget. Physical checks on the
+    /// model, such as cheirality, stay with the caller.
     #[inline]
     pub fn is_numerically_usable(&self) -> bool {
         is_numerically_usable(

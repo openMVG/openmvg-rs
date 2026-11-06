@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared nonlinear policy objects, separate from residual linearization.
+//! The Levenberg-Marquardt loop, its damping controller, loss schedule and progress records.
 
 mod continuation;
 mod controller;
@@ -11,7 +11,7 @@ mod progress;
 mod run_state;
 
 pub(crate) use continuation::{final_stage_index, stages};
-#[cfg(any(feature = "faer", feature = "unstable-internals"))]
+#[cfg(feature = "faer")]
 pub use controller::DEFAULT_INITIAL_DAMPING;
 pub use controller::NielsenController;
 pub use levenberg_marquardt::{LmProblem, LmSolution, minimize};

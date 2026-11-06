@@ -35,9 +35,11 @@ fn selected_sparse_camera_and_point_marginals_match_dense_covariance() {
         NoiseModel::Unit,
     )
     .expect("fixture has full-rank covariance");
-    let mut sparse_workspace =
-        SparseBundleAdjustmentWorkspace::try_new(fixture.poses.len(), measurements, gauge)
-            .expect("sparse fixture topology is valid");
+    let mut sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("sparse fixture topology is valid");
 
     let selected = selected_marginal_covariances_ba_multi_view_sparse(
         &fixture.poses,
@@ -113,14 +115,16 @@ fn direct_and_iterative_workspaces_return_the_same_selected_marginals() {
         cameras: &fixture.cameras,
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let mut direct =
-        SparseBundleAdjustmentWorkspace::try_new(fixture.poses.len(), measurements, gauge)
-            .expect("direct topology is valid");
-    let mut iterative = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+    let mut direct = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("direct topology is valid");
+    let mut iterative = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("iterative topology is valid");
     assert_eq!(iterative.direct_numeric_bytes(), 0);
@@ -195,10 +199,9 @@ fn pose_prior_anchors_free_scale_and_matches_dense_covariance() {
         NoiseModel::Unit,
     )
     .expect("the pose prior anchors free scale");
-    let mut sparse_workspace = SparseBundleAdjustmentWorkspace::try_new(
-        fixture.poses.len(),
-        measurements,
-        ScaleGauge::Free,
+    let mut sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::default(),
     )
     .expect("free-gauge sparse topology is valid");
     let selected = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
@@ -245,9 +248,11 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         cameras: &fixture.cameras,
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let mut workspace =
-        SparseBundleAdjustmentWorkspace::try_new(fixture.poses.len(), measurements, gauge)
-            .expect("fixture topology is valid");
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("fixture topology is valid");
     let mut query = |cameras: &[usize], points: &[usize]| {
         selected_marginal_covariances_ba_multi_view_sparse(
             &fixture.poses,
@@ -308,11 +313,9 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         intrinsics: &[],
         intrinsic_dimensions: &[],
     };
-    let mut fixed_workspace = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        fixed,
+    let mut fixed_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge)
+            .with_fixed_blocks(fixed),
         SparseWorkspaceOptions::direct(),
     )
     .expect("fixed topology is valid");
@@ -349,10 +352,9 @@ fn selected_covariance_rejects_invalid_duplicate_fixed_and_gauge_blocks() {
         Err(SparseBundleAdjustmentCovarianceError::SelectedPointFixed { point: 3 })
     ));
 
-    let mut free_workspace = SparseBundleAdjustmentWorkspace::try_new(
-        fixture.poses.len(),
-        measurements,
-        ScaleGauge::Free,
+    let mut free_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::default(),
     )
     .expect("free-gauge topology is valid");
     assert!(matches!(

@@ -32,6 +32,9 @@ pub(super) const MAXIMUM_LOGICAL_POINT_SHARDS: usize = 16;
 ///
 /// Column-owned assembly is faster than serial even on one worker, so it is
 /// selected for all but tiny problems whenever its buffers fit the memory cap.
+/// The count depends on the problem alone, so the workspace estimates built on
+/// it, and the budget decisions built on those, agree on every host; a
+/// workspace allocates only [`cap_to_pool_width`] of these workers.
 pub(super) fn auto_direct_assembly_threads(
     coupling_terms: usize,
     point_observations: usize,
@@ -53,6 +56,18 @@ fn auto_maximum_threads(_coupling_terms: usize, _point_observations: usize) -> u
     1
 }
 
+/// The workers a workspace allocates for `threads` Auto workers: no more than the
+/// current pool runs at once, so a narrow pool gets no larger scratch.
+#[cfg(feature = "parallel")]
+pub(super) fn cap_to_pool_width(threads: usize) -> usize {
+    threads.min(rayon::current_num_threads())
+}
+
+#[cfg(not(feature = "parallel"))]
+pub(super) fn cap_to_pool_width(threads: usize) -> usize {
+    threads
+}
+
 #[cfg(feature = "parallel")]
 fn auto_maximum_threads(coupling_terms: usize, point_observations: usize) -> usize {
     let coupling_threads = coupling_terms
@@ -68,52 +83,12 @@ fn auto_maximum_threads(coupling_terms: usize, point_observations: usize) -> usi
     } else {
         AUTO_SMALL_WORK_MAXIMUM_THREADS
     };
-    coupling_threads
-        .max(point_threads)
-        .min(recommended)
-        .min(rayon::current_num_threads())
+    coupling_threads.max(point_threads).min(recommended)
 }
 
-pub(super) fn estimated_calibrated_auxiliary_bytes(
-    threads: usize,
-    point_count: usize,
-    point_observations: usize,
-    active_block_references: usize,
-    block_count: usize,
-    dimension: usize,
-) -> usize {
-    estimated_auxiliary_bytes(
-        threads,
-        point_count,
-        point_observations,
-        active_block_references,
-        block_count,
-        0,
-        dimension,
-    )
-}
-
-pub(super) fn estimated_indexed_auxiliary_bytes(
-    threads: usize,
-    point_count: usize,
-    point_observations: usize,
-    active_block_references: usize,
-    block_count: usize,
-    base_edge_count: usize,
-    dimension: usize,
-) -> usize {
-    estimated_auxiliary_bytes(
-        threads,
-        point_count,
-        point_observations,
-        active_block_references,
-        block_count,
-        base_edge_count,
-        dimension,
-    )
-}
-
-fn estimated_auxiliary_bytes(
+/// Auxiliary bytes of `threads` column-owned workers over `block_count` reduced blocks, with
+/// `base_edge_count` pose-to-intrinsic edges.
+pub(super) fn estimated_direct_assembly_bytes(
     threads: usize,
     point_count: usize,
     point_observations: usize,
@@ -170,13 +145,15 @@ fn estimated_auxiliary_bytes(
             .min(point_count)
     };
     let active_point_shards = logical_point_shards.min(threads);
-    // Every materialization partition also owns one edge slot per block.
-    let partition_bytes = threads
+    // Every materialization partition, one per worker and at most one per block, also owns
+    // one edge slot per block.
+    let partitions = threads.min(block_count).max(1);
+    let partition_bytes = partitions
         .saturating_add(logical_point_shards)
         .saturating_add(2)
         .saturating_mul(std::mem::size_of::<usize>())
         .saturating_add(
-            threads
+            partitions
                 .saturating_mul(block_count)
                 .saturating_mul(std::mem::size_of::<u32>()),
         );
@@ -241,41 +218,49 @@ mod tests {
         });
     }
 
+    /// The worker count, which the estimates read, ignores the pool; only the
+    /// allocation is capped at the pool width.
     #[test]
-    fn auto_policy_caps_small_and_large_work_by_recommendation() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(64)
-            .build()
-            .expect("policy test pool is valid");
-        pool.install(|| {
-            assert_eq!(
-                auto_direct_assembly_threads(1 << 24, 1 << 18, |_| 0),
-                Some(AUTO_SMALL_WORK_MAXIMUM_THREADS)
-            );
-            assert_eq!(
-                auto_direct_assembly_threads(1 << 26, 1 << 20, |_| 0),
-                Some(AUTO_LARGE_WORK_MAXIMUM_THREADS)
-            );
-        });
+    fn auto_policy_caps_small_and_large_work_by_recommendation_on_any_pool() {
+        for width in [1, 64] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .expect("policy test pool is valid");
+            pool.install(|| {
+                assert_eq!(
+                    auto_direct_assembly_threads(1 << 24, 1 << 18, |_| 0),
+                    Some(AUTO_SMALL_WORK_MAXIMUM_THREADS)
+                );
+                assert_eq!(
+                    auto_direct_assembly_threads(1 << 26, 1 << 20, |_| 0),
+                    Some(AUTO_LARGE_WORK_MAXIMUM_THREADS)
+                );
+                assert_eq!(
+                    cap_to_pool_width(AUTO_LARGE_WORK_MAXIMUM_THREADS),
+                    AUTO_LARGE_WORK_MAXIMUM_THREADS.min(width)
+                );
+            });
+        }
     }
 
     #[test]
     fn auxiliary_estimate_counts_only_active_point_shards() {
-        let one_shard = estimated_calibrated_auxiliary_bytes(16, 1_024, 4_096, 4_096, 256, 1_536);
-        let four_shards =
-            estimated_calibrated_auxiliary_bytes(16, 1_024, 16_384, 4_096, 256, 1_536);
+        let one_shard = estimated_direct_assembly_bytes(16, 1_024, 4_096, 4_096, 256, 0, 1_536);
+        let four_shards = estimated_direct_assembly_bytes(16, 1_024, 16_384, 4_096, 256, 0, 1_536);
         let capped_shards =
-            estimated_calibrated_auxiliary_bytes(16, 1_024, usize::MAX, 4_096, 256, 1_536);
+            estimated_direct_assembly_bytes(16, 1_024, usize::MAX, 4_096, 256, 0, 1_536);
         assert!(one_shard < four_shards);
         assert!(four_shards < capped_shards);
         assert_eq!(
             capped_shards,
-            estimated_calibrated_auxiliary_bytes(
+            estimated_direct_assembly_bytes(
                 16,
                 1_024,
                 MAXIMUM_LOGICAL_POINT_SHARDS * LOGICAL_POINT_SHARD_OBSERVATIONS,
                 4_096,
                 256,
+                0,
                 1_536,
             )
         );

@@ -1072,6 +1072,29 @@ fn distorted_two_view_seed_self_calibration_holds_the_unconstrained_group() {
     assert!(solution.report().final_rmse() < solution.report().initial_rmse());
 }
 
+/// `problem` with the certification of each intrinsic block replaced by `certifications`.
+fn with_certifications(
+    problem: &BundleProblem,
+    certifications: &[crate::IntrinsicCertification],
+) -> BundleProblem {
+    BundleProblem::builder(
+        problem.poses().to_vec(),
+        problem
+            .intrinsics()
+            .iter()
+            .zip(certifications)
+            .map(|(block, &certification)| block.clone().with_certification(certification))
+            .collect(),
+        problem.points().to_vec(),
+        problem.observations().to_vec(),
+    )
+    .with_residual_space(problem.residual_space())
+    .with_robust_loss(problem.robust_loss())
+    .with_gauge(problem.gauge())
+    .build()
+    .unwrap()
+}
+
 #[test]
 fn a_waived_two_view_seed_group_moves_without_certification() {
     // The same pair as the held-group test above, starting 5% off the true focal: with its
@@ -1082,23 +1105,8 @@ fn a_waived_two_view_seed_group_moves_without_certification() {
         SELF_CALIBRATE,
     );
     let held = solve_stress_fixture(&held_problem);
-    let waived_problem = BundleProblem::builder(
-        held_problem.poses().to_vec(),
-        held_problem
-            .intrinsics()
-            .iter()
-            .map(|block| {
-                block
-                    .clone()
-                    .with_certification(crate::IntrinsicCertification::Waived)
-            })
-            .collect(),
-        held_problem.points().to_vec(),
-        held_problem.observations().to_vec(),
-    )
-    .with_gauge(held_problem.gauge())
-    .build()
-    .unwrap();
+    let waived_problem =
+        with_certifications(&held_problem, &[crate::IntrinsicCertification::Waived]);
 
     let waived = solve_stress_fixture(&waived_problem);
 
@@ -1116,6 +1124,248 @@ fn a_waived_two_view_seed_group_moves_without_certification() {
         refined.focal_x()
     );
     assert!(waived.report().final_rmse() < held.report().final_rmse());
+}
+
+#[test]
+fn only_required_groups_are_held_when_certification_is_unavailable() {
+    // When the final information cannot be factored nothing certifies the intrinsics: the
+    // required groups keep their input values, while the waived one still moves.
+    use crate::IntrinsicCertification::{Required, Waived};
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(749.0, RadialDistortion::K1(0.0)),
+        brown_conrady(676.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let problem = with_certifications(
+        &mixed_model_fixture(&truth, &initial, [SELF_CALIBRATE; 3]),
+        &[Required, Waived, Required],
+    );
+
+    super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(true);
+    let solution = solve_stress_fixture(&problem);
+    super::self_calibration::CERTIFICATE_UNAVAILABLE_FOR_TEST.set(false);
+
+    assert_eq!(solution.report().unconstrained_intrinsics(), [0, 2]);
+    for group in [0, 2] {
+        assert_eq!(
+            solution.intrinsics()[group],
+            *problem.intrinsics()[group].intrinsics()
+        );
+    }
+    assert_ne!(
+        solution.intrinsics()[1],
+        *problem.intrinsics()[1].intrinsics()
+    );
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn certification_gives_the_same_bits_at_any_thread_count() {
+    // The groups' marginals are computed concurrently; the held group and every refined value
+    // must not depend on how many threads computed them.
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(749.0, RadialDistortion::K1(0.0)),
+        truth[2].clone(),
+    ];
+    let problem =
+        mixed_model_fixture_observing(&truth, &initial, [SELF_CALIBRATE; 3], |camera, pixel| {
+            camera < 6 || (pixel - Point2::new(320.0, 240.0)).norm() < 100.0
+        });
+    let solve = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test pool is constructible")
+            .install(|| solve_stress_fixture(&problem))
+    };
+
+    let reference = solve(1);
+    assert_eq!(reference.report().unconstrained_intrinsics(), [2]);
+    for threads in [3, 8] {
+        let solution = solve(threads);
+        assert_eq!(solution.report().unconstrained_intrinsics(), [2]);
+        assert_eq!(solution.intrinsics(), reference.intrinsics());
+        assert_eq!(solution.poses(), reference.poses());
+        assert_eq!(solution.points(), reference.points());
+    }
+}
+
+#[test]
+fn a_group_without_information_is_held_alone() {
+    // A tenth camera, fixed, with its own required group, sees one point near its principal point:
+    // one observation cannot constrain that group's focal and distortion. Undamped, its singular
+    // pair fails the whole certification, which holds every group; only it must be held.
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let base = mixed_model_fixture(&truth, &truth, [SELF_CALIBRATE; 3]);
+    let shared_point = 0;
+    let point = base.points()[shared_point].position() - Vector3::new(0.02, -0.015, 0.03);
+    let mut poses = base.poses().to_vec();
+    poses.push(BundlePose::new(
+        WorldToCameraPose::from_rotation_center(
+            Rotation3::identity(),
+            point - Vector3::new(0.0, 0.0, 3.0),
+        )
+        .unwrap(),
+        PoseVariables::FIXED,
+    ));
+    let mut intrinsics = base.intrinsics().to_vec();
+    intrinsics.push(
+        BundleIntrinsic::try_new(
+            CameraIntrinsics::try_new(truth[1].clone(), 640, 480).unwrap(),
+            SELF_CALIBRATE,
+        )
+        .unwrap(),
+    );
+    let mut observations = base.observations().to_vec();
+    observations
+        .push(BundleObservation::try_new(9, 3, shared_point, Point2::new(320.0, 240.0)).unwrap());
+    let problem = BundleProblem::builder(poses, intrinsics, base.points().to_vec(), observations)
+        .with_gauge(Gauge::Free)
+        .build()
+        .unwrap();
+
+    let solution = solve_stress_fixture(&problem);
+
+    assert_eq!(solution.report().unconstrained_intrinsics(), [3]);
+}
+
+#[test]
+fn a_shared_focal_with_an_altitude_ambiguity_is_held_however_much_data_it_has() {
+    // Sixteen nadir cameras at one height see a plane: scaling the focal and every depth together
+    // changes no projection, so nothing constrains the focal. With millions of pixels of lever arm
+    // the damping alone would bound its variance below the certification limit.
+    let focal = 1.0e7;
+    let camera = Camera::try_pinhole(focal, focal, 2.0e6, 2.0e6).unwrap();
+    let poses: Vec<WorldToCameraPose> = (0..16)
+        .map(|index| {
+            let center = Point3::new(
+                30.0 * (index % 4) as f64,
+                30.0 * (index / 4) as f64,
+                -1000.0,
+            );
+            WorldToCameraPose::from_rotation_center(Rotation3::identity(), center).unwrap()
+        })
+        .collect();
+    let points: Vec<Point3<f64>> = (0..900)
+        .map(|index| {
+            Point3::new(
+                -100.0 + 10.0 * (index % 30) as f64,
+                -100.0 + 10.0 * (index / 30) as f64,
+                0.0,
+            )
+        })
+        .collect();
+    let observations = poses
+        .iter()
+        .enumerate()
+        .flat_map(|(pose_index, pose)| {
+            let camera = &camera;
+            points.iter().enumerate().map(move |(point_index, point)| {
+                let pixel =
+                    CameraModel::project(camera, &pose.project_to_camera(point).coords).unwrap();
+                BundleObservation::try_new(pose_index, 0, point_index, pixel).unwrap()
+            })
+        })
+        .collect();
+    let problem = BundleProblem::builder(
+        poses
+            .into_iter()
+            .enumerate()
+            .map(|(index, pose)| {
+                let variables = if index == 0 {
+                    PoseVariables::FIXED
+                } else {
+                    PoseVariables::FREE
+                };
+                BundlePose::new(pose, variables)
+            })
+            .collect(),
+        vec![
+            BundleIntrinsic::try_new(
+                CameraIntrinsics::try_new(camera.clone(), 4_000_000, 4_000_000).unwrap(),
+                IntrinsicVariables::FIXED.with_focal(true),
+            )
+            .unwrap(),
+        ],
+        points
+            .iter()
+            .map(|point| BundlePoint::try_new(point + Vector3::new(0.5, -0.3, 2.0)).unwrap())
+            .collect(),
+        observations,
+    )
+    .with_gauge(Gauge::Free)
+    .build()
+    .unwrap();
+
+    let solution = solve_stress_fixture(&problem);
+
+    assert_eq!(solution.report().unconstrained_intrinsics(), [0]);
+}
+
+#[test]
+fn a_free_group_whose_refined_distortion_folds_inside_its_image_is_reported() {
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let problem = mixed_model_fixture(&truth, &truth, [SELF_CALIBRATE; 3]);
+    let radial =
+        |focal, k1, k2| crate::kernel::multi_view::self_calibration::RadialCamera { focal, k1, k2 };
+    // A k1 this negative turns the distortion back on itself well inside a 640 x 480 image.
+    let refined = [
+        radial(600.0, 0.0, 0.0),
+        radial(720.0, -0.12, 0.0),
+        radial(650.0, -3.0, 0.0),
+    ];
+
+    let free = super::self_calibration::invalid_refined_groups(&problem, &refined, &[false; 3]);
+    let fixed =
+        super::self_calibration::invalid_refined_groups(&problem, &refined, &[false, false, true]);
+
+    assert_eq!(free, [2]);
+    assert!(fixed.is_empty());
+}
+
+#[test]
+fn an_unconstrained_waived_group_is_not_held() {
+    // The thin group of the test above is held when required; waived, it is not certified.
+    use crate::IntrinsicCertification::{Required, Waived};
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(749.0, RadialDistortion::K1(0.0)),
+        truth[2].clone(),
+    ];
+    let problem = with_certifications(
+        &mixed_model_fixture_observing(&truth, &initial, [SELF_CALIBRATE; 3], |camera, pixel| {
+            camera < 6 || (pixel - Point2::new(320.0, 240.0)).norm() < 100.0
+        }),
+        &[Required, Required, Waived],
+    );
+
+    let solution = solve_stress_fixture(&problem);
+
+    assert!(solution.report().unconstrained_intrinsics().is_empty());
 }
 
 #[test]
@@ -1437,6 +1687,76 @@ fn two_view_link(pose: usize, point: usize) -> bool {
         pose == 6 || pose == 7
     } else {
         pose != 7
+    }
+}
+
+/// A far start on the translation-only route: cameras 2 to 7 start 5 units off, alternately
+/// along and against one direction. The calibrated camera step limit binds there: without it,
+/// the squared-loss solve runs its 50 iterations to an objective of 5.6e4, and the Cauchy solve
+/// with outliers to 428.
+#[test]
+fn the_camera_step_limit_brings_a_far_translation_only_start_to_its_minimum() {
+    let camera = Camera::try_pinhole(700.0, 700.0, 320.0, 240.0).unwrap();
+    let baseline = |poses: &[WorldToCameraPose]| Gauge::FixedBaseline {
+        first: 0,
+        second: 1,
+        distance: (poses[1].center() - poses[0].center()).norm(),
+    };
+    let direction = Vector3::new(0.6, -0.3, 0.74).normalize();
+    let far_start = |problem: BundleProblem| {
+        let poses = problem
+            .poses()
+            .iter()
+            .enumerate()
+            .map(|(index, pose)| {
+                if index < 2 {
+                    return pose.clone();
+                }
+                let offset = if index % 2 == 0 { 5.0 } else { -5.0 } * direction;
+                let moved = WorldToCameraPose::from_rotation_center(
+                    *pose.pose().rotation(),
+                    pose.pose().center() + offset,
+                )
+                .unwrap();
+                BundlePose::new(moved, pose.variables())
+            })
+            .collect();
+        BundleProblem::builder(
+            poses,
+            problem.intrinsics().to_vec(),
+            problem.points().to_vec(),
+            problem.observations().to_vec(),
+        )
+        .with_gauge(problem.gauge())
+        .with_robust_loss(problem.robust_loss())
+        .build()
+        .unwrap()
+    };
+    let cauchy = crate::RobustLoss::Cauchy(crate::ResidualScale::Pixels(
+        openmvg_core::PixelThreshold::FOUR_PIXELS,
+    ));
+    for (loss, outliers, minimum, iterations) in [
+        (crate::RobustLoss::Squared, false, 33.034_614_572_6, 30),
+        (cauchy, true, 108.924_356_335, 30),
+    ] {
+        let problem = far_start(fixed_rotation_fixture(
+            &camera, &camera, baseline, loss, outliers, false,
+        ));
+        let solution = NativeBundleAdjuster::new()
+            .solve(&problem, SolveConfig::default())
+            .unwrap();
+        let report = solution.report();
+        assert!(
+            matches!(report.status(), SolveStatus::Converged(_)),
+            "{loss:?}: {:?}",
+            report.status()
+        );
+        assert!(
+            (report.final_objective() - minimum).abs() < 1.0e-8 * minimum,
+            "{loss:?}: {}",
+            report.final_objective()
+        );
+        assert!(report.iteration_count() <= iterations, "{loss:?}");
     }
 }
 

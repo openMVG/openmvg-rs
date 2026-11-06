@@ -226,9 +226,12 @@ pub(super) fn select_self_calibrating(
     })
 }
 
+/// The receipt of an automatic selection. `unallocated_worker_bytes` is the scratch of the
+/// Auto workers that the topology admits beyond the pool width, which a budget check counts.
 pub(super) fn finish_automatic_decision(
     plan: AutomaticExecutionPlan,
     selected_workspace_bytes: usize,
+    unallocated_worker_bytes: usize,
     direct_assembly_threads: Option<usize>,
     retained_threads: Option<usize>,
 ) -> SparseExecutionDecision {
@@ -245,14 +248,18 @@ pub(super) fn finish_automatic_decision(
         estimated_cached_retained_bytes,
         estimated_recomputed_retained_bytes: plan.estimates.recomputed_retained,
         selected_workspace_bytes,
+        budgeted_workspace_bytes: selected_workspace_bytes.saturating_add(unallocated_worker_bytes),
         direct_assembly_threads,
         retained_threads,
     }
 }
 
+/// The receipt of an explicit backend; `unallocated_worker_bytes` as for
+/// [`finish_automatic_decision`].
 pub(super) fn explicit_decision(
     selected_backend: SparseExecutionBackend,
     selected_workspace_bytes: usize,
+    unallocated_worker_bytes: usize,
     direct_assembly_threads: Option<usize>,
     retained_threads: Option<usize>,
 ) -> SparseExecutionDecision {
@@ -265,6 +272,7 @@ pub(super) fn explicit_decision(
         estimated_cached_retained_bytes: None,
         estimated_recomputed_retained_bytes: None,
         selected_workspace_bytes,
+        budgeted_workspace_bytes: selected_workspace_bytes.saturating_add(unallocated_worker_bytes),
         direct_assembly_threads,
         retained_threads,
     }
@@ -514,8 +522,9 @@ mod tests {
             SparseExecutionReason::CompressedCachedRetainedFitsBudget
         );
         assert_eq!(plan.retained_cross_precision, RetainedCrossPrecision::F32);
-        let decision = finish_automatic_decision(plan, 650, None, Some(4));
+        let decision = finish_automatic_decision(plan, 650, 30, None, Some(4));
         assert_eq!(decision.estimated_cached_retained_bytes(), Some(700));
         assert_eq!(decision.selected_workspace_bytes(), 650);
+        assert_eq!(decision.budgeted_workspace_bytes(), 680);
     }
 }

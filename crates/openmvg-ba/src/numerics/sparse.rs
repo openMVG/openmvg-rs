@@ -23,10 +23,12 @@
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::sparse::linalg::SupernodalThreshold;
+use faer::sparse::linalg::cholesky::supernodal::SupernodalLltRef;
 use faer::sparse::linalg::cholesky::{
-    CholeskySymbolicParams, LltRef, SymbolicCholesky, SymmetricOrdering,
+    CholeskySymbolicParams, LltRef, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
     factorize_symbolic_cholesky,
 };
+use faer::sparse::linalg::triangular_solve::solve_lower_triangular_in_place;
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
 use faer::{Conj, MatMut, Par, Side};
 
@@ -248,11 +250,186 @@ impl SparseCholesky {
         );
         right_hand_sides.iter().all(|value| value.is_finite())
     }
+
+    /// The block of the inverse of the last factored matrix at `variables`, at most `N` of them.
+    ///
+    /// With the factorization `P A Pᵀ = L Lᵀ`, the block is `Yᵀ Y` for `Y = L⁻¹ P E`, where `E`
+    /// holds the unit columns of `variables`: one forward solve, and every variance is a sum of
+    /// squares, so never negative. Unlike the solves, it allocates its own columns and scratch on
+    /// each call, so concurrent calls give the same bits; the solve runs on one thread and the
+    /// products in a fixed order. `None` without a factorization, with an invalid variable, when an
+    /// allocation fails, or when the block is not finite.
+    #[must_use]
+    pub fn inverse_block<const N: usize>(&self, variables: &[usize]) -> Option<[[f64; N]; N]> {
+        let dimension = self.pattern.dimension();
+        let count = variables.len();
+        if !self.factored || count > N || variables.iter().any(|&variable| variable >= dimension) {
+            return None;
+        }
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(dimension * count).ok()?;
+        columns.resize(dimension * count, 0.0);
+        let inverse_permutation = self
+            .symbolic
+            .perm()
+            .map(|permutation| permutation.arrays().1);
+        for (column, &variable) in variables.iter().enumerate() {
+            let row = inverse_permutation.map_or(variable, |inverse| inverse[variable]);
+            columns[column * dimension + row] = 1.0;
+        }
+        let solved = MatMut::from_column_major_slice_mut(&mut columns, dimension, count);
+        match self.symbolic.raw() {
+            SymbolicCholeskyRaw::Simplicial(symbolic) => solve_lower_triangular_in_place(
+                SparseColMatRef::new(symbolic.factor(), &self.factor),
+                Conj::No,
+                solved,
+                Par::Seq,
+            ),
+            SymbolicCholeskyRaw::Supernodal(symbolic) => {
+                let mut scratch =
+                    MemBuffer::try_new(symbolic.solve_in_place_scratch::<f64>(count, Par::Seq))
+                        .ok()?;
+                SupernodalLltRef::new(symbolic, &self.factor).l_solve_with_conj(
+                    Conj::No,
+                    solved,
+                    Par::Seq,
+                    MemStack::new(&mut scratch),
+                );
+            }
+        }
+        let mut block = [[0.0; N]; N];
+        for first in 0..count {
+            for second in 0..=first {
+                let product = columns[first * dimension..(first + 1) * dimension]
+                    .iter()
+                    .zip(&columns[second * dimension..(second + 1) * dimension])
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>();
+                block[first][second] = product;
+                block[second][first] = product;
+            }
+        }
+        block
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite())
+            .then_some(block)
+    }
+}
+
+/// Run one 32-wide product on the calling thread and on every worker of the current Rayon pool.
+/// faer's dense kernels keep a packing buffer per thread, allocated on its first large product;
+/// a solve run on a workspace's own pool may run on any of its workers, so without this a worker
+/// could multiply for the first time, and allocate, in a later factorization.
+#[cfg(all(feature = "parallel", feature = "unstable-internals"))]
+pub(crate) fn warm_up_workers() {
+    const WARM_UP: usize = 32;
+    let multiply = || {
+        let operand = [0.0; WARM_UP * WARM_UP];
+        let mut product = [0.0; WARM_UP * WARM_UP];
+        faer::linalg::matmul::matmul(
+            faer::MatMut::from_column_major_slice_mut(&mut product, WARM_UP, WARM_UP),
+            faer::Accum::Replace,
+            faer::MatRef::from_column_major_slice(&operand, WARM_UP, WARM_UP),
+            faer::MatRef::from_column_major_slice(&operand, WARM_UP, WARM_UP),
+            1.0,
+            faer::Par::Seq,
+        );
+        std::hint::black_box(&product);
+    };
+    multiply();
+    rayon::broadcast(|_| multiply());
 }
 
 #[cfg(test)]
 mod tests {
     use super::{SparseCholesky, SymmetricPattern};
+    use faer::sparse::linalg::SupernodalThreshold;
+    use faer::sparse::linalg::cholesky::{CholeskySymbolicParams, SymbolicCholeskyRaw};
+
+    /// Ten coupled 3x3 blocks and an arrowhead of three variables, the first three, tied to all of
+    /// them. AMD orders the arrowhead last, a permutation that is not its own inverse, so a block
+    /// read with the wrong direction of it is wrong.
+    fn arrowhead() -> (SymmetricPattern, Vec<f64>, nalgebra::DMatrix<f64>) {
+        let dimension = 33;
+        let mut dense = nalgebra::DMatrix::<f64>::zeros(dimension, dimension);
+        for row in 0..dimension {
+            for column in 0..=row {
+                if column < 3 || row / 3 == column / 3 {
+                    let value = if row == column {
+                        40.0 + row as f64
+                    } else {
+                        ((row * 7 + column * 3) % 11) as f64 / 11.0 - 0.5
+                    };
+                    dense[(row, column)] = value;
+                    dense[(column, row)] = value;
+                }
+            }
+        }
+        let (mut pointers, mut rows, mut values) = (vec![0], Vec::new(), Vec::new());
+        for column in 0..dimension {
+            for row in column..dimension {
+                if dense[(row, column)] != 0.0 {
+                    rows.push(row);
+                    values.push(dense[(row, column)]);
+                }
+            }
+            pointers.push(rows.len());
+        }
+        let pattern = SymmetricPattern::new(dimension, pointers, rows).expect("valid pattern");
+        (pattern, values, dense)
+    }
+
+    #[test]
+    fn inverse_blocks_match_the_dense_inverse_for_both_factor_layouts() {
+        for threshold in [
+            SupernodalThreshold::FORCE_SIMPLICIAL,
+            SupernodalThreshold::FORCE_SUPERNODAL,
+        ] {
+            let (pattern, values, dense) = arrowhead();
+            let inverse = dense.clone().try_inverse().expect("invertible");
+            let params = CholeskySymbolicParams {
+                supernodal_flop_ratio_threshold: threshold,
+                ..Default::default()
+            };
+            let mut cholesky = SparseCholesky::analyze_with(pattern, params).expect("analysis");
+            let (forward, backward) = cholesky.symbolic.perm().expect("ordered").arrays();
+            assert_ne!(
+                forward, backward,
+                "the test needs a permutation unlike its inverse"
+            );
+            assert_eq!(
+                matches!(cholesky.symbolic.raw(), SymbolicCholeskyRaw::Supernodal(_)),
+                threshold == SupernodalThreshold::FORCE_SUPERNODAL
+            );
+            assert!(cholesky.reserve(1) && cholesky.factor(&values));
+            for variables in [&[4][..], &[3, 5], &[1, 17], &[31, 2, 30]] {
+                let block = cholesky.inverse_block::<3>(variables).expect("block");
+                for (a, &first) in variables.iter().enumerate() {
+                    for (b, &second) in variables.iter().enumerate() {
+                        let expected = inverse[(first, second)];
+                        let scale = (inverse[(first, first)] * inverse[(second, second)]).sqrt();
+                        assert!(
+                            (block[a][b] - expected).abs() <= 1e-12 * scale,
+                            "{variables:?} ({a}, {b}): {} vs {expected}",
+                            block[a][b]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_block_refuses_out_of_contract_requests() {
+        let (pattern, values, _) = arrowhead();
+        let mut cholesky = SparseCholesky::analyze(pattern).expect("analysis");
+        // Nothing factored yet.
+        assert!(cholesky.inverse_block::<3>(&[0]).is_none());
+        assert!(cholesky.reserve(1) && cholesky.factor(&values));
+        assert!(cholesky.inverse_block::<3>(&[33]).is_none());
+        assert!(cholesky.inverse_block::<1>(&[0, 1]).is_none());
+    }
 
     /// Lower triangle of the 3x3 matrix [[4, 1, 0], [1, 3, 1], [0, 1, 2]].
     fn lower() -> (SymmetricPattern, Vec<f64>) {

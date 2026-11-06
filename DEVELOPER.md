@@ -127,8 +127,10 @@ pixi run --locked cargo test --locked -p openmvg-ba \
 ```
 
 They exercise camera models, variable masks, controls, gauges, shared poses and intrinsics, and
-transactional failure; the kernel regressions compare the dense, direct sparse and iterative
-paths on the same fixtures. They do not certify memory or accuracy on external datasets.
+transactional failure; the kernel regressions compare the direct sparse and iterative paths on
+the same fixtures, and a full-Jacobian dense Levenberg-Marquardt oracle in the crate's unit tests
+(`dense_oracle`) checks the first step of each against an assembly that shares only the
+objective. They do not certify memory or accuracy on external datasets.
 
 A change meant to leave every result bit-identical must leave the native adjuster's digests
 unchanged. This run, about 100 s, prints one digest per configuration, linear solver and thread

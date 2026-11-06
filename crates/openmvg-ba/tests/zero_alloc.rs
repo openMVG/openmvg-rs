@@ -6,23 +6,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "faer")]
 use openmvg_ba::PoseVariables;
+#[cfg(feature = "faer")]
+use openmvg_ba::kernel::multi_view::sparse::{SparsePointBackSubstitution, SparseTopology};
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::BundleAdjustmentPriors,
-    multi_view::CalibratedBundleAdjustmentProblem, multi_view::FixedVariableBlocks,
+    PinholeCamera, RelativePose, multi_view::CalibratedBundleAdjustmentProblem,
     multi_view::MultiViewMeasurements, multi_view::MultiViewObservationResidual,
     multi_view::MultiViewTrackClassification, multi_view::MultiViewTrackDiagnostics,
-    multi_view::MultiViewTriangulationReport, multi_view::PixelObservation, multi_view::PointPrior,
-    multi_view::PosePrior, multi_view::ScaleGauge, multi_view::TranslationComponent,
-    multi_view::dense::DenseBundleAdjustmentWorkspace, multi_view::self_calibration::RadialCamera,
-    multi_view::self_calibration::SelfCalibratingMeasurements,
-    multi_view::self_calibration::SelfCalibrationWorkspace, two_view::TwoViewMeasurements,
+    multi_view::MultiViewTriangulationReport, multi_view::PixelObservation, multi_view::ScaleGauge,
+    two_view::TwoViewMeasurements,
 };
 #[cfg(feature = "faer")]
 use openmvg_ba::kernel::{
+    multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks, multi_view::PointPrior,
+    multi_view::PosePrior, multi_view::self_calibration::RadialCamera,
+    multi_view::self_calibration::SelfCalibratingMeasurements,
     multi_view::sparse::DirectSchurAssembly, multi_view::sparse::IterativeSchurOptions,
     multi_view::sparse::RetainedCrossPrecision, multi_view::sparse::RetainedSchurMatvec,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace, multi_view::sparse::SparseCameraSolver,
-    multi_view::sparse::SparseSelfCalibrationWorkspace, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{self, NoiseModel, Options};
@@ -124,7 +125,7 @@ fn main() {
         [0.0; 3],
     );
     let third_truth = RelativePose::new(manifold::exp_so3(&[-0.02, 0.04, 0.01]), [-0.6, 0.1, 0.15]);
-    let mut multi_poses = [
+    let multi_poses = [
         identity_pose,
         ba_initial,
         RelativePose::new(
@@ -135,7 +136,7 @@ fn main() {
             [-0.58, 0.09, 0.17],
         ),
     ];
-    let mut multi_points = ba_points;
+    let multi_points = ba_points;
     let multi_truth_poses = [identity_pose, ba_truth, third_truth];
     let multi_observations: [PixelObservation; 24] = std::array::from_fn(|observation| {
         let point = observation / 3;
@@ -163,20 +164,22 @@ fn main() {
     });
     let multi_offsets: [usize; 9] = std::array::from_fn(|point| point * 3);
     let multi_cameras = [ba_camera; 3];
-    let mut multi_workspace = DenseBundleAdjustmentWorkspace::try_new(3, 8).unwrap();
     #[cfg(feature = "faer")]
     let mut sparse_poses = multi_poses;
     #[cfg(feature = "faer")]
     let mut sparse_points = multi_points;
     #[cfg(feature = "faer")]
-    let mut sparse_workspace = SparseBundleAdjustmentWorkspace::try_new(
-        3,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
+    let mut sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
+            3,
+            MultiViewMeasurements::Pixel {
+                observations: &multi_observations,
+                point_offsets: &multi_offsets,
+                cameras: &multi_cameras,
+            },
+            ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::default(),
     )
     .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
@@ -184,14 +187,16 @@ fn main() {
     #[cfg(all(feature = "faer", feature = "parallel"))]
     let mut parallel_direct_points = multi_points;
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let mut parallel_direct_workspace = SparseBundleAdjustmentWorkspace::try_new_with_options(
-        3,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
+    let mut parallel_direct_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
+            3,
+            MultiViewMeasurements::Pixel {
+                observations: &multi_observations,
+                point_offsets: &multi_offsets,
+                cameras: &multi_cameras,
+            },
+            ScaleGauge::FixedBaseline { camera: 1 },
+        ),
         SparseWorkspaceOptions::direct_parallel(2),
     )
     .unwrap();
@@ -200,8 +205,8 @@ fn main() {
     #[cfg(feature = "faer")]
     let mut iterative_sparse_points = multi_points;
     #[cfg(feature = "faer")]
-    let mut iterative_sparse_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_camera_solver(
+    let mut iterative_sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -209,9 +214,10 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
-            SparseCameraSolver::IterativeSchur,
-        )
-        .unwrap();
+        ),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     iterative_sparse_workspace
         .try_reserve_direct_storage()
@@ -221,8 +227,8 @@ fn main() {
     #[cfg(feature = "faer")]
     let mut retained_only_points = multi_points;
     #[cfg(feature = "faer")]
-    let mut retained_only_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
+    let mut retained_only_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -230,16 +236,19 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     let mut f32_retained_poses = multi_poses;
     #[cfg(feature = "faer")]
     let mut f32_retained_points = multi_points;
     #[cfg(feature = "faer")]
-    let mut f32_retained_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
+    let mut f32_retained_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -247,18 +256,21 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_cross_precision(RetainedCrossPrecision::F32)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     let mut recomputed_schur_poses = multi_poses;
     #[cfg(feature = "faer")]
     let mut recomputed_schur_points = multi_points;
     #[cfg(feature = "faer")]
-    let mut recomputed_schur_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
+    let mut recomputed_schur_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -266,11 +278,14 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Recomputed)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     recomputed_schur_workspace
         .try_reserve_direct_storage()
@@ -280,8 +295,8 @@ fn main() {
     #[cfg(all(feature = "faer", feature = "parallel"))]
     let mut parallel_recomputed_points = multi_points;
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let mut parallel_recomputed_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
+    let mut parallel_recomputed_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -289,11 +304,14 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::RecomputedParallel { threads: 2 })
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
     parallel_recomputed_workspace
         .try_reserve_direct_storage()
@@ -303,8 +321,8 @@ fn main() {
     #[cfg(all(feature = "faer", feature = "parallel"))]
     let mut point_major_points = multi_points;
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let mut point_major_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
+    let mut point_major_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             3,
             MultiViewMeasurements::Pixel {
                 observations: &multi_observations,
@@ -312,16 +330,21 @@ fn main() {
                 cameras: &multi_cameras,
             },
             ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 })
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
+    #[cfg(feature = "faer")]
     let self_truth_cameras = [
         RadialCamera::new(500.0, 0.02, -0.005),
         RadialCamera::new(520.0, -0.015, 0.004),
         RadialCamera::new(480.0, 0.01, -0.003),
     ];
+    #[cfg(feature = "faer")]
     let self_observations: [PixelObservation; 24] = std::array::from_fn(|observation| {
         let point = observation / 3;
         let camera = observation % 3;
@@ -355,14 +378,12 @@ fn main() {
             normalized.map(|coordinate| camera_model.focal * distortion * coordinate),
         )
     });
-    let mut self_poses = multi_poses;
-    let mut self_points = multi_points;
-    let mut self_cameras = [
+    #[cfg(feature = "faer")]
+    let self_cameras = [
         RadialCamera::new(510.0, 0.018, -0.004),
         RadialCamera::new(510.0, -0.012, 0.003),
         RadialCamera::new(490.0, 0.012, -0.004),
     ];
-    let mut self_workspace = SelfCalibrationWorkspace::try_new(3, 8).unwrap();
     #[cfg(feature = "faer")]
     let mut sparse_self_poses = multi_poses;
     #[cfg(feature = "faer")]
@@ -370,11 +391,15 @@ fn main() {
     #[cfg(feature = "faer")]
     let mut sparse_self_cameras = self_cameras;
     #[cfg(feature = "faer")]
-    let mut sparse_self_workspace = SparseSelfCalibrationWorkspace::try_new(
-        3,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        FixedVariableBlocks::NONE,
+    let mut sparse_self_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            3,
+            3,
+            &[0, 1, 2],
+            SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+            ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::direct(),
     )
     .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
@@ -384,15 +409,17 @@ fn main() {
     #[cfg(all(feature = "faer", feature = "parallel"))]
     let mut parallel_direct_self_cameras = self_cameras;
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let mut parallel_direct_self_workspace =
-        SparseSelfCalibrationWorkspace::try_new_with_direct_assembly(
+    let mut parallel_direct_self_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
             3,
+            3,
+            &[0, 1, 2],
             SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
             ScaleGauge::FixedBaseline { camera: 1 },
-            FixedVariableBlocks::NONE,
-            DirectSchurAssembly::Parallel { threads: 2 },
-        )
-        .unwrap();
+        ),
+        SparseWorkspaceOptions::direct_parallel(2),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     let mut retained_self_poses = multi_poses;
     #[cfg(feature = "faer")]
@@ -400,19 +427,23 @@ fn main() {
     #[cfg(feature = "faer")]
     let mut retained_self_cameras = self_cameras;
     #[cfg(feature = "faer")]
-    let mut retained_self_workspace =
-        SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
+    let mut retained_self_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
             3,
+            3,
+            &[0, 1, 2],
             SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
             ScaleGauge::FixedBaseline { camera: 1 },
-            FixedVariableBlocks::NONE,
-            IterativeSchurOptions::new().with_matvec(if cfg!(feature = "parallel") {
+        ),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new().with_matvec(
+            if cfg!(feature = "parallel") {
                 RetainedSchurMatvec::PointMajorParallel { threads: 2 }
             } else {
                 RetainedSchurMatvec::Fused
-            }),
-        )
-        .unwrap();
+            },
+        )),
+    )
+    .unwrap();
     #[cfg(feature = "faer")]
     let mut recomputed_self_poses = multi_poses;
     #[cfg(feature = "faer")]
@@ -420,33 +451,38 @@ fn main() {
     #[cfg(feature = "faer")]
     let mut recomputed_self_cameras = self_cameras;
     #[cfg(feature = "faer")]
-    let mut recomputed_self_workspace =
-        SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
+    let mut recomputed_self_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
             3,
+            3,
+            &[0, 1, 2],
             SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
             ScaleGauge::FixedBaseline { camera: 1 },
-            FixedVariableBlocks::NONE,
+        ),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new().with_matvec(RetainedSchurMatvec::Recomputed),
-        )
-        .unwrap();
-    let mut grouped_poses = multi_poses;
-    let mut grouped_points = multi_points;
-    let mut grouped_cameras = self_cameras;
-    let grouped_assignment = [0, 1, 2];
-    let mut grouped_workspace = SelfCalibrationWorkspace::try_new(3, 8).unwrap();
+        ),
+    )
+    .unwrap();
+    #[cfg(feature = "faer")]
     let fixed_poses = [false, false, true];
+    #[cfg(feature = "faer")]
     let fixed_points = [true, false, false, false, false, false, false, false];
+    #[cfg(feature = "faer")]
     let identity6 = std::array::from_fn(|row| {
         std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
     });
+    #[cfg(feature = "faer")]
     let identity3 = std::array::from_fn(|row| {
         std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
     });
+    #[cfg(feature = "faer")]
     let pose_priors = [PosePrior {
         camera: 1,
         mean: ba_truth,
         sqrt_information: identity6,
     }];
+    #[cfg(feature = "faer")]
     let point_priors = [PointPrior {
         point: 1,
         mean: ba_truth_points[1],
@@ -460,17 +496,40 @@ fn main() {
         },
         ScaleGauge::FixedBaseline { camera: 1 },
     );
+    #[cfg(feature = "faer")]
     let factor_problem = CalibratedBundleAdjustmentProblem::new(
         MultiViewMeasurements::Pixel {
             observations: &multi_observations,
             point_offsets: &multi_offsets,
             cameras: &multi_cameras,
         },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
+        // The fixed camera and point and the priors set the scale.
+        ScaleGauge::Free,
     );
+    #[cfg(feature = "faer")]
+    let factor_fixed = FixedVariableBlocks {
+        camera_poses: &fixed_poses,
+        points: &fixed_points,
+        intrinsics: &[],
+        intrinsic_dimensions: &[],
+    };
+    #[cfg(feature = "faer")]
+    let factor_priors = BundleAdjustmentPriors {
+        poses: &pose_priors,
+        points: &point_priors,
+        intrinsics: &[],
+    };
+    #[cfg(feature = "faer")]
+    let mut factor_poses = multi_poses;
+    #[cfg(feature = "faer")]
+    let mut factor_points = multi_points;
+    #[cfg(feature = "faer")]
+    let mut factor_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(3, factor_problem.measurements(), factor_problem.gauge())
+            .with_fixed_blocks(factor_fixed),
+        SparseWorkspaceOptions::default(),
+    )
+    .unwrap();
     let mut observation_residuals = [MultiViewObservationResidual::default(); 24];
     let mut track_diagnostics = [MultiViewTrackDiagnostics::default(); 8];
     let mut observation_inliers = [false; 24];
@@ -500,9 +559,10 @@ fn main() {
             PoseVariables::FREE,
             PoseVariables::FIXED.with_translation(true),
         ];
+        // Camera 0 and point 0 fixed, so the grouped and sharded assemblies carry a fixed point.
         let fixed = FixedVariableBlocks {
             camera_poses: &[true, false, false],
-            points: &[false; 8],
+            points: &[true, false, false, false, false, false, false, false],
             intrinsics: &[],
             intrinsic_dimensions: &[],
         };
@@ -521,32 +581,40 @@ fn main() {
             point_offsets: &multi_offsets,
             cameras: &distorted_cameras,
         };
-        // Without `parallel` the point-major operator would spawn scoped threads.
+        // Without `parallel` the point-major operator runs its shards in order.
         let iterative = IterativeSchurOptions::new()
             .with_relative_tolerance(1e-1)
             .with_direct_fallback(false)
-            .with_matvec(if cfg!(feature = "parallel") {
-                RetainedSchurMatvec::PointMajorParallel { threads: 2 }
-            } else {
-                RetainedSchurMatvec::Fused
-            });
+            .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 });
+        // Camera 0 fixed, the others translation-only: the translation-only operator.
+        let translation_masks = [
+            PoseVariables::FIXED,
+            PoseVariables::FIXED.with_translation(true),
+            PoseVariables::FIXED.with_translation(true),
+        ];
         let mut cases = [
-            (pixel, SparseWorkspaceOptions::direct_auto()),
-            (pixel, SparseWorkspaceOptions::direct_parallel(2)),
-            (pixel, SparseWorkspaceOptions::iterative_schur(iterative)),
-            (distorted, SparseWorkspaceOptions::direct_auto()),
+            (pixel, &masks, SparseWorkspaceOptions::direct_auto()),
+            (pixel, &masks, SparseWorkspaceOptions::direct_parallel(2)),
+            (
+                pixel,
+                &masks,
+                SparseWorkspaceOptions::iterative_schur(iterative),
+            ),
+            (pixel, &masks, SparseWorkspaceOptions::auto()),
+            (
+                pixel,
+                &translation_masks,
+                SparseWorkspaceOptions::direct_auto(),
+            ),
+            (distorted, &masks, SparseWorkspaceOptions::direct_auto()),
         ]
-        .map(|(measurements, options)| {
-            let workspace =
-                SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                    3,
-                    measurements,
-                    gauge,
-                    fixed,
-                    &masks,
-                    options,
-                )
-                .unwrap();
+        .map(|(measurements, masks, options)| {
+            let workspace = SparseWorkspace::try_new(
+                SparseTopology::calibrated_with_pose_masks(3, measurements, gauge, masks)
+                    .with_fixed_blocks(fixed),
+                options,
+            )
+            .unwrap();
             (measurements, workspace)
         });
         // The iterative workspace keeps its exact final-rank storage lazy, like the iterative
@@ -557,33 +625,35 @@ fn main() {
         let self_measurements =
             SelfCalibratingMeasurements::new(&self_observations, &multi_offsets);
         let direct = |assembly| {
-            SparseSelfCalibrationWorkspace::try_new_grouped_with_direct_assembly(
-                3,
-                2,
-                &[0, 0, 1],
-                self_measurements,
-                gauge,
-                self_fixed,
-                assembly,
+            SparseWorkspace::try_new(
+                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
+                    .with_fixed_blocks(self_fixed),
+                SparseWorkspaceOptions::direct_with_assembly(
+                    SparsePointBackSubstitution::Cached,
+                    assembly,
+                ),
             )
         };
         let grouped = [
             direct(DirectSchurAssembly::Auto),
             direct(DirectSchurAssembly::Parallel { threads: 2 }),
-            SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
-                3,
-                2,
-                &[0, 0, 1],
-                self_measurements,
-                gauge,
-                self_fixed,
-                iterative,
+            SparseWorkspace::try_new(
+                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
+                    .with_fixed_blocks(self_fixed),
+                SparseWorkspaceOptions::iterative_schur(iterative),
+            ),
+            SparseWorkspace::try_new(
+                SparseTopology::grouped(3, 2, &[0, 0, 1], self_measurements, gauge)
+                    .with_fixed_blocks(self_fixed),
+                SparseWorkspaceOptions::auto(),
             ),
         ]
         .map(Result::unwrap);
         let start = (multi_poses, multi_points, self_cameras);
         (start, fixed, self_fixed, cases, grouped)
     };
+    // Each sparse solve runs on its workspace's pool, so the pool's job queue takes one job per
+    // solve, far fewer than the 63 its first block holds, and allocates nothing.
     ALLOCATIONS.store(0, Ordering::SeqCst);
     let _ = multi_problem
         .evaluate(
@@ -623,27 +693,22 @@ fn main() {
             Options::l2(2),
         )
         .unwrap();
-    let _ = openmvg_ba::kernel::multi_view::dense::refine_ba_multi_view_dense_with_factors(
-        &mut multi_poses,
-        &mut multi_points,
-        factor_problem.measurements(),
-        factor_problem.gauge(),
-        FixedVariableBlocks {
-            camera_poses: &fixed_poses,
-            points: &fixed_points,
-            intrinsics: &[],
-            intrinsic_dimensions: &[],
-        },
-        BundleAdjustmentPriors {
-            poses: &pose_priors,
-            points: &point_priors,
-            intrinsics: &[],
-        },
-        &mut multi_workspace,
-        Options::l2(2),
-        factor_problem.noise(),
-    )
-    .unwrap();
+    #[cfg(feature = "faer")]
+    let _ = factor_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
+                &mut factor_poses,
+                &mut factor_points,
+                factor_problem.measurements(),
+                factor_problem.gauge(),
+                factor_fixed,
+                factor_priors,
+                workspace,
+                Options::l2(2),
+                factor_problem.noise(),
+            )
+        })
+        .unwrap();
     let _ = openmvg_ba::kernel::two_view::refine_ba_2view(
         &ba_initial,
         &mut ba_points,
@@ -667,218 +732,229 @@ fn main() {
         NoiseModel::Unit,
     )
     .unwrap();
-    let _ = openmvg_ba::kernel::multi_view::dense::refine_ba_multi_view_dense(
-        &mut multi_poses,
-        &mut multi_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut multi_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut sparse_poses,
-        &mut sparse_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut sparse_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = sparse_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut sparse_poses,
+                &mut sparse_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut parallel_direct_poses,
-        &mut parallel_direct_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut parallel_direct_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = parallel_direct_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut parallel_direct_poses,
+                &mut parallel_direct_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut point_major_poses,
-        &mut point_major_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut point_major_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = point_major_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut point_major_poses,
+                &mut point_major_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut iterative_sparse_poses,
-        &mut iterative_sparse_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut iterative_sparse_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = iterative_sparse_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut iterative_sparse_poses,
+                &mut iterative_sparse_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut retained_only_poses,
-        &mut retained_only_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut retained_only_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = retained_only_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut retained_only_poses,
+                &mut retained_only_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut f32_retained_poses,
-        &mut f32_retained_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut f32_retained_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = f32_retained_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut f32_retained_poses,
+                &mut f32_retained_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut recomputed_schur_poses,
-        &mut recomputed_schur_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut recomputed_schur_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = recomputed_schur_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut recomputed_schur_poses,
+                &mut recomputed_schur_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
-        &mut parallel_recomputed_poses,
-        &mut parallel_recomputed_points,
-        MultiViewMeasurements::Pixel {
-            observations: &multi_observations,
-            point_offsets: &multi_offsets,
-            cameras: &multi_cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut parallel_recomputed_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
-    let _ = openmvg_ba::kernel::multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense(
-        &mut self_poses,
-        &mut self_points,
-        &mut self_cameras,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut self_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = parallel_recomputed_workspace
+        .install(|workspace| {
+            openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse(
+                &mut parallel_recomputed_poses,
+                &mut parallel_recomputed_points,
+                MultiViewMeasurements::Pixel {
+                    observations: &multi_observations,
+                    point_offsets: &multi_offsets,
+                    cameras: &multi_cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_sparse(
-        &mut sparse_self_poses,
-        &mut sparse_self_points,
-        &mut sparse_self_cameras,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut sparse_self_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = sparse_self_workspace
+        .install(|workspace| {
+            refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut sparse_self_poses,
+                &mut sparse_self_points,
+                &mut sparse_self_cameras,
+                &[0, 1, 2],
+                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                ScaleGauge::FixedBaseline { camera: 1 },
+                FixedVariableBlocks::NONE,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(all(feature = "faer", feature = "parallel"))]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_sparse(
-        &mut parallel_direct_self_poses,
-        &mut parallel_direct_self_points,
-        &mut parallel_direct_self_cameras,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut parallel_direct_self_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = parallel_direct_self_workspace
+        .install(|workspace| {
+            refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut parallel_direct_self_poses,
+                &mut parallel_direct_self_points,
+                &mut parallel_direct_self_cameras,
+                &[0, 1, 2],
+                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                ScaleGauge::FixedBaseline { camera: 1 },
+                FixedVariableBlocks::NONE,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_sparse(
-        &mut retained_self_poses,
-        &mut retained_self_points,
-        &mut retained_self_cameras,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut retained_self_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = retained_self_workspace
+        .install(|workspace| {
+            refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut retained_self_poses,
+                &mut retained_self_points,
+                &mut retained_self_cameras,
+                &[0, 1, 2],
+                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                ScaleGauge::FixedBaseline { camera: 1 },
+                FixedVariableBlocks::NONE,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
-    let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_sparse(
-        &mut recomputed_self_poses,
-        &mut recomputed_self_points,
-        &mut recomputed_self_cameras,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut recomputed_self_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
-    let _ = openmvg_ba::kernel::multi_view::self_calibration::refine_ba_multi_view_self_calibrating_grouped_dense(
-        &mut grouped_poses,
-        &mut grouped_points,
-        &mut grouped_cameras,
-        &grouped_assignment,
-        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut grouped_workspace,
-        Options::l2(2),
-        NoiseModel::Unit,
-    )
-    .unwrap();
+    let _ = recomputed_self_workspace
+        .install(|workspace| {
+            refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                &mut recomputed_self_poses,
+                &mut recomputed_self_points,
+                &mut recomputed_self_cameras,
+                &[0, 1, 2],
+                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                ScaleGauge::FixedBaseline { camera: 1 },
+                FixedVariableBlocks::NONE,
+                BundleAdjustmentPriors::NONE,
+                workspace,
+                Options::l2(2),
+                NoiseModel::Unit,
+            )
+        })
+        .unwrap();
     #[cfg(feature = "faer")]
     {
         let gauge = ScaleGauge::FixedBaseline { camera: 1 };
         for (measurements, workspace) in &mut native_cases {
             let (mut poses, mut points, _) = native_start;
             let _ =
-                openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
+                workspace.install(|workspace| openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_sparse_with_factors(
                     &mut poses,
                     &mut points,
                     *measurements,
@@ -888,26 +964,29 @@ fn main() {
                     workspace,
                     Options::l2(2),
                     NoiseModel::Unit,
-                )
+                ))
                 .unwrap();
         }
         for workspace in &mut native_grouped {
             let (mut poses, mut points, cameras) = native_start;
             let mut groups = [cameras[0], cameras[2]];
-            let _ = openmvg_ba::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
-                &mut poses,
-                &mut points,
-                &mut groups,
-                &[0, 0, 1],
-                SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
-                gauge,
-                native_self_fixed,
-                BundleAdjustmentPriors::NONE,
-                workspace,
-                Options::l2(2),
-                NoiseModel::Unit,
-            )
-            .unwrap();
+            let _ = workspace
+                .install(|workspace| {
+                    refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+                        &mut poses,
+                        &mut points,
+                        &mut groups,
+                        &[0, 0, 1],
+                        SelfCalibratingMeasurements::new(&self_observations, &multi_offsets),
+                        gauge,
+                        native_self_fixed,
+                        BundleAdjustmentPriors::NONE,
+                        workspace,
+                        Options::l2(2),
+                        NoiseModel::Unit,
+                    )
+                })
+                .unwrap();
         }
     }
 

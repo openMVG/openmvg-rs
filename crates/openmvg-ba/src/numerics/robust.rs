@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Allocation-free robust losses for iteratively reweighted least squares.
+//! Huber and Cauchy losses and their square-root IRLS weights `√(ρ′(r) / r)`.
+//!
+//! [`crate::numerics::refine`] explains how the weights enter Gauss-Newton.
 
 /// Huber cost with transition point `delta`.
 #[inline(always)]

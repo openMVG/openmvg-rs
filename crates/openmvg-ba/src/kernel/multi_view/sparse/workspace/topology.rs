@@ -4,6 +4,7 @@
 //! Gauge, fixed-block, and intrinsic-group layout policy.
 
 use super::super::super::BundleAdjustmentBlock;
+use crate::kernel::multi_view::schur::VariableLayout;
 use crate::kernel::multi_view::{
     CameraPoseVariables, FixedVariableBlocks, MultiViewBundleAdjustmentError, ScaleGauge,
 };
@@ -187,7 +188,7 @@ impl SparseProblemSignature {
 
 pub(in crate::kernel::multi_view::sparse) struct SelfCalibrationSignature {
     intrinsic_group_count: usize,
-    camera_to_group: Option<Vec<usize>>,
+    camera_to_group: Vec<usize>,
     intrinsic_dimensions: Vec<usize>,
 }
 
@@ -195,13 +196,11 @@ impl SelfCalibrationSignature {
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         camera_count: usize,
         intrinsic_group_count: usize,
-        camera_to_group: Option<&[usize]>,
+        camera_to_group: &[usize],
         fixed: FixedVariableBlocks<'_>,
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
         let fixed_intrinsics = fixed.intrinsics;
-        if let Some(camera_to_group) = camera_to_group {
-            validate_group_topology(camera_count, intrinsic_group_count, camera_to_group)?;
-        }
+        validate_group_topology(camera_count, intrinsic_group_count, camera_to_group)?;
         if !fixed_intrinsics.is_empty() && fixed_intrinsics.len() != intrinsic_group_count {
             return Err(MultiViewBundleAdjustmentError::FixedBlockCountMismatch {
                 block: BundleAdjustmentBlock::RadialIntrinsics,
@@ -220,7 +219,7 @@ impl SelfCalibrationSignature {
         }
         Ok(Self {
             intrinsic_group_count,
-            camera_to_group: camera_to_group.map(ToOwned::to_owned),
+            camera_to_group: camera_to_group.to_owned(),
             intrinsic_dimensions: intrinsic_dimensions(fixed, intrinsic_group_count),
         })
     }
@@ -228,11 +227,11 @@ impl SelfCalibrationSignature {
     pub(in crate::kernel::multi_view::sparse) fn matches(
         &self,
         intrinsic_group_count: usize,
-        camera_to_group: Option<&[usize]>,
+        camera_to_group: &[usize],
         fixed: FixedVariableBlocks<'_>,
     ) -> bool {
         self.intrinsic_group_count == intrinsic_group_count
-            && self.camera_to_group.as_deref() == camera_to_group
+            && self.camera_to_group == camera_to_group
             && (fixed.intrinsics.is_empty() || fixed.intrinsics.len() == intrinsic_group_count)
             && (fixed.intrinsic_dimensions.is_empty()
                 || fixed.intrinsic_dimensions.len() == intrinsic_group_count)
@@ -247,8 +246,8 @@ impl SelfCalibrationSignature {
         self.intrinsic_group_count
     }
 
-    pub(in crate::kernel::multi_view::sparse) fn camera_to_group(&self) -> Option<&[usize]> {
-        self.camera_to_group.as_deref()
+    pub(in crate::kernel::multi_view::sparse) fn camera_to_group(&self) -> &[usize] {
+        &self.camera_to_group
     }
 }
 
@@ -275,7 +274,7 @@ impl ReducedLayout {
                 || (!fixed_camera_poses.is_empty() && fixed_camera_poses[camera])
             {
                 0
-            } else if matches!(gauge, ScaleGauge::FixedBaseline { camera: fixed } | ScaleGauge::FixedTranslationComponent { camera: fixed, .. } if fixed == camera)
+            } else if matches!(gauge, ScaleGauge::FixedBaseline { camera: fixed } if fixed == camera)
             {
                 match pose_variables {
                     CameraPoseVariables::RotationAndTranslation => 5,
@@ -325,9 +324,7 @@ impl ReducedLayout {
         for (camera, &mask) in masks.iter().enumerate() {
             let fixed = !fixed_camera_poses.is_empty() && fixed_camera_poses[camera];
             let constrained_translation = matches!(gauge,
-                ScaleGauge::FixedBaseline { camera: selected }
-                | ScaleGauge::FixedTranslationComponent { camera: selected, .. }
-                if camera == selected);
+                ScaleGauge::FixedBaseline { camera: selected } if camera == selected);
             let dimension = if fixed || mask.is_fixed() {
                 0
             } else {
@@ -356,8 +353,7 @@ impl ReducedLayout {
     ) -> Result<Self, MultiViewBundleAdjustmentError> {
         let gauge_camera = match gauge {
             ScaleGauge::Free => None,
-            ScaleGauge::FixedBaseline { camera }
-            | ScaleGauge::FixedTranslationComponent { camera, .. } => Some(camera),
+            ScaleGauge::FixedBaseline { camera } => Some(camera),
         };
         let mut dimension = 0usize;
         let mut camera_offsets = vec![0; camera_count];
@@ -398,6 +394,22 @@ impl ReducedLayout {
 
     pub(in crate::kernel::multi_view::sparse) const fn dimension(&self) -> usize {
         self.dimension
+    }
+
+    /// The reduced system's blocks, one pose block per camera then one block per free intrinsic
+    /// group, each camera with the pose chart `signature` gives it.
+    pub(in crate::kernel::multi_view::sparse) fn variable_layout<'a>(
+        &'a self,
+        signature: &'a SparseProblemSignature,
+    ) -> VariableLayout<'a> {
+        VariableLayout {
+            offsets: &self.camera_offsets,
+            pose_dimensions: &self.camera_dimensions,
+            intrinsic_offsets: &self.intrinsic_offsets,
+            intrinsic_dimensions: &self.intrinsic_dimensions,
+            pose_masks: signature.pose_masks(),
+            pose_variables: signature.pose_variables(),
+        }
     }
 
     pub(in crate::kernel::multi_view::sparse) fn camera_offsets(&self) -> &[usize] {

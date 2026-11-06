@@ -137,6 +137,7 @@ pub struct SparseExecutionDecision {
     pub(super) estimated_cached_retained_bytes: Option<usize>,
     pub(super) estimated_recomputed_retained_bytes: Option<usize>,
     pub(super) selected_workspace_bytes: usize,
+    pub(super) budgeted_workspace_bytes: usize,
     pub(super) direct_assembly_threads: Option<usize>,
     pub(super) retained_threads: Option<usize>,
 }
@@ -186,8 +187,16 @@ impl SparseExecutionDecision {
     }
 
     /// Solver-specific workspace bytes actually reserved after construction.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn selected_workspace_bytes(self) -> usize {
         self.selected_workspace_bytes
+    }
+
+    /// [`Self::selected_workspace_bytes`] with every Auto worker the topology admits: equal on
+    /// a pool at least that wide, larger on a narrower one, which allocates fewer workers.
+    /// Budget checks compare this figure, so they decide alike on every host.
+    pub const fn budgeted_workspace_bytes(self) -> usize {
+        self.budgeted_workspace_bytes
     }
 
     /// Resolved deterministic direct-assembly worker count.
@@ -263,10 +272,10 @@ pub enum DirectSchurAssembly {
 /// Camera-system solver used by the sparse bundle-adjustment workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SparseCameraSolver {
-    /// Exact sparse Cholesky through faer. This remains the default.
+    /// Exact sparse Cholesky through faer; the default.
     #[default]
     DirectLlt,
-    /// Residual-bounded retained Schur-PCG with an exact LLT fallback.
+    /// Retained Schur-PCG to a relative residual, with an exact LLT fallback.
     ///
     /// The solver retains compact point and camera blocks and avoids forming
     /// the Schur matrix on successful attempts. Schur-Jacobi-preconditioned
@@ -276,7 +285,7 @@ pub enum SparseCameraSolver {
     /// is retried by LM at higher damping; only a failed linear
     /// residual/curvature guard uses exact LLT. Direct numerical storage is
     /// allocated lazily for that fallback and final rank diagnostics, then reused. Call
-    /// `SparseBundleAdjustmentWorkspace::try_reserve_direct_storage` before
+    /// `SparseWorkspace::try_reserve_direct_storage` before
     /// solving when allocation-free fallback and diagnostics are required. If
     /// unreserved lazy fallback storage cannot be prepared after an earlier
     /// accepted step, that linear attempt is rejected instead of returning a
@@ -287,7 +296,7 @@ pub enum SparseCameraSolver {
 }
 
 impl SparseCameraSolver {
-    /// Whether this solver uses the retained matrix-free Schur operator.
+    /// Whether this solver applies `S` without forming it.
     pub const fn uses_retained_schur(self) -> bool {
         !matches!(self, Self::DirectLlt)
     }
@@ -324,11 +333,13 @@ pub enum RetainedSchurMatvec {
     /// when cached iterative storage exceeds the workspace memory budget.
     Recomputed,
     /// Parallel recomputation with one preallocated camera accumulator and
-    /// analytic-Jacobian scratch arena per worker.
+    /// analytic-Jacobian scratch arena per shard.
     ///
-    /// Point ranges are observation-balanced and reduced in worker order. With
-    /// the `parallel` feature, a persistent fixed-size Rayon pool executes the
-    /// operator; otherwise threads are scoped per application. [`Self::Auto`]
+    /// The shards are observation-balanced point ranges that the topology
+    /// alone defines, reduced in shard order, so the result does not depend on
+    /// `threads`. With the `parallel` feature, a persistent fixed-size Rayon
+    /// pool executes the operator; without it the same shards run in order.
+    /// [`Self::Auto`]
     /// never resolves to it; the automatic calibrated execution plan selects it
     /// under the memory budget when parallel workers fit. `threads` must be
     /// positive. Parallel recomputation is currently calibrated-BA only.
@@ -338,11 +349,11 @@ pub enum RetainedSchurMatvec {
     },
     /// Lock-free point-major operator with reusable camera accumulators.
     ///
-    /// Self-calibration uses topology-defined logical shards and reduces them
-    /// in a fixed order, independent of the executor width. With the
-    /// `parallel` feature, a fixed-size pool executes those shards; the same
-    /// pool and preallocated worker-local blocks also parallelize calibrated
-    /// retained assembly. It does not construct a second visibility index.
+    /// It runs topology-defined logical shards, each with its own
+    /// preallocated blocks, and reduces them in a fixed order, independent of
+    /// the executor width. The same shards assemble the retained blocks. With
+    /// the `parallel` feature, a fixed-size pool executes them; without it
+    /// they run in order. It does not construct a second visibility index.
     /// `threads` must be positive.
     #[cfg_attr(
         not(any(test, feature = "unstable-internals")),
@@ -355,12 +366,12 @@ pub enum RetainedSchurMatvec {
     /// Resolve once from topology and available parallelism at workspace
     /// construction. The gate keeps the fused path below 32,768
     /// observations and otherwise selects point-major execution. Eligible
-    /// self-calibration problems retain the same numerical shards at one
-    /// thread so their arithmetic is stable across executor widths. With the
-    /// `parallel` feature, the active Rayon pool size and a conservative
-    /// parallel-scratch budget bound the executor to at most 32 workers and
-    /// 128 MiB. Without that feature, Auto remains fused; explicit parallel
-    /// policies still use scoped threads.
+    /// problems retain the same numerical shards at one thread so their
+    /// arithmetic is stable across executor widths. With the `parallel`
+    /// feature, the active Rayon pool size and a conservative parallel-scratch
+    /// budget bound the executor to at most 32 workers and 128 MiB. Without
+    /// that feature, Auto remains fused; explicit parallel policies run their
+    /// shards in order.
     Auto,
 }
 
@@ -505,7 +516,7 @@ impl Default for IterativeSchurOptions {
     }
 }
 
-/// Valid construction policies for a calibrated sparse workspace.
+/// Valid construction policies for a sparse workspace.
 ///
 /// This is the compact alternative to backend-specific constructors. Each
 /// variant contains only controls that the selected camera solver uses.
@@ -526,10 +537,6 @@ pub enum SparseWorkspaceOptions {
         point_back_substitution: SparsePointBackSubstitution,
     },
     /// Exact sparse Cholesky with an explicit direct-assembly policy.
-    #[cfg_attr(
-        not(any(test, feature = "unstable-internals")),
-        allow(dead_code, reason = "selected by the oracle and parallel benches")
-    )]
     DirectWithAssembly {
         /// Memory/speed policy used after the camera solve.
         point_back_substitution: SparsePointBackSubstitution,
@@ -554,7 +561,7 @@ impl SparseWorkspaceOptions {
 
     /// Automatically select a primary backend with an explicit soft
     /// workspace-memory policy.
-    #[cfg(feature = "unstable-internals")]
+    #[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
     pub const fn auto_with_memory_budget(memory_budget: SparseWorkspaceMemoryBudget) -> Self {
         Self::Auto {
             memory_budget,
@@ -592,7 +599,6 @@ impl SparseWorkspaceOptions {
     }
 
     /// Exact LLT with an explicit direct-Schur assembly policy.
-    #[cfg(any(test, feature = "unstable-internals", feature = "parallel"))]
     pub const fn direct_with_assembly(
         point_back_substitution: SparsePointBackSubstitution,
         assembly: DirectSchurAssembly,
@@ -631,8 +637,9 @@ impl SparseWorkspaceOptions {
     /// Analytic point/camera cross rows and point back-substitution are
     /// recomputed instead of cached, and exact final camera-rank diagnostics
     /// are disabled. Exact LLT storage may still be allocated lazily if a PCG
-    /// residual or curvature guard requires fallback. More workers use more
-    /// preallocated camera-side scratch; `threads` must be positive.
+    /// residual or curvature guard requires fallback. Each topology shard
+    /// preallocates its own camera-side scratch; `threads` sets only the
+    /// executor width and must be positive.
     /// Successful purely iterative solves report
     /// [`SparseCameraRankAssessment::NotAssessed`]; commit-gated SfM workflows
     /// requiring affirmative rank evidence should configure
@@ -763,92 +770,6 @@ impl SparseBundleAdjustmentDiagnostics {
     }
 }
 
-/// Allocation-free aggregate evidence about nonlinear LM attempts.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SparseNonlinearDiagnostics {
-    /// Attempts rejected because Schur assembly was not finite or invertible.
-    pub linearization_failures: usize,
-    /// Attempts rejected because the camera-system solve failed its numerical guard.
-    pub linear_solve_failures: usize,
-    /// Attempts rejected because point back-substitution or candidate evaluation failed.
-    pub candidate_failures: usize,
-    /// Finite candidate steps rejected by the LM gain-ratio test.
-    pub gain_rejections: usize,
-    /// Largest Euclidean norm of any pose-local step proposed during the solve.
-    pub maximum_pose_step_norm: f64,
-    /// Largest Euclidean norm of any intrinsic-local step proposed during the solve.
-    pub maximum_intrinsic_step_norm: f64,
-    /// Largest root-mean-square point-local step proposed during the solve.
-    pub maximum_point_step_rms: f64,
-    /// Actual objective reduction from the last finite candidate trial.
-    pub last_actual_reduction: Option<f64>,
-    /// Predicted quadratic-model reduction from the last finite candidate trial.
-    pub last_predicted_reduction: Option<f64>,
-    /// Smallest finite gain ratio observed during candidate testing.
-    pub minimum_gain_ratio: Option<f64>,
-    /// Largest finite gain ratio observed during candidate testing.
-    pub maximum_gain_ratio: Option<f64>,
-}
-
-impl SparseNonlinearDiagnostics {
-    pub(super) fn record_reduced_step(
-        &mut self,
-        step: &[f64],
-        pose_offsets: &[usize],
-        pose_dimensions: &[usize],
-        intrinsic_offsets: &[usize],
-        intrinsic_dimensions: &[usize],
-    ) {
-        self.maximum_pose_step_norm = self.maximum_pose_step_norm.max(maximum_block_norm(
-            step,
-            pose_offsets,
-            pose_dimensions,
-        ));
-        self.maximum_intrinsic_step_norm = self.maximum_intrinsic_step_norm.max(
-            maximum_block_norm(step, intrinsic_offsets, intrinsic_dimensions),
-        );
-    }
-
-    pub(super) fn record_candidate(
-        &mut self,
-        point_step_rms: f64,
-        actual_reduction: f64,
-        predicted_reduction: f64,
-    ) {
-        self.maximum_point_step_rms = self.maximum_point_step_rms.max(point_step_rms);
-        self.last_actual_reduction = Some(actual_reduction);
-        self.last_predicted_reduction = Some(predicted_reduction);
-        let gain = actual_reduction / predicted_reduction;
-        if gain.is_finite() {
-            self.minimum_gain_ratio = Some(
-                self.minimum_gain_ratio
-                    .map_or(gain, |minimum| minimum.min(gain)),
-            );
-            self.maximum_gain_ratio = Some(
-                self.maximum_gain_ratio
-                    .map_or(gain, |maximum| maximum.max(gain)),
-            );
-        }
-    }
-}
-
-fn maximum_block_norm(step: &[f64], offsets: &[usize], dimensions: &[usize]) -> f64 {
-    offsets
-        .iter()
-        .copied()
-        .zip(dimensions.iter().copied())
-        .filter(|(_, dimension)| *dimension > 0)
-        .map(|(offset, dimension)| {
-            step[offset..offset + dimension]
-                .iter()
-                .map(|value| value * value)
-                .sum::<f64>()
-                .sqrt()
-        })
-        .fold(0.0, f64::max)
-}
-
 /// Outcome of an in-place sparse multi-view solve.
 #[must_use = "inspect status and diagnostics before accepting the BA solution"]
 #[non_exhaustive]
@@ -866,8 +787,6 @@ pub struct SparseBundleAdjustmentReport {
     pub camera_pose_variables: CameraPoseVariables,
     /// Preserved baseline norm, or `None` for another gauge choice.
     pub fixed_baseline: Option<f64>,
-    /// Preserved translation component, or `None` for another gauge choice.
-    pub fixed_translation_component: Option<f64>,
     /// Number of camera poses.
     pub pose_count: usize,
     /// Number of refined 3D points.
@@ -908,8 +827,6 @@ pub struct SparseBundleAdjustmentReport {
     pub final_damping: f64,
     /// Gain ratio from the last evaluated finite trial step, if available.
     pub last_gain_ratio: Option<f64>,
-    /// Aggregate causal evidence for nonlinear acceptance and rejection.
-    pub nonlinear_diagnostics: SparseNonlinearDiagnostics,
     /// How camera-system steps passed to nonlinear acceptance were computed.
     /// Rejected iterative attempts remain visible through the iteration,
     /// residual, and unavailable-fallback evidence below.
@@ -921,9 +838,6 @@ pub struct SparseBundleAdjustmentReport {
     /// Failed iterative attempts rejected so LM could increase damping instead
     /// of materializing an exact direct fallback.
     pub iterative_retry_steps: usize,
-    /// Iterative attempts that failed the linear residual/curvature guard and
-    /// were replaced by exact LLT.
-    pub linear_guard_fallback_steps: usize,
     /// Iterative attempts whose exact LLT fallback storage was unavailable.
     ///
     /// These attempts are rejected and retried by LM without propagating an
@@ -963,7 +877,6 @@ impl PartialEq for SparseBundleAdjustmentReport {
             && self.normalization_scale == other.normalization_scale
             && self.camera_pose_variables == other.camera_pose_variables
             && self.fixed_baseline == other.fixed_baseline
-            && self.fixed_translation_component == other.fixed_translation_component
             && self.pose_count == other.pose_count
             && self.point_count == other.point_count
             && self.observation_count == other.observation_count
@@ -981,12 +894,10 @@ impl PartialEq for SparseBundleAdjustmentReport {
             && self.initial_damping == other.initial_damping
             && self.final_damping == other.final_damping
             && self.last_gain_ratio == other.last_gain_ratio
-            && self.nonlinear_diagnostics == other.nonlinear_diagnostics
             && self.camera_solve_quality == other.camera_solve_quality
             && self.retained_camera_steps == other.retained_camera_steps
             && self.direct_fallback_steps == other.direct_fallback_steps
             && self.iterative_retry_steps == other.iterative_retry_steps
-            && self.linear_guard_fallback_steps == other.linear_guard_fallback_steps
             && self.unavailable_direct_fallback_steps == other.unavailable_direct_fallback_steps
             && self.retained_inner_iterations == other.retained_inner_iterations
             && self.maximum_retained_relative_residual == other.maximum_retained_relative_residual
@@ -1083,9 +994,6 @@ pub enum SparseBundleAdjustmentError {
     TopologyMismatch,
     /// A translation-norm gauge requires the reference camera center to be held.
     GaugeReferenceCenterIsFree,
-    /// A rotation-only pose cannot preserve a projection-translation component
-    /// with its ordinary fixed-center rotation chart.
-    RotationOnlyComponentGaugeUnsupported,
     /// Faer could not analyze the reduced sparsity pattern.
     SymbolicFactorization,
     /// Faer's reusable numerical factor or solve buffer could not be
@@ -1118,8 +1026,6 @@ pub enum SparseBundleAdjustmentError {
         allow(dead_code, reason = "reachable only through a parallel policy")
     )]
     RetainedSchurThreadPoolBuild,
-    /// Recomputed cross rows were requested for a non-PCG camera solver.
-    RecomputedSchurRequiresIterativeSolver,
     /// Parallel recomputed cross rows are not implemented for self-calibration.
     RecomputedSchurUnsupportedForSelfCalibration,
     /// A zero PCG iteration guard was requested.
@@ -1156,9 +1062,6 @@ impl fmt::Display for SparseBundleAdjustmentError {
             Self::GaugeReferenceCenterIsFree => formatter.write_str(
                 "a translation-norm gauge requires the center of camera zero to be fixed",
             ),
-            Self::RotationOnlyComponentGaugeUnsupported => formatter.write_str(
-                "a Cartesian projection-translation gauge is unsupported for a rotation-only pose",
-            ),
             Self::SymbolicFactorization => {
                 formatter.write_str("faer could not analyze the reduced camera sparsity pattern")
             }
@@ -1191,8 +1094,6 @@ impl fmt::Display for SparseBundleAdjustmentError {
             Self::RetainedSchurThreadPoolBuild => {
                 formatter.write_str("the retained Schur worker pool could not be constructed")
             }
-            Self::RecomputedSchurRequiresIterativeSolver => formatter
-                .write_str("recomputed Schur cross rows require the iterative PCG camera solver"),
             Self::RecomputedSchurUnsupportedForSelfCalibration => formatter.write_str(
                 "parallel recomputed Schur cross rows are not implemented for self-calibration",
             ),

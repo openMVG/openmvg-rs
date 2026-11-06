@@ -2,16 +2,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::super::tests::fixture::{Fixture, fixture, relative_norm_error};
-use super::matvec::calibrated_point_major_worker_bytes;
 use super::operator::*;
-use super::point_major::*;
+#[cfg(feature = "parallel")]
+use super::point_major::ShardRows;
+use super::point_major::{ShardWorkspace, shard_bytes};
 use super::*;
 use crate::kernel::multi_view::schur::GaugeState;
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::sparse::api::RetainedCrossPrecision;
-use crate::kernel::multi_view::sparse::workspace::SparseBundleAdjustmentWorkspace;
 #[cfg(feature = "parallel")]
-use crate::kernel::multi_view::sparse::{SparseWorkspaceOptions, refine_ba_multi_view_sparse};
+use crate::kernel::multi_view::sparse::refine_ba_multi_view_sparse;
+use crate::kernel::multi_view::sparse::workspace::SparseWorkspace;
+use crate::kernel::multi_view::sparse::{SparseTopology, SparseWorkspaceOptions};
 use crate::kernel::multi_view::{MultiViewMeasurements, ScaleGauge};
 #[cfg(feature = "parallel")]
 use crate::numerics::refine::Options;
@@ -22,7 +24,7 @@ fn retained_fixture(
     damping: f64,
 ) -> (
     ObservationModel<'_>,
-    SparseBundleAdjustmentWorkspace,
+    SparseWorkspace,
     RetainedSchurWorkspace,
 ) {
     retained_fixture_with_gauge(fixture, damping, ScaleGauge::FixedBaseline { camera: 1 })
@@ -34,7 +36,7 @@ fn retained_fixture_with_gauge(
     gauge: ScaleGauge,
 ) -> (
     ObservationModel<'_>,
-    SparseBundleAdjustmentWorkspace,
+    SparseWorkspace,
     RetainedSchurWorkspace,
 ) {
     retained_fixture_with_options(fixture, damping, gauge, IterativeSchurOptions::new())
@@ -47,7 +49,7 @@ fn retained_fixture_with_options(
     options: IterativeSchurOptions,
 ) -> (
     ObservationModel<'_>,
-    SparseBundleAdjustmentWorkspace,
+    SparseWorkspace,
     RetainedSchurWorkspace,
 ) {
     let measurements = MultiViewMeasurements::Pixel {
@@ -57,11 +59,9 @@ fn retained_fixture_with_options(
     };
     let model = ObservationModel::from(measurements);
     let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        options,
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(options),
     )
     .expect("retained fixture topology is valid");
     let assembly = super::super::assemble_sparse(
@@ -82,6 +82,51 @@ fn retained_fixture_with_options(
         .take_retained_for_test()
         .expect("retained Schur workspace is present");
     (model, workspace, retained)
+}
+
+/// The state the fixture's retained operator was assembled at, with the default gauge.
+fn context<'a>(fixture: &'a Fixture, model: ObservationModel<'a>) -> RecomputedSchurContext<'a> {
+    context_with_gauge(fixture, model, ScaleGauge::FixedBaseline { camera: 1 })
+}
+
+fn context_with_gauge<'a>(
+    fixture: &'a Fixture,
+    model: ObservationModel<'a>,
+    gauge: ScaleGauge,
+) -> RecomputedSchurContext<'a> {
+    let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
+    RecomputedSchurContext {
+        model,
+        poses: &fixture.poses,
+        points: &fixture.points,
+        gauge: GaugeState::new(gauge, &fixture.poses, scene_scale),
+        loss: Loss::L2,
+        noise: NoiseModel::Unit,
+    }
+}
+
+/// Add `scale` times each camera block's product with `input` to `output`.
+fn accumulate_camera_blocks(
+    blocks: &[PackedBlock],
+    sparse: &SparseWorkspaceCore,
+    input: &[f64],
+    output: &mut [f64],
+    scale: f64,
+) {
+    for (camera, block) in blocks
+        .iter()
+        .enumerate()
+        .take(sparse.signature.camera_count())
+    {
+        let dimension = sparse.layout.camera_dimensions()[camera];
+        let offset = sparse.layout.camera_offsets()[camera];
+        block.multiply_add_scaled(
+            &input[offset..offset + dimension],
+            &mut output[offset..offset + dimension],
+            dimension,
+            scale,
+        );
+    }
 }
 
 const TEST_CAMERA_BLOCK_DIMENSION: usize = 9;
@@ -186,7 +231,7 @@ fn camera_block_factor_solves_dimensions_through_nine() {
 #[test]
 fn anchored_six_point_coupling_matches_the_general_operator() {
     let fixture = fixture(12, 192, 7);
-    let (model, mut workspace, retained) =
+    let (_, mut workspace, retained) =
         retained_fixture_with_gauge(&fixture, 1e-4, ScaleGauge::Free);
     assert!(workspace.core.anchored_six_camera_layout);
     let input: Vec<_> = (0..workspace.core.layout.dimension())
@@ -195,7 +240,6 @@ fn anchored_six_point_coupling_matches_the_general_operator() {
     let mut specialized = vec![0.0; workspace.core.layout.dimension()];
     let mut general = vec![0.0; workspace.core.layout.dimension()];
     apply_point_coupling(
-        model,
         &workspace.core,
         &retained.point_hessians,
         &input,
@@ -203,7 +247,6 @@ fn anchored_six_point_coupling_matches_the_general_operator() {
     );
     workspace.core.anchored_six_camera_layout = false;
     apply_point_coupling(
-        model,
         &workspace.core,
         &retained.point_hessians,
         &input,
@@ -265,29 +308,27 @@ fn point_major_operator_matches_fused_operator() {
     let mut point_major = vec![0.0; workspace.core.layout.dimension()];
 
     apply_reduced_system(
-        model,
         &workspace.core,
-        &retained.camera_blocks,
+        retained.reduced_blocks(),
         &retained.point_hessians,
         &input,
         &mut fused,
     );
-    let mut point_major_workspace = PointMajorParallelWorkspace::try_new(
+    let mut point_major_workspace = ShardWorkspace::try_new(
         3,
         3,
         workspace.core.signature.camera_count(),
+        &[],
         workspace.core.layout.dimension(),
         model.offsets(),
     )
     .expect("point-major worker workspace is valid");
     point_major_workspace.apply(
-        model,
         &workspace.core,
-        Some(&retained.camera_blocks),
+        retained.reduced_blocks(),
         &retained.point_hessians,
         &input,
         &mut point_major,
-        -1.0,
     );
     let scale = fused.iter().map(|value| value.abs()).fold(0.0, f64::max);
     let error = fused
@@ -302,18 +343,14 @@ fn point_major_operator_matches_fused_operator() {
 
     #[cfg(feature = "parallel")]
     {
-        assert!(
-            retained.build_diagonal_point_coupling(
-                SchurOperatorContext::retained(model),
-                &workspace.core,
-            )
-        );
+        assert!(retained.build_diagonal_point_coupling(context(&fixture, model), &workspace.core));
         let serial_blocks = retained.diagonal_point_coupling.clone();
         let mut parallel_blocks =
-            vec![PackedCameraBlock::default(); workspace.core.signature.camera_count()];
-        assert!(point_major_workspace.build_diagonal_point_coupling(
+            vec![PackedBlock::default(); workspace.core.signature.camera_count()];
+        assert!(point_major_workspace.build_diagonal_coupling(
             &workspace.core,
             &retained.point_hessians,
+            ShardRows::Cached(workspace.core.point_inverse_cross_values.as_f64()),
             &mut parallel_blocks,
         ));
         let scale = serial_blocks
@@ -328,6 +365,107 @@ fn point_major_operator_matches_fused_operator() {
             .map(|(left, right)| (left - right).abs())
             .fold(0.0, f64::max);
         assert!(error <= 1e-11 * scale.max(1.0));
+    }
+}
+
+/// Cameras sharing four radial groups, so the cross rows of most points run over several pose
+/// blocks with a group block after the first camera of each group.
+const CAMERA_GROUPS: [usize; 12] = [0, 1, 0, 2, 1, 3, 0, 2, 3, 1, 2, 3];
+
+/// A grouped retained workspace assembled at the fixture with `options`, its model and state.
+fn grouped_fixture<'a>(
+    fixture: &'a Fixture,
+    lenses: &'a [crate::kernel::multi_view::self_calibration::RadialCamera],
+    options: IterativeSchurOptions,
+) -> (
+    RecomputedSchurContext<'a>,
+    SparseWorkspace,
+    RetainedSchurWorkspace,
+) {
+    use crate::kernel::multi_view::self_calibration::{SelfCalibratingMeasurements, radial_model};
+    let measurements = SelfCalibratingMeasurements::new(&fixture.observations, &fixture.offsets);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            fixture.poses.len(),
+            lenses.len(),
+            &CAMERA_GROUPS,
+            measurements,
+            gauge,
+        ),
+        SparseWorkspaceOptions::iterative_schur(options),
+    )
+    .expect("grouped fixture topology is valid");
+    let model = radial_model(measurements, lenses, Some(&CAMERA_GROUPS));
+    let context = context_with_gauge(fixture, model, gauge);
+    let assembly = super::super::assemble_sparse(
+        model,
+        &fixture.poses,
+        &fixture.points,
+        context.gauge,
+        Loss::L2,
+        NoiseModel::Unit,
+        1e-2,
+        true,
+        super::super::FixedVariableBlocks::NONE,
+        super::super::BundleAdjustmentPriors::NONE,
+        &mut workspace,
+    );
+    assert!(assembly.valid);
+    let retained = workspace
+        .take_retained_for_test()
+        .expect("retained Schur workspace is present");
+    (context, workspace, retained)
+}
+
+#[test]
+fn grouped_operators_agree_on_the_block_runs_of_shared_groups() {
+    use crate::kernel::multi_view::self_calibration::RadialCamera;
+    let fixture = fixture(12, 192, 7);
+    let lenses = [
+        RadialCamera::new(500.0, 0.01, -0.001),
+        RadialCamera::new(510.0, -0.01, 0.001),
+        RadialCamera::new(495.0, 0.02, 0.0),
+        RadialCamera::new(505.0, 0.0, 0.002),
+    ];
+    let apply = |options: IterativeSchurOptions| {
+        let (context, workspace, mut retained) = grouped_fixture(&fixture, &lenses, options);
+        assert!(!retained.edges.is_empty());
+        let input: Vec<_> = (0..workspace.core.layout.dimension())
+            .map(|index| (0.023 * index as f64).sin())
+            .collect();
+        let mut output = vec![0.0; input.len()];
+        retained.apply_reduced_system(context, &workspace.core, &input, &mut output);
+        output
+    };
+    let fused = apply(IterativeSchurOptions::new());
+    // The recomputed rows follow the parameters each point's linearization touches, not the
+    // block runs, so agreement checks the runs.
+    let recomputed =
+        apply(IterativeSchurOptions::new().with_matvec(RetainedSchurMatvec::Recomputed));
+    let error = relative_norm_error(&recomputed, &fused);
+    assert!(
+        error <= 2e-12,
+        "recomputed grouped operator error {error:e}"
+    );
+    let point_major = |threads| {
+        apply(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads }),
+        )
+    };
+    let sharded = point_major(1);
+    let error = relative_norm_error(&sharded, &fused);
+    assert!(
+        error <= 64.0 * f64::EPSILON,
+        "point-major grouped operator error {error:e}"
+    );
+    for threads in [2, 7] {
+        assert_eq!(
+            point_major(threads),
+            sharded,
+            "{threads} requested threads drifted"
+        );
     }
 }
 
@@ -364,42 +502,22 @@ fn recomputed_operator_matches_retained_f64_operator_without_cross_cache() {
     let mut retained_output = vec![0.0; retained_workspace.core.layout.dimension()];
     let mut recomputed_output = vec![0.0; retained_workspace.core.layout.dimension()];
     let mut parallel_output = vec![0.0; retained_workspace.core.layout.dimension()];
-    retained_state.matvec.apply_reduced_system(
-        SchurOperatorContext::retained(model),
+    let state = context_with_gauge(&fixture, model, gauge);
+    retained_state.apply_reduced_system(
+        state,
         &retained_workspace.core,
-        &retained_state.camera_blocks,
-        &retained_state.point_hessians,
         &input,
         &mut retained_output,
     );
-    let scene_scale = super::super::optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
-    recomputed_state.matvec.apply_reduced_system(
-        SchurOperatorContext::recomputed(RecomputedSchurContext {
-            model,
-            poses: &fixture.poses,
-            points: &fixture.points,
-            gauge: GaugeState::new(gauge, &fixture.poses, scene_scale),
-            loss: Loss::L2,
-            noise: NoiseModel::Unit,
-        }),
+    recomputed_state.apply_reduced_system(
+        state,
         &recomputed_workspace.core,
-        &recomputed_state.camera_blocks,
-        &recomputed_state.point_hessians,
         &input,
         &mut recomputed_output,
     );
-    parallel_recomputed.matvec.apply_reduced_system(
-        SchurOperatorContext::recomputed(RecomputedSchurContext {
-            model,
-            poses: &fixture.poses,
-            points: &fixture.points,
-            gauge: GaugeState::new(gauge, &fixture.poses, scene_scale),
-            loss: Loss::L2,
-            noise: NoiseModel::Unit,
-        }),
+    parallel_recomputed.apply_reduced_system(
+        state,
         &parallel_workspace.core,
-        &parallel_recomputed.camera_blocks,
-        &parallel_recomputed.point_hessians,
         &input,
         &mut parallel_output,
     );
@@ -423,10 +541,11 @@ fn f32_retained_rows_match_across_fused_and_point_major_operators() {
         ScaleGauge::FixedBaseline { camera: 1 },
         options,
     );
-    let mut point_major = PointMajorParallelWorkspace::try_new(
+    let mut point_major = ShardWorkspace::try_new(
         3,
         3,
         workspace.core.signature.camera_count(),
+        &[],
         workspace.core.layout.dimension(),
         model.offsets(),
     )
@@ -437,21 +556,18 @@ fn f32_retained_rows_match_across_fused_and_point_major_operators() {
     let mut fused = vec![0.0; workspace.core.layout.dimension()];
     let mut parallel = vec![0.0; workspace.core.layout.dimension()];
     apply_reduced_system(
-        model,
         &workspace.core,
-        &retained.camera_blocks,
+        retained.reduced_blocks(),
         &retained.point_hessians,
         &input,
         &mut fused,
     );
     point_major.apply(
-        model,
         &workspace.core,
-        Some(&retained.camera_blocks),
+        retained.reduced_blocks(),
         &retained.point_hessians,
         &input,
         &mut parallel,
-        -1.0,
     );
     let scale = fused.iter().map(|value| value.abs()).fold(0.0, f64::max);
     let error = fused
@@ -466,7 +582,7 @@ fn f32_retained_rows_match_across_fused_and_point_major_operators() {
 fn schur_jacobi_split_reconstructs_the_retained_operator() {
     let fixture = fixture(12, 192, 7);
     let (model, workspace, mut retained) = retained_fixture(&fixture, 1e-4);
-    assert!(retained.factor_camera_blocks(SchurOperatorContext::retained(model), &workspace.core));
+    assert!(retained.factor_preconditioner(context(&fixture, model), &workspace.core));
     let input: Vec<_> = (0..workspace.core.layout.dimension())
         .map(|index| (0.031 * index as f64).cos())
         .collect();
@@ -475,15 +591,14 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
     let mut remainder = vec![0.0; workspace.core.layout.dimension()];
 
     apply_reduced_system(
-        model,
         &workspace.core,
-        &retained.camera_blocks,
+        retained.reduced_blocks(),
         &retained.point_hessians,
         &input,
         &mut exact,
     );
     accumulate_camera_blocks(
-        &retained.camera_blocks,
+        &retained.blocks,
         &workspace.core,
         &input,
         &mut preconditioner,
@@ -497,7 +612,6 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
         -1.0,
     );
     apply_point_coupling(
-        model,
         &workspace.core,
         &retained.point_hessians,
         &input,
@@ -533,7 +647,7 @@ fn damped_quadratic_prediction_includes_point_elimination_constant() {
     workspace
         .ensure_direct_storage()
         .expect("direct oracle storage is available");
-    assert!(retained.materialize_schur(model, &mut workspace.core));
+    assert!(retained.materialize_schur(context(&fixture, model), &mut workspace.core, true));
     assert!(super::super::factor_camera_system(&mut workspace.core));
     assert!(super::super::solve_factored_camera_system(
         &mut workspace.core
@@ -553,7 +667,7 @@ fn damped_quadratic_prediction_includes_point_elimination_constant() {
     let expected = point_reduction - 0.5 * dot(&workspace.core.gradient, &workspace.core.step);
     let step = workspace.core.step.clone();
     let predicted = retained
-        .predicted_reduction(model, &workspace.core, &step)
+        .reapplied_reduction(context(&fixture, model), &workspace.core, &step, 0.0)
         .expect("the damped model predicts a positive reduction");
     let relative_error = (predicted - expected).abs() / expected.abs().max(f64::MIN_POSITIVE);
     assert!(
@@ -563,7 +677,7 @@ fn damped_quadratic_prediction_includes_point_elimination_constant() {
 
     let clipped: Vec<_> = step.iter().map(|value| 0.37 * value).collect();
     let retained = retained
-        .predicted_reduction(model, &workspace.core, &clipped)
+        .reapplied_reduction(context(&fixture, model), &workspace.core, &clipped, 0.0)
         .expect("the clipped step also predicts a reduction");
     let quadratic = super::super::direct::hessian_quadratic_form(&workspace.core, &clipped);
     let direct = crate::kernel::multi_view::optimizer::reduced_model_reduction(
@@ -596,18 +710,23 @@ fn column_owned_fallback_materialization_matches_serial_for_f64_and_f32() {
             .ensure_fallback_materializer(&parallel_workspace.core)
             .expect("column-owned fallback storage is reservable");
         let reserved_bytes = parallel_retained.retained_bytes();
-        assert!(
-            parallel_retained
-                .materialize_schur_serial_for_test(model, &mut parallel_workspace.core)
-        );
+        assert!(parallel_retained.materialize_schur_serial_for_test(&mut parallel_workspace.core));
         let expected = parallel_workspace.core.values.clone();
 
-        assert!(parallel_retained.materialize_schur(model, &mut parallel_workspace.core));
+        assert!(parallel_retained.materialize_schur(
+            context(&fixture, model),
+            &mut parallel_workspace.core,
+            true
+        ));
         assert_materialization_close(&parallel_workspace.core.values, &expected, precision);
         let first_parallel = parallel_workspace.core.values.clone();
 
         parallel_workspace.core.values.fill(f64::NAN);
-        assert!(parallel_retained.materialize_schur(model, &mut parallel_workspace.core));
+        assert!(parallel_retained.materialize_schur(
+            context(&fixture, model),
+            &mut parallel_workspace.core,
+            true
+        ));
         assert_materialization_close(&parallel_workspace.core.values, &expected, precision);
         assert_eq!(parallel_workspace.core.values, first_parallel);
         assert_eq!(parallel_retained.retained_bytes(), reserved_bytes);
@@ -651,13 +770,13 @@ fn retained_direct_relinearization_matches_serial_for_f64_and_f32() {
     let gauge_state = GaugeState::new(gauge, &fixture.poses, scene_scale);
 
     for precision in [RetainedCrossPrecision::F64, RetainedCrossPrecision::F32] {
-        let mut serial = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            fixture.poses.len(),
-            measurements,
-            gauge,
-            IterativeSchurOptions::new()
-                .with_matvec(RetainedSchurMatvec::Fused)
-                .with_cross_precision(precision),
+        let mut serial = SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new()
+                    .with_matvec(RetainedSchurMatvec::Fused)
+                    .with_cross_precision(precision),
+            ),
         )
         .expect("serial retained workspace is valid");
         serial
@@ -678,13 +797,13 @@ fn retained_direct_relinearization_matches_serial_for_f64_and_f32() {
         );
         assert!(serial_assembly.valid);
 
-        let mut parallel = SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            fixture.poses.len(),
-            measurements,
-            gauge,
-            IterativeSchurOptions::new()
-                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 4 })
-                .with_cross_precision(precision),
+        let mut parallel = SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new()
+                    .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 4 })
+                    .with_cross_precision(precision),
+            ),
         )
         .expect("parallel retained workspace is valid");
         parallel
@@ -743,15 +862,12 @@ fn retained_pcg_meets_the_true_residual_guard() {
     for damping in [1e-1, 1e-4] {
         let (model, workspace, mut retained) = retained_fixture(&fixture, damping);
         let initial_norm = norm(&workspace.core.gradient);
-        let attempt = retained.solve(model, &workspace.core, None);
+        let attempt = retained.solve(context(&fixture, model), &workspace.core, None);
         let SchurAttempt::Accepted(evidence) = attempt else {
             panic!("retained PCG rejected a well-posed fixture at damping {damping:e}");
         };
-        let oracle = retained.true_residual_ratio(
-            SchurOperatorContext::retained(model),
-            &workspace.core,
-            initial_norm,
-        );
+        let oracle =
+            retained.true_residual_ratio(context(&fixture, model), &workspace.core, initial_norm);
         assert!(evidence.terms <= IterativeSchurOptions::DEFAULT_MAXIMUM_ITERATIONS);
         assert!(oracle <= IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE);
         assert!((oracle - evidence.relative_residual).abs() <= 1e-12 * oracle.max(1.0));
@@ -803,14 +919,16 @@ fn auto_policy_uses_the_measured_observation_gate() {
     let (model, workspace, _retained) = retained_fixture(&fixture, 1e-4);
     let resolved = SchurMatvecWorkspace::try_new(
         RetainedSchurMatvec::Auto,
-        None,
-        model,
+        model.observation_count(),
         workspace.core.signature.camera_count(),
+        &[],
         workspace.core.layout.dimension(),
+        model.offsets(),
     )
     .expect("automatic retained operator is constructible");
-    let worker_bytes = calibrated_point_major_worker_bytes(
+    let worker_bytes = shard_bytes(
         workspace.core.signature.camera_count(),
+        0,
         workspace.core.layout.dimension(),
     );
     if auto_parallel_threads(model.observation_count(), worker_bytes).is_some() {
@@ -823,8 +941,7 @@ fn auto_policy_uses_the_measured_observation_gate() {
                 workspace.core.signature.camera_count(),
                 workspace.core.layout.dimension(),
                 model.observation_count(),
-            )
-            .0,
+            ),
             RetainedSchurMatvec::RecomputedParallel { .. }
         ));
     } else {
@@ -835,7 +952,7 @@ fn auto_policy_uses_the_measured_observation_gate() {
                 workspace.core.layout.dimension(),
                 model.observation_count(),
             ),
-            (RetainedSchurMatvec::Recomputed, None)
+            RetainedSchurMatvec::Recomputed
         );
     }
 }
@@ -849,8 +966,7 @@ fn calibrated_auto_matvec_is_bitwise_stable_across_executor_widths() {
     let input: Vec<_> = (0..dimension)
         .map(|index| (0.013 * index as f64).sin())
         .collect();
-    let worker_bytes =
-        calibrated_point_major_worker_bytes(workspace.core.signature.camera_count(), dimension);
+    let worker_bytes = shard_bytes(workspace.core.signature.camera_count(), 0, dimension);
     let logical_shards = deterministic_point_major_shards(model.observation_count(), worker_bytes)
         .expect("eligible fixture has a topology-defined shard count");
 
@@ -862,10 +978,11 @@ fn calibrated_auto_matvec_is_bitwise_stable_across_executor_widths() {
         pool.install(|| {
             let mut operator = SchurMatvecWorkspace::try_new(
                 RetainedSchurMatvec::Auto,
-                None,
-                model,
+                model.observation_count(),
                 workspace.core.signature.camera_count(),
+                &[],
                 dimension,
+                model.offsets(),
             )
             .expect("automatic calibrated operator is constructible");
             assert_eq!(
@@ -879,9 +996,9 @@ fn calibrated_auto_matvec_is_bitwise_stable_across_executor_widths() {
 
             let mut output = vec![0.0; dimension];
             operator.apply_reduced_system(
-                SchurOperatorContext::retained(model),
+                context(&fixture, model),
                 &workspace.core,
-                &retained.camera_blocks,
+                retained.reduced_blocks(),
                 &retained.point_hessians,
                 &input,
                 &mut output,
@@ -893,6 +1010,52 @@ fn calibrated_auto_matvec_is_bitwise_stable_across_executor_widths() {
     let expected = apply(1);
     for threads in [2, 4, 8] {
         assert_eq!(apply(threads), expected, "{threads}-thread output drifted");
+    }
+}
+
+#[test]
+fn an_explicit_point_major_matvec_runs_the_topology_shards_at_any_requested_width() {
+    let fixture = fixture(64, 4_096, 8);
+    let (model, workspace, retained) = retained_fixture(&fixture, 1e-4);
+    let dimension = workspace.core.layout.dimension();
+    let input: Vec<_> = (0..dimension)
+        .map(|index| (0.013 * index as f64).sin())
+        .collect();
+    let worker_bytes = shard_bytes(workspace.core.signature.camera_count(), 0, dimension);
+    let logical_shards = deterministic_point_major_shards(model.observation_count(), worker_bytes)
+        .expect("the fixture has a topology-defined shard count");
+    let apply = |threads| {
+        let mut operator = SchurMatvecWorkspace::try_new(
+            RetainedSchurMatvec::PointMajorParallel { threads },
+            model.observation_count(),
+            workspace.core.signature.camera_count(),
+            &[],
+            dimension,
+            model.offsets(),
+        )
+        .expect("explicit point-major operator is constructible");
+        let SchurMatvecWorkspace::PointMajorParallel(point_major) = &operator else {
+            panic!("an explicit point-major policy must build the point-major operator")
+        };
+        assert_eq!(point_major.point_ranges.len() - 1, logical_shards);
+        let mut output = vec![0.0; dimension];
+        operator.apply_reduced_system(
+            context(&fixture, model),
+            &workspace.core,
+            retained.reduced_blocks(),
+            &retained.point_hessians,
+            &input,
+            &mut output,
+        );
+        output.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+    };
+    let expected = apply(1);
+    for threads in [2, 7] {
+        assert_eq!(
+            apply(threads),
+            expected,
+            "{threads} requested threads drifted"
+        );
     }
 }
 
@@ -918,10 +1081,8 @@ fn calibrated_auto_solve_is_bitwise_stable_across_executor_widths() {
             let iterative = IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Auto)
                 .with_direct_fallback(false);
-            let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_options(
-                poses.len(),
-                measurements,
-                gauge,
+            let mut workspace = SparseWorkspace::try_new(
+                SparseTopology::calibrated(poses.len(), measurements, gauge),
                 SparseWorkspaceOptions::iterative_schur(iterative),
             )
             .expect("automatic calibrated workspace is constructible");
@@ -952,6 +1113,24 @@ fn calibrated_auto_solve_is_bitwise_stable_across_executor_widths() {
         assert_eq!(actual.1, expected.1, "{threads}-thread points drifted");
         assert_eq!(actual.2, expected.2, "{threads}-thread report drifted");
     }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn the_point_major_estimate_counts_one_candidate_metric_per_point() {
+    // Only the candidate metrics grow with the point count; the operator and linearization
+    // shards follow the observations.
+    const POINT_COUNT: usize = 4_096;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("test pool is constructible");
+    let estimate = |points| pool.install(|| auto_point_major_bytes(32, 16, points, 138, 65_536));
+    assert!(estimate(POINT_COUNT) > POINT_COUNT * std::mem::size_of::<[f64; 3]>());
+    assert_eq!(
+        estimate(POINT_COUNT + 1),
+        estimate(POINT_COUNT) + std::mem::size_of::<[f64; 3]>()
+    );
 }
 
 #[test]

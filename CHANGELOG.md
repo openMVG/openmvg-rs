@@ -22,6 +22,47 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 - `reconstruct(camera_model=..., share_intrinsics=...)`, with the names of the
   `openmvg-sfm` options: frames extracted from one video can share one estimated camera.
 
+### Changed
+
+#### `openmvg-ba`
+
+- Breaking, with `unstable-internals`: `SparseWorkspace::try_new(SparseTopology, options)` builds
+  every sparse workspace.
+- `LinearSolver::Auto` estimates each camera solver's workspace from the problem's topology, and
+  an explicit workspace budget counts every worker thread the problem admits, so the same budget
+  makes the same decision at every thread count. A budget that only just fit can now get another
+  solver or refuse the solve; raise `SolveConfig::with_workspace_budget_bytes` to keep an earlier
+  choice.
+- Large native solves take less time: with the iterative camera solver they assemble the reduced
+  camera system in parallel, which changes their results at rounding level, and with the exact
+  solver they evaluate candidate points in parallel. Results stay identical at every thread
+  count.
+
+### Removed
+
+#### `openmvg-ba`
+
+- Breaking, with `unstable-internals`: the dense drivers (`refine_ba_multi_view_dense`,
+  `refine_ba_multi_view_self_calibrating_dense` and
+  `refine_ba_multi_view_self_calibrating_grouped_dense`, each with its `_with_factors` form) and
+  their `MultiViewBundleAdjustmentReport`, `refine_ba_multi_view_self_calibrating_sparse`, the
+  sparse helpers of `CalibratedBundleAdjustmentProblem`, `SparseBundleAdjustmentWorkspace`,
+  `SparseSelfCalibrationWorkspace`, `SparseNonlinearDiagnostics`,
+  `ScaleGauge::FixedTranslationComponent` with `TranslationComponent`,
+  `SelfCalibratingMeasurements::new_signed_depth`, and the error variants
+  `MultiViewBundleAdjustmentError::InitialDampingInvalid` and `InvalidGaugeTranslationComponent`.
+  Use the sparse drivers and `SparseWorkspace` instead.
+- Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
+  observability probe never returned: a point it cannot project makes its track weak.
+
+### Fixed
+
+#### `openmvg-ba`
+
+- With the iterative operator that recomputes its point terms on several threads, a
+  conjugate-gradient step that misses its tolerance falls back to an exact step instead of being
+  rejected.
+
 ## [0.1.0] - 2026-10-24
 
 The first published release: a pure-Rust library for multiple view geometry and Structure from

@@ -5,7 +5,6 @@
 //!
 //! Physical forward and inverse measurements use the principal increasing radial
 //! branch, ending at the first positive zero of `1 + 3*k1*r² + 5*k2*r⁴`.
-//! The explicit signed-depth mode retains its algebraic BAL projection domain.
 
 use super::RadialCamera;
 use crate::kernel::multi_view::camera_kernel::CameraKernel;
@@ -23,38 +22,25 @@ struct RadialTerms {
     inverse_depth: f64,
 }
 
-fn radial_terms_with_depth(
-    camera: RadialCamera,
-    point: &[f64; 3],
-    signed_depth: bool,
-) -> Option<RadialTerms> {
+fn radial_terms(camera: RadialCamera, point: &[f64; 3]) -> Option<RadialTerms> {
     let scale = point.iter().map(|value| value.abs()).fold(0.0, f64::max);
     let depth_floor = 64.0 * f64::EPSILON * scale;
-    let valid_depth = if signed_depth {
-        point[2].abs() > depth_floor
-    } else {
-        point[2] > depth_floor
-    };
-    if point.iter().any(|value| !value.is_finite()) || !valid_depth {
+    if point.iter().any(|value| !value.is_finite()) || point[2] <= depth_floor {
         return None;
     }
     let inverse_depth = point[2].recip();
     let normalized = [point[0] * inverse_depth, point[1] * inverse_depth];
     let radius_squared = normalized[0] * normalized[0] + normalized[1] * normalized[1];
-    if !signed_depth
-        && first_positive_radial_turn(camera).is_some_and(|bound| radius_squared >= bound)
-    {
+    if first_positive_radial_turn(camera).is_some_and(|bound| radius_squared >= bound) {
         return None;
     }
     let radius_fourth = radius_squared * radius_squared;
     let distortion = 1.0 + camera.k1 * radius_squared + camera.k2 * radius_fourth;
-    if !signed_depth {
-        let radial_derivative = camera.k1 + 2.0 * (camera.k2 * radius_squared);
-        let radial_slope = distortion + 2.0 * radius_squared * radial_derivative;
-        let determinant = distortion * radial_slope;
-        if !determinant.is_finite() || determinant <= 1e-12 {
-            return None;
-        }
+    let radial_derivative = camera.k1 + 2.0 * (camera.k2 * radius_squared);
+    let radial_slope = distortion + 2.0 * radius_squared * radial_derivative;
+    let determinant = distortion * radial_slope;
+    if !determinant.is_finite() || determinant <= 1e-12 {
+        return None;
     }
     let prediction = [
         camera.focal * distortion * normalized[0],
@@ -72,10 +58,6 @@ fn radial_terms_with_depth(
             prediction,
             inverse_depth,
         })
-}
-
-fn radial_terms(camera: RadialCamera, point: &[f64; 3]) -> Option<RadialTerms> {
-    radial_terms_with_depth(camera, point, false)
 }
 
 pub(in crate::kernel::multi_view) fn radial_projection(
@@ -128,36 +110,12 @@ fn radial_projection_from_terms(
         .then_some(projection)
 }
 
-pub(in crate::kernel::multi_view) fn radial_projection_signed_depth(
-    camera: RadialCamera,
-    observation: &[f64; 2],
-    point: &[f64; 3],
-) -> Option<Projection> {
-    radial_projection_from_terms(
-        camera,
-        observation,
-        radial_terms_with_depth(camera, point, true)?,
-    )
-}
-
 pub(in crate::kernel::multi_view) fn radial_linearization(
     camera: RadialCamera,
     observation: &[f64; 2],
     point: &[f64; 3],
 ) -> Option<(Projection, [[f64; 3]; 2])> {
     radial_linearization_from_terms(camera, observation, radial_terms(camera, point)?)
-}
-
-pub(in crate::kernel::multi_view) fn radial_linearization_signed_depth(
-    camera: RadialCamera,
-    observation: &[f64; 2],
-    point: &[f64; 3],
-) -> Option<(Projection, [[f64; 3]; 2])> {
-    radial_linearization_from_terms(
-        camera,
-        observation,
-        radial_terms_with_depth(camera, point, true)?,
-    )
 }
 
 fn radial_linearization_from_terms(
@@ -298,13 +256,6 @@ pub(in crate::kernel::multi_view) fn radial_intrinsic_jacobian(
     radial_intrinsic_jacobian_from_terms(camera, radial_terms(camera, point)?)
 }
 
-pub(in crate::kernel::multi_view) fn radial_intrinsic_jacobian_signed_depth(
-    camera: RadialCamera,
-    point: &[f64; 3],
-) -> Option<[[f64; 3]; 2]> {
-    radial_intrinsic_jacobian_from_terms(camera, radial_terms_with_depth(camera, point, true)?)
-}
-
 fn radial_intrinsic_jacobian_from_terms(
     camera: RadialCamera,
     terms: RadialTerms,
@@ -340,6 +291,7 @@ impl CameraKernel<3> for RadialCamera {
         radial_intrinsic_jacobian(self, camera_point)
     }
 
+    #[cfg(any(test, feature = "faer"))]
     fn plus(self, delta: &[f64; 3]) -> Self {
         Self::new(
             self.focal * delta[0].exp(),
@@ -367,7 +319,6 @@ mod tests {
         let folded = [10.0_f64.sqrt(), 0.0, 1.0];
         assert!(radial_projection(camera, &[0.0, 0.0], &folded).is_none());
         assert!(radial_linearization(camera, &[0.0, 0.0], &folded).is_none());
-        assert!(radial_projection_signed_depth(camera, &[0.0, 0.0], &folded).is_some());
         let point = [0.5, 0.2, 1.0];
         let prediction = radial_terms(camera, &point).unwrap().prediction;
         let bearing = radial_bearing(camera, &prediction).unwrap();

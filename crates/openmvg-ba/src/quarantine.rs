@@ -15,7 +15,7 @@ use nalgebra::Point3;
 use openmvg_core::model::WorldToCameraPose;
 
 use crate::BundleProblem;
-use crate::kernel::TrackGeometry;
+use crate::kernel::{TrackGeometry, scene_length};
 
 /// Iteration budget of each warm-started solve that follows the removal of weak points.
 #[cfg(feature = "faer")]
@@ -69,20 +69,10 @@ pub(crate) fn degenerate_points(
 }
 
 /// `offsets` yields `(point, vector from an observing camera center to the point)`. A point with
-/// fewer than two observations has no geometry to judge. The scene length that a camera must not
-/// collapse onto is the median camera-to-point distance.
+/// fewer than two observations has no geometry to judge.
 fn degenerate(point_count: usize, offsets: impl Iterator<Item = (usize, [f64; 3])>) -> Vec<usize> {
     let offsets = offsets.collect::<Vec<_>>();
-    let mut distances = offsets
-        .iter()
-        .map(|(_, [x, y, z])| (x * x + y * y + z * z).sqrt())
-        .collect::<Vec<_>>();
-    let scene_length = if distances.is_empty() {
-        0.0
-    } else {
-        let middle = distances.len() / 2;
-        *distances.select_nth_unstable_by(middle, f64::total_cmp).1
-    };
+    let scene_length = scene_length(offsets.iter().map(|(_, [x, y, z])| x * x + y * y + z * z));
     let mut geometry = vec![TrackGeometry::with_scene_length(scene_length); point_count];
     for (point, offset) in offsets {
         geometry[point].push(offset);

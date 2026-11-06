@@ -21,8 +21,8 @@
 //!   --test digests -- --ignored --nocapture --exact digests_are_thread_identical
 //! ```
 //!
-//! `an_explicit_budget_decides_alike_at_every_thread_count` pins a known thread dependence and
-//! fails until it is fixed.
+//! `an_explicit_budget_decides_alike_at_every_thread_count` checks that an explicit workspace
+//! budget refuses alike at every thread count from 1 to 64.
 
 use nalgebra::{Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
@@ -399,8 +399,7 @@ fn digest(result: &Result<Solution, SolveError>) -> u64 {
     let mut hash = Fnv64(0xcbf2_9ce4_8422_2325);
     let solution = match result {
         Ok(solution) => solution,
-        // Not the message: it carries the workspace estimate, which depends on the thread
-        // count (see `an_explicit_budget_decides_alike_at_every_thread_count`).
+        // The kind, not the message, whose wording can change with no numerical change.
         Err(error) => {
             hash.word(match error {
                 SolveError::InvalidConfig(_) => 1,
@@ -520,21 +519,22 @@ fn digests_are_thread_identical() {
 }
 
 #[test]
-#[ignore = "the automatic workspace estimates read the rayon width, so a budget that fits one \
-            thread can refuse seven; un-ignore once the estimates depend on the problem only"]
 fn an_explicit_budget_decides_alike_at_every_thread_count() {
-    // The translation-only workspace is estimated at 4 529 252, 4 545 928 and 4 629 308 bytes at
-    // 1, 2 and 7 threads, so this budget solves at 1 and 2 threads and refuses at 7. Under a
-    // 10 MiB budget, likewise, the required self-calibration problem holds one group at 1 thread
-    // and all four at 7.
-    // A refusal is compared by its message, which carries the estimate, so equal outcomes mean
-    // equal decisions on equal estimates.
+    // The translation-only workspace reserves 4 529 252, 4 545 928 and 4 629 308 bytes at 1, 2
+    // and 7 threads, and this budget falls between them. Native compares it with the budgeted
+    // bytes, which count all 16 direct-assembly workers the problem admits, 4 680 536 on every
+    // pool, so every pool refuses. A refusal is compared by its message, which carries that
+    // count, so equal outcomes mean equal decisions on equal counts; and a refusal comes before
+    // the first iteration, so 64 pools stay cheap.
     let problem = translation_only().problem();
     let config = SolveConfig::default().with_workspace_budget_bytes(4_560_000);
-    let outcomes = THREADS.map(|threads| match solve(&problem, config, threads) {
-        Ok(solution) => Ok(digest(&Ok(solution))),
-        Err(error) => Err(error.to_string()),
-    });
+    let outcomes: Vec<_> = (1..=64)
+        .map(|threads| match solve(&problem, config, threads) {
+            Ok(solution) => Ok(digest(&Ok(solution))),
+            Err(error) => Err(error.to_string()),
+        })
+        .collect();
+    assert!(outcomes[0].is_err(), "{:?}", outcomes[0]);
     assert!(
         outcomes.iter().all(|outcome| *outcome == outcomes[0]),
         "{outcomes:?}"

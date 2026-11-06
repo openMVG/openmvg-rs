@@ -31,7 +31,7 @@ impl UncertaintyModel {
 }
 
 /// Classify the uncertainty approximation implied by a loss.
-// Only the oracle-exposed covariance kernels call it.
+// Only the covariance kernels behind `unstable-internals` call it.
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 pub const fn uncertainty_model_for_loss(loss: Loss) -> UncertaintyModel {
     match loss {

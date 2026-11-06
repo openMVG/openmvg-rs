@@ -108,7 +108,8 @@ pub struct BaDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observability: Option<BaObservabilityDiagnostics>,
     /// Intrinsic groups a self-calibrating solve held at their input values because their
-    /// observations did not constrain the declared camera model's parameters.
+    /// observations did not constrain the declared camera model's parameters, or because the
+    /// refined parameters no longer unprojected every pixel of the image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconstrained_intrinsics: Vec<IntrinsicId>,
 }

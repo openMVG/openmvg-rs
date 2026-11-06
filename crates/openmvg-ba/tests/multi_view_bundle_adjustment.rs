@@ -1,22 +1,35 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! Calibrated multi-view solves through the sparse driver, and the dense covariance at their
+//! solutions. The solves need `faer`; the covariance does not.
+
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::AngularObservation,
-    multi_view::BundleAdjustmentPriors, multi_view::CalibratedBundleAdjustmentProblem,
-    multi_view::FixedVariableBlocks, multi_view::MultiViewBundleAdjustmentError,
-    multi_view::MultiViewMeasurements, multi_view::PixelObservation, multi_view::PointPrior,
-    multi_view::PosePrior, multi_view::ScaleGauge, multi_view::TranslationComponent,
-    multi_view::dense::DenseBundleAdjustmentWorkspace,
+    PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
+    multi_view::ScaleGauge, multi_view::dense::DenseBundleAdjustmentWorkspace,
     multi_view::dense::MultiViewBundleAdjustmentCovarianceError,
     multi_view::dense::covariance_ba_multi_view_dense,
-    multi_view::dense::covariance_ba_multi_view_dense_with_factors,
-    multi_view::dense::refine_ba_multi_view_dense,
-    multi_view::dense::refine_ba_multi_view_dense_with_factors,
 };
+#[cfg(feature = "faer")]
+use openmvg_ba::kernel::{
+    multi_view::AngularObservation, multi_view::BundleAdjustmentPriors,
+    multi_view::CalibratedBundleAdjustmentProblem, multi_view::FixedVariableBlocks,
+    multi_view::MultiViewBundleAdjustmentError, multi_view::PointPrior, multi_view::PosePrior,
+    multi_view::dense::covariance_ba_multi_view_dense_with_factors,
+    multi_view::sparse::SparseBundleAdjustmentError,
+    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseTopology,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::refine_ba_multi_view_sparse_with_factors,
+};
+#[cfg(feature = "faer")]
 use openmvg_ba::numerics::manifold;
-use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options, RefinementStatus, UncertaintyModel};
+use openmvg_ba::numerics::refine::{Loss, NoiseModel, UncertaintyModel};
+#[cfg(feature = "faer")]
+use openmvg_ba::numerics::refine::{Options, RefinementStatus};
+#[cfg(feature = "faer")]
 use rand::{SeedableRng, rngs::StdRng};
+#[cfg(feature = "faer")]
 use rand_distr::{Distribution, StandardNormal};
 
 fn identity_pose() -> RelativePose {
@@ -31,6 +44,7 @@ fn rotation_y(angle: f64) -> [[f64; 3]; 3] {
     [[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]]
 }
 
+#[cfg(feature = "faer")]
 fn mat_mul(left: &[[f64; 3]; 3], right: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|row| {
         std::array::from_fn(|column| {
@@ -64,6 +78,7 @@ fn points() -> Vec<[f64; 3]> {
         .collect()
 }
 
+#[cfg(feature = "faer")]
 fn perturb(poses: &[RelativePose], points: &[[f64; 3]]) -> (Vec<RelativePose>, Vec<[f64; 3]>) {
     let mut perturbed_poses = poses.to_vec();
     for (camera, pose) in perturbed_poses.iter_mut().enumerate().skip(1) {
@@ -88,6 +103,7 @@ fn perturb(poses: &[RelativePose], points: &[[f64; 3]]) -> (Vec<RelativePose>, V
     (perturbed_poses, perturbed_points)
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     let truth_poses = [
@@ -159,10 +175,8 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
         point_offsets: &offsets,
         cameras: &cameras,
     };
-    let gauge = ScaleGauge::FixedTranslationComponent {
-        camera: 1,
-        component: TranslationComponent::X,
-    };
+    // The fixed camera, the fixed point and the priors set the scale.
+    let gauge = ScaleGauge::Free;
     let fixed = FixedVariableBlocks {
         camera_poses: &fixed_poses,
         points: &fixed_points,
@@ -175,10 +189,11 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
         intrinsics: &[],
     };
     let noise = NoiseModel::isotropic(1.5);
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, truth_points.len())
+    let topology = SparseTopology::calibrated(3, measurements, gauge).with_fixed_blocks(fixed);
+    let mut workspace = SparseWorkspace::try_new(topology, SparseWorkspaceOptions::direct())
         .expect("small workspace must fit");
     let problem = CalibratedBundleAdjustmentProblem::new(measurements, gauge).with_noise(noise);
-    let report = refine_ba_multi_view_dense_with_factors(
+    let report = refine_ba_multi_view_sparse_with_factors(
         &mut poses,
         &mut estimated_points,
         problem.measurements(),
@@ -193,9 +208,8 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
 
     assert_eq!(poses[2], fixed_pose);
     assert_eq!(estimated_points[0], fixed_point);
-    assert_eq!(poses[1].translation[0], truth_poses[1].translation[0]);
-    assert_eq!(report.fixed_translation_component, Some(0.62));
-    assert_eq!(report.diagnostics.pose_dimension, 5);
+    assert_eq!(report.fixed_baseline, None);
+    assert_eq!(report.diagnostics.pose_dimension, 6);
     assert!((report.initial_cost - 2_667.548_105_962_842).abs() <= 1e-8);
     assert!(report.final_cost <= 1e-16, "{report:#?}");
     const FINAL_STATE_TOLERANCE: f64 = 1e-9;
@@ -220,7 +234,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
 
     let mut warm_poses = initial_poses.clone();
     let mut warm_points = initial_points.clone();
-    let warm_report = refine_ba_multi_view_dense_with_factors(
+    let warm_report = refine_ba_multi_view_sparse_with_factors(
         &mut warm_poses,
         &mut warm_points,
         problem.measurements(),
@@ -234,9 +248,9 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     .expect("a reused workspace must solve the same fixture");
     let mut fresh_poses = initial_poses.clone();
     let mut fresh_points = initial_points.clone();
-    let mut fresh_workspace = DenseBundleAdjustmentWorkspace::try_new(3, truth_points.len())
+    let mut fresh_workspace = SparseWorkspace::try_new(topology, SparseWorkspaceOptions::direct())
         .expect("small workspace must fit");
-    let fresh_report = refine_ba_multi_view_dense_with_factors(
+    let fresh_report = refine_ba_multi_view_sparse_with_factors(
         &mut fresh_poses,
         &mut fresh_points,
         problem.measurements(),
@@ -256,7 +270,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     invalid_observations[0].point[0] = f64::NAN;
     let mut rollback_poses = initial_poses.clone();
     let mut rollback_points = initial_points.clone();
-    let rollback_error = refine_ba_multi_view_dense_with_factors(
+    let rollback_error = refine_ba_multi_view_sparse_with_factors(
         &mut rollback_poses,
         &mut rollback_points,
         MultiViewMeasurements::Pixel {
@@ -273,10 +287,14 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     );
     assert_eq!(
         rollback_error,
-        Err(MultiViewBundleAdjustmentError::NonFiniteMeasurement { observation: 0 })
+        Err(SparseBundleAdjustmentError::Problem(
+            MultiViewBundleAdjustmentError::NonFiniteMeasurement { observation: 0 }
+        ))
     );
     assert_eq!(rollback_poses, initial_poses);
     assert_eq!(rollback_points, initial_points);
+    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, truth_points.len())
+        .expect("small covariance workspace must fit");
     let covariance = covariance_ba_multi_view_dense_with_factors(
         &poses,
         &estimated_points,
@@ -285,10 +303,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
             point_offsets: &offsets,
             cameras: &cameras,
         },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
+        ScaleGauge::Free,
         FixedVariableBlocks {
             camera_poses: &fixed_poses,
             points: &fixed_points,
@@ -305,7 +320,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
         NoiseModel::Unit,
     )
     .expect("factor-aware posterior covariance is full rank");
-    assert_eq!(covariance.camera_dimension, 5);
+    assert_eq!(covariance.camera_dimension, 6);
     assert_eq!(covariance.point_covariances[0], [[0.0; 3]; 3]);
     assert_eq!(covariance.point_nees(0, &[0.0; 3]), None);
     let cauchy_covariance = covariance_ba_multi_view_dense_with_factors(
@@ -316,10 +331,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
             point_offsets: &offsets,
             cameras: &cameras,
         },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
+        ScaleGauge::Free,
         FixedVariableBlocks {
             camera_poses: &fixed_poses,
             points: &fixed_points,
@@ -345,6 +357,7 @@ fn calibrated_contract_fixture_freezes_factors_state_and_workspace_reuse() {
     }
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn three_view_pixel_ba_preserves_the_selected_baseline() {
     let truth_poses = [
@@ -377,17 +390,22 @@ fn three_view_pixel_ba_preserves_the_selected_baseline() {
     poses[1].translation = poses[1]
         .translation
         .map(|value| value * baseline / initial_norm);
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, truth_points.len())
-        .expect("test workspace dimensions are valid");
-    let report = refine_ba_multi_view_dense(
+    let measurements = MultiViewMeasurements::Pixel {
+        observations: &observations,
+        point_offsets: &offsets,
+        cameras: &cameras,
+    };
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(3, measurements, gauge),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("test workspace dimensions are valid");
+    let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut estimated_points,
-        MultiViewMeasurements::Pixel {
-            observations: &observations,
-            point_offsets: &offsets,
-            cameras: &cameras,
-        },
-        ScaleGauge::FixedBaseline { camera: 1 },
+        measurements,
+        gauge,
         &mut workspace,
         Options::l2(80),
         NoiseModel::Unit,
@@ -401,10 +419,14 @@ fn three_view_pixel_ba_preserves_the_selected_baseline() {
     assert!((norm(&poses[1].translation) - baseline).abs() < 2e-13);
     assert_eq!(poses[0], identity_pose());
     assert_eq!(report.diagnostics.pose_dimension, 11);
-    assert_eq!(report.diagnostics.expected_gauge_nullity, 0);
+    assert_eq!(
+        report.diagnostics.pose_rank,
+        SparseCameraRankAssessment::FullRank
+    );
     assert!(report.diagnostics.is_well_constrained(), "{report:#?}");
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn four_view_angular_ba_accepts_sparse_tracks_and_reports_free_scale() {
     let truth_poses = [
@@ -432,15 +454,19 @@ fn four_view_angular_ba_accepts_sparse_tracks_and_reports_free_scale() {
         offsets.push(observations.len());
     }
     let (mut poses, mut estimated_points) = perturb(&truth_poses, &truth_points);
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(4, truth_points.len())
-        .expect("test workspace dimensions are valid");
-    let report = refine_ba_multi_view_dense(
+    let measurements = MultiViewMeasurements::Angular {
+        observations: &observations,
+        point_offsets: &offsets,
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("test workspace dimensions are valid");
+    let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut estimated_points,
-        MultiViewMeasurements::Angular {
-            observations: &observations,
-            point_offsets: &offsets,
-        },
+        measurements,
         ScaleGauge::Free,
         &mut workspace,
         Options::l2(80),
@@ -451,15 +477,15 @@ fn four_view_angular_ba_accepts_sparse_tracks_and_reports_free_scale() {
     assert!(report.final_rmse < 1e-9, "{report:#?}");
     assert!(report.final_cost < report.initial_cost * 1e-12);
     assert_eq!(report.diagnostics.pose_dimension, 18);
-    assert_eq!(report.diagnostics.expected_gauge_nullity, 1);
     assert_eq!(
-        report.diagnostics.additional_camera_nullity(),
-        0,
+        report.diagnostics.pose_rank,
+        SparseCameraRankAssessment::OnlyExpectedScaleGauge,
         "{report:#?}"
     );
     assert!(report.diagnostics.is_well_constrained(), "{report:#?}");
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn fixed_gauge_solution_is_invariant_to_scene_units() {
     let truth_poses = [
@@ -498,80 +524,93 @@ fn fixed_gauge_solution_is_invariant_to_scene_units() {
             .iter()
             .map(|point| point.map(|value| scale * value))
             .collect();
-        let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, scaled_points.len())
-            .expect("test workspace dimensions are valid");
-        let report = refine_ba_multi_view_dense(
+        let measurements = MultiViewMeasurements::Pixel {
+            observations: &observations,
+            point_offsets: &offsets,
+            cameras: &cameras,
+        };
+        let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(3, measurements, gauge),
+            SparseWorkspaceOptions::direct(),
+        )
+        .expect("test workspace dimensions are valid");
+        let report = refine_ba_multi_view_sparse(
             &mut poses,
             &mut scaled_points,
-            MultiViewMeasurements::Pixel {
-                observations: &observations,
-                point_offsets: &offsets,
-                cameras: &cameras,
-            },
-            ScaleGauge::FixedBaseline { camera: 1 },
+            measurements,
+            gauge,
             &mut workspace,
             Options::l2(40),
             NoiseModel::Unit,
         )
         .expect("uniform scene scaling preserves the BA problem");
         assert!(report.final_rmse < 1e-7, "scale={scale}, {report:#?}");
-        assert_eq!(report.diagnostics.pose_rank, 11, "scale={scale}");
+        assert_eq!(
+            report.diagnostics.pose_rank,
+            SparseCameraRankAssessment::FullRank,
+            "scale={scale}"
+        );
         assert!(!matches!(report.status, RefinementStatus::Degenerate));
-        if let Some((iterations, rcond)) = reference {
+        // The camera curvature spread is read in scaled coordinates, so it does not depend on
+        // the scene unit.
+        let curvature_ratio = report.diagnostics.minimum_reduced_diagonal
+            / report.diagnostics.maximum_reduced_diagonal;
+        if let Some((iterations, reference_ratio)) = reference {
             assert!(
                 report.iteration_count.abs_diff(iterations) <= 1,
                 "scale={scale}, {report:#?}"
             );
             assert!(
-                (report
-                    .diagnostics
-                    .observable_camera_hessian_reciprocal_condition_number
-                    / rcond
-                    - 1.0)
-                    .abs()
-                    < 1e-5,
+                (curvature_ratio / reference_ratio - 1.0).abs() < 1e-5,
                 "scale={scale}, {report:#?}"
             );
         } else {
-            reference = Some((
-                report.iteration_count,
-                report
-                    .diagnostics
-                    .observable_camera_hessian_reciprocal_condition_number,
-            ));
+            reference = Some((report.iteration_count, curvature_ratio));
         }
     }
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn invalid_gauge_and_out_of_range_cameras_are_typed_errors() {
-    let mut poses = [
+    let poses = [
         identity_pose(),
         RelativePose::new(rotation_y(0.02), [0.5, 0.0, 0.0]),
         RelativePose::new(rotation_y(-0.02), [-0.5, 0.0, 0.0]),
     ];
-    let mut points = [[0.0, 0.0, 4.0]; 4];
+    let points = [[0.0, 0.0, 4.0]; 4];
     let observations = [AngularObservation::new(0, [0.0, 0.0, 1.0]); 8];
     let offsets = [0, 2, 4, 6, 8];
     let measurements = MultiViewMeasurements::Angular {
         observations: &observations,
         point_offsets: &offsets,
     };
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, 4).expect("test workspace dimensions are valid");
+    // The sparse topology records the gauge and the observation cameras, so a solve whose
+    // workspace matches the call reports the typed problem error.
+    let solve = |measurements: MultiViewMeasurements<'_>, gauge: ScaleGauge| {
+        let mut poses = poses;
+        let mut points = points;
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(3, measurements, gauge),
+            SparseWorkspaceOptions::direct(),
+        )?;
+        refine_ba_multi_view_sparse(
+            &mut poses,
+            &mut points,
+            measurements,
+            gauge,
+            &mut workspace,
+            Options::l2(1),
+            NoiseModel::Unit,
+        )
+    };
 
-    let gauge_error = refine_ba_multi_view_dense(
-        &mut poses,
-        &mut points,
-        measurements,
-        ScaleGauge::FixedBaseline { camera: 0 },
-        &mut workspace,
-        Options::l2(1),
-        NoiseModel::Unit,
-    );
     assert_eq!(
-        gauge_error,
-        Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera: 0 })
+        solve(measurements, ScaleGauge::FixedBaseline { camera: 0 }),
+        Err(SparseBundleAdjustmentError::Problem(
+            MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera: 0 }
+        ))
     );
 
     let invalid_observations = [AngularObservation::new(3, [0.0, 0.0, 1.0]); 8];
@@ -579,24 +618,18 @@ fn invalid_gauge_and_out_of_range_cameras_are_typed_errors() {
         observations: &invalid_observations,
         point_offsets: &offsets,
     };
-    let track_error = refine_ba_multi_view_dense(
-        &mut poses,
-        &mut points,
-        invalid_measurements,
-        ScaleGauge::Free,
-        &mut workspace,
-        Options::l2(1),
-        NoiseModel::Unit,
-    );
     assert_eq!(
-        track_error,
-        Err(MultiViewBundleAdjustmentError::InvalidObservationCamera {
-            observation: 0,
-            camera: 3,
-        })
+        solve(invalid_measurements, ScaleGauge::Free),
+        Err(SparseBundleAdjustmentError::Problem(
+            MultiViewBundleAdjustmentError::InvalidObservationCamera {
+                observation: 0,
+                camera: 3,
+            }
+        ))
     );
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn coincident_cameras_are_reported_as_degenerate() {
     let mut poses = [identity_pose(); 3];
@@ -617,15 +650,19 @@ fn coincident_cameras_are_reported_as_degenerate() {
         }
         offsets.push(observations.len());
     }
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, points.len())
-        .expect("test workspace dimensions are valid");
-    let report = refine_ba_multi_view_dense(
+    let measurements = MultiViewMeasurements::Angular {
+        observations: &observations,
+        point_offsets: &offsets,
+    };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(3, measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("test workspace dimensions are valid");
+    let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut points,
-        MultiViewMeasurements::Angular {
-            observations: &observations,
-            point_offsets: &offsets,
-        },
+        measurements,
         ScaleGauge::Free,
         &mut workspace,
         Options::l2(4),
@@ -741,6 +778,7 @@ fn fixed_gauge_covariance_is_opt_in_whitened_and_loss_normalized() {
     );
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
     const TRIALS: usize = 80;
@@ -772,6 +810,19 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let mut workspace = DenseBundleAdjustmentWorkspace::try_new(3, truth_points.len())
         .expect("test workspace dimensions are valid");
+    let mut sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
+            3,
+            MultiViewMeasurements::Pixel {
+                observations: &exact_pixels,
+                point_offsets: &offsets,
+                cameras: &cameras,
+            },
+            gauge,
+        ),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("test workspace dimensions are valid");
     let mut rng = StdRng::seed_from_u64(0xba5e_cafe);
     let mut camera_nees = 0.0;
     let mut point_nees = 0.0;
@@ -790,12 +841,12 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
         };
         let mut estimated_poses = truth_poses;
         let mut estimated_points = truth_points.clone();
-        let report = refine_ba_multi_view_dense(
+        let report = refine_ba_multi_view_sparse(
             &mut estimated_poses,
             &mut estimated_points,
             measurements,
             gauge,
-            &mut workspace,
+            &mut sparse_workspace,
             Options::l2(30),
             NoiseModel::isotropic(sigma),
         )
@@ -845,6 +896,7 @@ fn fixed_gauge_covariance_has_calibrated_nonlinear_nees() {
     );
 }
 
+#[cfg(feature = "faer")]
 fn camera_local_error(
     estimate: &[RelativePose; 3],
     truth: &[RelativePose; 3],
@@ -880,19 +932,23 @@ fn camera_local_error(
     error
 }
 
+#[cfg(feature = "faer")]
 fn transpose(matrix: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|row| std::array::from_fn(|column| matrix[column][row]))
 }
 
+#[cfg(feature = "faer")]
 fn normalize(vector: [f64; 3]) -> [f64; 3] {
     let length = norm(&vector);
     vector.map(|value| value / length)
 }
 
+#[cfg(feature = "faer")]
 fn dot(left: &[f64; 3], right: &[f64; 3]) -> f64 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
+#[cfg(feature = "faer")]
 fn norm(vector: &[f64; 3]) -> f64 {
     vector.iter().map(|value| value * value).sum::<f64>().sqrt()
 }

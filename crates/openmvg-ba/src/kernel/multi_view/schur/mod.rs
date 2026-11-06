@@ -9,7 +9,7 @@ mod layout;
 mod point;
 mod priors;
 
-#[cfg(any(test, feature = "faer"))]
+#[cfg(feature = "faer")]
 pub(super) use assembly::Assembly;
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use assembly::assemble_problem;
@@ -21,10 +21,11 @@ pub(super) use assembly::{
     assemble_with_hessian_problem_translation_only, finalize_assembly, parameter_run_end,
     unreduced_scaled_gradient_inf_norm,
 };
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 pub(super) use assembly::{assemble_retained_range, assemble_retained_range_translation_only};
 #[cfg(any(test, feature = "unstable-internals"))]
-pub(super) use diagnostics::{diagnostics_with_expected_nullity, unassessed_diagnostics};
+pub(super) use diagnostics::diagnostics_with_expected_nullity;
+#[cfg(feature = "faer")]
 pub(super) use diagnostics::{expected_gauge_nullity, metrics};
 #[cfg(feature = "unstable-internals")]
 pub(super) use layout::configure_grouped_layout_with_fixed;
@@ -35,16 +36,16 @@ pub(super) use layout::configure_layout_with_fixed;
 pub(super) use layout::{GaugeState, VariableLayout};
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use point::linearize_point;
-#[cfg(feature = "unstable-internals")]
-pub(super) use point::point_cost;
 #[cfg(feature = "faer")]
 pub(super) use point::{
     add_scaled_pair, cross_row, point_step_with_prior_and_damping_norm_translation_only,
     recompute_point_cross_rows, recompute_point_cross_rows_translation_only,
 };
+#[cfg(feature = "faer")]
 pub(super) use point::{candidate_point, fixed_point_cost, point_step_with_prior_and_damping_norm};
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use priors::accumulate_point_prior;
+#[cfg(feature = "faer")]
 pub(super) use priors::prior_cost;
 #[cfg(feature = "faer")]
 pub(super) use priors::{accumulate_camera_priors, accumulate_camera_priors_translation_only};
@@ -78,6 +79,7 @@ fn multiply_matrix_vector<const N: usize>(matrix: &[[f64; N]; N], vector: &[f64;
     })
 }
 
+#[cfg(feature = "faer")]
 fn squared_vector_norm(vector: &[f64]) -> f64 {
     vector.iter().map(|value| value * value).sum()
 }

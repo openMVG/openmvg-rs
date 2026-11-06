@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Full-Jacobian dense Levenberg-Marquardt oracle for the sparse drivers.
+//! Full-Jacobian dense Levenberg-Marquardt oracle for the sparse driver.
 //!
 //! ```text
 //! state x, damping λ
@@ -112,9 +112,6 @@ impl Problem<'_> {
         match self.gauge {
             ScaleGauge::Free => None,
             ScaleGauge::FixedBaseline { camera } => Some(camera),
-            ScaleGauge::FixedTranslationComponent { .. } => {
-                unreachable!("the oracle covers the free and fixed-baseline gauges")
-            }
         }
     }
 
@@ -1056,26 +1053,21 @@ fn first_iteration(
                 Solve::Iterative(matvec) => SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
             };
             let mut workspace = match problem.poses {
-                Poses::Uniform(variables) => {
-                    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_variables(
+                Poses::Uniform(variables) => SparseWorkspace::try_new(
+                    SparseTopology::calibrated_with_pose_variables(
                         cameras,
                         measurements,
                         gauge,
-                        fixed,
                         variables,
-                        workspace_options,
                     )
-                }
-                Poses::Masks(masks) => {
-                    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                        cameras,
-                        measurements,
-                        gauge,
-                        fixed,
-                        masks,
-                        workspace_options,
-                    )
-                }
+                    .with_fixed_blocks(fixed),
+                    workspace_options,
+                ),
+                Poses::Masks(masks) => SparseWorkspace::try_new(
+                    SparseTopology::calibrated_with_pose_masks(cameras, measurements, gauge, masks)
+                        .with_fixed_blocks(fixed),
+                    workspace_options,
+                ),
             }
             .expect("the scene topology is valid");
             refine_ba_multi_view_sparse_with_factors(
@@ -1092,29 +1084,20 @@ fn first_iteration(
         }
         Measurements::Radial(measurements, camera_to_group) => {
             let mut workspace = match solve {
-                Solve::Direct(assembly) => {
-                    SparseSelfCalibrationWorkspace::try_new_grouped_with_direct_assembly(
-                        cameras,
-                        groups,
-                        camera_to_group,
-                        measurements,
-                        gauge,
-                        fixed,
+                Solve::Direct(assembly) => SparseWorkspace::try_new(
+                    SparseTopology::grouped(cameras, groups, camera_to_group, measurements, gauge)
+                        .with_fixed_blocks(fixed),
+                    SparseWorkspaceOptions::direct_with_assembly(
+                        SparsePointBackSubstitution::Cached,
                         assembly,
-                    )
-                }
+                    ),
+                ),
                 Solve::DirectRecomputingPoints => unreachable!("calibrated only"),
-                Solve::Iterative(matvec) => {
-                    SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
-                        cameras,
-                        groups,
-                        camera_to_group,
-                        measurements,
-                        gauge,
-                        fixed,
-                        pcg(matvec),
-                    )
-                }
+                Solve::Iterative(matvec) => SparseWorkspace::try_new(
+                    SparseTopology::grouped(cameras, groups, camera_to_group, measurements, gauge)
+                        .with_fixed_blocks(fixed),
+                    SparseWorkspaceOptions::iterative_schur(pcg(matvec)),
+                ),
             }
             .expect("the scene topology is valid");
             refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(

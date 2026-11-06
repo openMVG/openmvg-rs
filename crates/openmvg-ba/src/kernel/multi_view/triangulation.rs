@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Allocation-free calibrated multi-view track triangulation.
+//! Allocation-free multi-view track triangulation at fixed cameras.
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -60,7 +60,7 @@ impl CalibratedBundleAdjustmentProblem<'_> {
     /// exactly [`observation_count`](Self::observation_count) entries. Each
     /// track starts from a multi-ray least-squares intersection and is refined
     /// with the same projection, whitening, robust loss, and LM policy as BA.
-    /// The method allocates nothing and does not mutate the map; callers decide
+    /// The method allocates nothing and does not change the map; callers decide
     /// which successful candidates to insert or replace.
     pub fn triangulate_tracks(
         self,
@@ -75,10 +75,9 @@ impl CalibratedBundleAdjustmentProblem<'_> {
     /// Triangulate only selected point tracks into point-aligned report storage.
     ///
     /// `track_selection` and `reports` must each have one entry per point.
-    /// Reports for unselected tracks are reset to their default value. This is
-    /// useful after [`evaluate_track_lifecycle`](Self::evaluate_track_lifecycle),
-    /// where only tracks classified for replacement need expensive ray
-    /// intersection and nonlinear refinement.
+    /// Reports for unselected tracks are reset to their default value. Use it
+    /// after [`evaluate_track_lifecycle`](Self::evaluate_track_lifecycle) to
+    /// triangulate only the tracks classified for replacement.
     pub fn triangulate_selected_tracks(
         self,
         poses: &[RelativePose],

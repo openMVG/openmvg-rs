@@ -5,12 +5,18 @@
 
 use super::assembly::{HessianAccumulator, IgnoredHessian, PointLinearization, ReducedBuffers};
 use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout};
+#[cfg(feature = "faer")]
 use super::priors::accumulate_point_prior;
 use super::{MAX_CAMERA_BLOCK_DIMENSION, MAX_POSE_DIMENSION, POINT_DIMENSION, norm, scaled};
 use crate::kernel::RelativePose;
+#[cfg(feature = "faer")]
 use crate::kernel::multi_view::PointPrior;
-use crate::kernel::multi_view::model::{ObservationModel, rotate, transform};
+#[cfg(feature = "faer")]
+use crate::kernel::multi_view::model::transform;
+use crate::kernel::multi_view::model::{ObservationModel, rotate};
+#[cfg(feature = "faer")]
 use crate::kernel::point_block::PointBlockFactor;
+#[cfg(feature = "faer")]
 use crate::kernel::point_geometry::{
     Admission, Iterate, PointCandidate, TrackGeometry, candidate_rule,
 };
@@ -296,9 +302,9 @@ fn accumulate_observation<
                     .copy_from_slice(&translation_jacobian[row][..pose_dimension]);
             }
         } else {
-            // The ordinary product chart changes R while holding projection t.
-            // Rotation-only instead holds C=-R^T t, so the entire camera point
-            // rotates and its derivative is -[RX+t]_x.
+            // The product chart changes R and holds t. A rotation-only camera holds
+            // C = -Rᵀ t instead, so the whole camera point rotates and its derivative is
+            // -[RX + t]ₓ.
             let rotation_point = if mask.translation() {
                 &rotated
             } else {
@@ -463,6 +469,7 @@ pub(in crate::kernel::multi_view) fn add_scaled_pair(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn point_step_with_prior_and_damping_norm(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -534,6 +541,7 @@ pub(in crate::kernel::multi_view) fn point_step_with_prior_and_damping_norm_tran
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
 fn point_step_with_prior_and_damping_norm_impl<const TRANSLATION_ONLY: bool>(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -595,31 +603,8 @@ fn point_step_with_prior_and_damping_norm_impl<const TRANSLATION_ONLY: bool>(
     Some((step, damping_norm))
 }
 
-/// Robust cost of `point`, or `None` when it projects behind a camera or is degenerate against
-/// its cameras and `scene_length` (see [`TrackGeometry`]).
-#[cfg(feature = "unstable-internals")]
-pub(in crate::kernel::multi_view) fn point_cost(
-    model: ObservationModel<'_>,
-    poses: &[RelativePose],
-    point: &[f64; 3],
-    point_index: usize,
-    loss: Loss,
-    noise: NoiseModel<'_>,
-    scene_length: f64,
-) -> Option<f64> {
-    admitted_point_cost(
-        model,
-        poses,
-        point,
-        point_index,
-        loss,
-        noise,
-        scene_length,
-        Admission::Geometry,
-    )
-}
-
 /// A held control has no estimated depth, so parallax is not an acceptance gate.
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn fixed_point_cost(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -641,6 +626,7 @@ pub(in crate::kernel::multi_view) fn fixed_point_cost(
 }
 
 /// One free point of a Levenberg-Marquardt candidate.
+#[cfg(feature = "faer")]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::kernel::multi_view) struct CandidatePoint {
     /// The stepped point, or the previous point when the step was not taken.
@@ -656,6 +642,7 @@ pub(in crate::kernel::multi_view) struct CandidatePoint {
 /// is rejected only when the camera step puts the previous position behind a camera or collapses a
 /// camera onto it against the scene; a previous position that already was so is held as is.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn candidate_point(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -703,6 +690,7 @@ pub(in crate::kernel::multi_view) fn candidate_point(
 
 /// Robust cost of a point's track, or `None` when it fails `admission` against `scene_length`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "faer")]
 fn admitted_point_cost(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -737,21 +725,10 @@ pub(super) fn pose_motion(
         [-rotated[2], 0.0, rotated[0], 0.0, 0.0, 0.0],
         [rotated[1], -rotated[0], 0.0, 0.0, 0.0, 0.0],
     ];
-    if gauge.fixed_camera == Some(camera) && gauge.fixed_component.is_none() {
+    if gauge.fixed_camera == Some(camera) {
         for (coordinate, row) in motion.iter_mut().enumerate() {
             row[3] = gauge.baseline * gauge.basis[0][coordinate];
             row[4] = gauge.baseline * gauge.basis[1][coordinate];
-        }
-    } else if let Some(fixed) = gauge
-        .fixed_component
-        .filter(|_| gauge.fixed_camera == Some(camera))
-    {
-        let mut local = 3;
-        for (coordinate, row) in motion.iter_mut().enumerate() {
-            if coordinate != fixed {
-                row[local] = gauge.scene_scale;
-                local += 1;
-            }
         }
     } else {
         for (coordinate, row) in motion.iter_mut().enumerate() {
@@ -763,21 +740,10 @@ pub(super) fn pose_motion(
 
 fn translation_motion(camera: usize, gauge: GaugeState) -> [[f64; 3]; 3] {
     let mut motion = [[0.0; 3]; 3];
-    if gauge.fixed_camera == Some(camera) && gauge.fixed_component.is_none() {
+    if gauge.fixed_camera == Some(camera) {
         for (coordinate, row) in motion.iter_mut().enumerate() {
             row[0] = gauge.baseline * gauge.basis[0][coordinate];
             row[1] = gauge.baseline * gauge.basis[1][coordinate];
-        }
-    } else if let Some(fixed) = gauge
-        .fixed_component
-        .filter(|_| gauge.fixed_camera == Some(camera))
-    {
-        let mut local = 0;
-        for (coordinate, row) in motion.iter_mut().enumerate() {
-            if coordinate != fixed {
-                row[local] = gauge.scene_scale;
-                local += 1;
-            }
         }
     } else {
         for (coordinate, row) in motion.iter_mut().enumerate() {
@@ -835,6 +801,7 @@ pub(in crate::kernel::multi_view) fn cross_row(cross: &[f64], row: usize) -> [f6
 }
 
 /// `rotation^T * vector`: a camera-frame vector expressed in world axes.
+#[cfg(feature = "faer")]
 #[inline]
 fn rotate_transposed(rotation: &[[f64; 3]; 3], vector: &[f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| {

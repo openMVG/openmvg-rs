@@ -1,10 +1,64 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Packed symmetric block algebra shared by retained Schur backends.
+//! Packed symmetric block algebra and pose-to-intrinsic coupling shared by retained Schur
+//! backends.
 
 use super::super::super::schur::add_scaled_pair;
 
+/// Storage of one pose block's coupling with an intrinsic-group block: at most 6 pose rows by
+/// 3 intrinsic columns.
+const MAXIMUM_EDGE_STORAGE: usize = 6 * 3;
+
+/// The coupling of one camera's pose block with its intrinsic group's block, row-major over the
+/// pose coordinates.
+#[derive(Clone, Copy)]
+pub(crate) struct PoseIntrinsicEdge {
+    pub(crate) pose_block: usize,
+    pub(crate) intrinsic_block: usize,
+    pub(crate) values: [f64; MAXIMUM_EDGE_STORAGE],
+}
+
+impl PoseIntrinsicEdge {
+    pub(crate) const fn new(pose_block: usize, intrinsic_block: usize) -> Self {
+        Self {
+            pose_block,
+            intrinsic_block,
+            values: [0.0; MAXIMUM_EDGE_STORAGE],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(&mut self, pose_local: usize, intrinsic_local: usize, value: f64) {
+        self.values[pose_local * 3 + intrinsic_local] += value;
+    }
+
+    /// Add `pose[0][i] * intrinsic[0][j]` and then `pose[1][i] * intrinsic[1][j]`
+    /// at `(pose_start + i, intrinsic_start + j)`.
+    #[inline]
+    pub(crate) fn add_gram(
+        &mut self,
+        pose_start: usize,
+        intrinsic_start: usize,
+        pose: [&[f64]; 2],
+        intrinsic: [&[f64]; 2],
+    ) {
+        let (pose_rows, _) = self.values.as_chunks_mut::<3>();
+        for ((row, &first), &second) in pose_rows[pose_start..].iter_mut().zip(pose[0]).zip(pose[1])
+        {
+            add_scaled_pair(
+                &mut row[intrinsic_start..],
+                intrinsic[0],
+                first,
+                intrinsic[1],
+                second,
+            );
+        }
+    }
+}
+
+/// A symmetric block of at most `MAX_DIMENSION` coordinates, its lower triangle packed row by
+/// row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PackedSymmetricCameraBlock<const MAX_DIMENSION: usize, const STORAGE: usize> {
     pub(crate) values: [f64; STORAGE],
@@ -27,6 +81,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize> Default
 impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     PackedSymmetricCameraBlock<MAX_DIMENSION, STORAGE>
 {
+    /// Return the packed index of `(row, column)`, read through the lower triangle.
     #[inline]
     pub(crate) const fn index(row: usize, column: usize) -> usize {
         let (row, column) = if row >= column {
@@ -120,6 +175,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
         Some(())
     }
 
+    /// Add the product of the leading `dimension` coordinates with `input` to `output`.
     pub(crate) fn multiply_add(&self, input: &[f64], output: &mut [f64], dimension: usize) {
         self.multiply_add_scaled(input, output, dimension, 1.0);
     }
@@ -144,6 +200,8 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     }
 }
 
+/// The Cholesky factor of a [`PackedSymmetricCameraBlock`] after Jacobi scaling:
+/// `A = D L Lᵀ D`, with `D` the square roots of the diagonal and `L` packed like the block.
 #[derive(Clone)]
 pub(crate) struct PackedCameraBlockFactor<const MAX_DIMENSION: usize, const STORAGE: usize> {
     lower: [f64; STORAGE],
@@ -168,6 +226,11 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize> Default
 impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     PackedCameraBlockFactor<MAX_DIMENSION, STORAGE>
 {
+    /// Factor the leading `dimension` coordinates of `matrix`; false when the dimension is out of
+    /// range, a value is not finite, or a scaled pivot is not above `64 ε`.
+    ///
+    /// The scaling makes the pivot test relative to each coordinate's own scale; a diagonal
+    /// entry below `64 ε` times the largest is scaled by that floor instead.
     pub(crate) fn factor(
         &mut self,
         matrix: &PackedSymmetricCameraBlock<MAX_DIMENSION, STORAGE>,
@@ -217,6 +280,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
         true
     }
 
+    /// Solve `A solution = right` on the leading `dimension` coordinates.
     pub(crate) fn solve(&self, right: &[f64], solution: &mut [f64], dimension: usize) {
         debug_assert!(dimension <= MAX_DIMENSION);
         for row in 0..dimension {

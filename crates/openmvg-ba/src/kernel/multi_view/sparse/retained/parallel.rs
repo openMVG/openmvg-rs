@@ -60,29 +60,8 @@ pub(crate) fn auto_parallel_threads(
     }
 }
 
-/// Resolve self-calibrating Auto without changing its arithmetic tree at 1T.
-///
-/// Eligible problems use the point-major operator even with a single
-/// execution thread; its numerical shards remain topology-defined.
-pub(crate) fn auto_self_calibration_threads(
-    observation_count: usize,
-    worker_bytes: usize,
-) -> Option<usize> {
-    #[cfg(feature = "parallel")]
-    {
-        if observation_count < AUTO_PARALLEL_MINIMUM_OBSERVATIONS {
-            return None;
-        }
-        deterministic_point_major_shards(observation_count, worker_bytes)
-            .map(|shards| shards.min(auto_available_threads()).max(1))
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = (observation_count, worker_bytes);
-        None
-    }
-}
-
+/// The current pool width. It caps the threads Auto runs, never the shard counts
+/// that the workspace estimates and budget decisions read.
 #[cfg(feature = "parallel")]
 pub(crate) fn auto_available_threads() -> usize {
     rayon::current_num_threads()

@@ -14,8 +14,7 @@ use super::direct_assembly_policy::{
     LOGICAL_POINT_SHARD_OBSERVATIONS, MAX_REDUCED_BLOCK_DIMENSION, MAXIMUM_LOGICAL_POINT_SHARDS,
 };
 pub(super) use super::direct_assembly_policy::{
-    auto_direct_assembly_threads, estimated_calibrated_auxiliary_bytes,
-    estimated_indexed_auxiliary_bytes,
+    auto_direct_assembly_threads, cap_to_pool_width, estimated_direct_assembly_bytes,
 };
 use super::direct_materialization::CrossRow;
 #[cfg(not(feature = "parallel"))]
@@ -350,13 +349,18 @@ pub(super) struct DirectSchurAssemblyWorkspace {
     #[cfg(feature = "parallel")]
     point_assembly_scratch: Vec<DirectPointAssemblyScratch>,
     #[cfg(feature = "parallel")]
-    pool: rayon::ThreadPool,
+    pool: std::sync::Arc<rayon::ThreadPool>,
 }
 
 impl DirectSchurAssemblyWorkspace {
     #[cfg(feature = "parallel")]
     pub(super) fn install_parallel<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
         self.pool.install(operation)
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(super) fn thread_pool(&self) -> &std::sync::Arc<rayon::ThreadPool> {
+        &self.pool
     }
 
     /// Assemble point linearizations into deterministic logical shards.
@@ -523,7 +527,7 @@ impl DirectSchurAssemblyWorkspace {
                 let Some(assembly) = shard.assembly.take() else {
                     return schur::Assembly::invalid();
                 };
-                merge_assembly(&mut merged, assembly);
+                merged.merge(assembly);
                 for &block in &shard.touched_reduced_blocks {
                     let target = &mut reduced_base_blocks[block].values;
                     let source = &shard.reduced_blocks[block].values;
@@ -938,19 +942,6 @@ fn assemble_point_shards(
         },
     );
     left && right
-}
-
-#[cfg(feature = "parallel")]
-fn merge_assembly(target: &mut schur::Assembly, source: schur::Assembly) {
-    target.valid &= source.valid;
-    target.weak_point_count += source.weak_point_count;
-    target.minimum_point_rcond = target.minimum_point_rcond.min(source.minimum_point_rcond);
-    target.scaled_gradient_inf_norm = target
-        .scaled_gradient_inf_norm
-        .max(source.scaled_gradient_inf_norm);
-    target.point_model_reduction += source.point_model_reduction;
-    target.cost += source.cost;
-    target.squared_residual += source.squared_residual;
 }
 
 #[cfg(feature = "parallel")]

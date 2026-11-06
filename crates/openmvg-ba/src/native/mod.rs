@@ -19,7 +19,7 @@ use crate::kernel::PinholeCamera;
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::sparse::RetainedSchurMatvec;
 use crate::kernel::multi_view::sparse::{
-    IterativeSchurOptions, SparseBundleAdjustmentWorkspace, SparseWorkspaceMemoryBudget,
+    IterativeSchurOptions, SparseTopology, SparseWorkspace, SparseWorkspaceMemoryBudget,
     SparseWorkspaceOptions, refine_ba_multi_view_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
@@ -405,18 +405,20 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
     } else {
         workspace_options(config)
     };
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-        prepared.poses.len(),
-        measurements,
-        prepared.gauge,
-        fixed,
-        &prepared.pose_masks,
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_masks(
+            prepared.poses.len(),
+            measurements,
+            prepared.gauge,
+            &prepared.pose_masks,
+        )
+        .with_fixed_blocks(fixed),
         workspace_options,
     )
     .map_err(map_native_error)?;
     check_workspace_budget(
         "native BA",
-        workspace.execution_decision().selected_workspace_bytes(),
+        workspace.execution_decision().budgeted_workspace_bytes(),
         config,
     )?;
     let options = solver_options(problem, config)?;
@@ -554,6 +556,8 @@ fn sparse_memory_budget(config: &SolveConfig) -> SparseWorkspaceMemoryBudget {
 
 /// Refuse, before the first iteration, a constructed workspace that exceeds an explicit
 /// [`SolveConfig::workspace_budget_bytes`]. An automatic budget only guides strategy selection.
+/// `workspace_bytes` counts every worker the problem admits, not only those the pool runs, so
+/// the refusal is the same on every host.
 fn check_workspace_budget(
     label: &str,
     workspace_bytes: usize,

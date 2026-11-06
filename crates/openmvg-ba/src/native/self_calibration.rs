@@ -10,11 +10,11 @@ use super::{
     check_workspace_budget, iterative_schur_options, solver_options, sparse_memory_budget,
 };
 use crate::kernel::RelativePose;
-use crate::kernel::multi_view::sparse::SparseSelfCalibrationWorkspace;
-use crate::kernel::multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors;
 use crate::kernel::multi_view::sparse::{
-    DirectSchurAssembly, SparseBundleAdjustmentReport,
+    DirectSchurAssembly, IterativeSchurOptions, SparseBundleAdjustmentReport,
+    SparsePointBackSubstitution, SparseTopology, SparseWorkspace, SparseWorkspaceOptions,
     intrinsic_marginal_covariances_self_calibrating_grouped_sparse,
+    refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
     BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, PixelObservation, ScaleGauge,
@@ -185,12 +185,6 @@ impl PreparedSelfCalibratingProblem {
                 ScaleGauge::FixedBaseline { camera } => ScaleGauge::FixedBaseline {
                     camera: camera_destination[camera],
                 },
-                ScaleGauge::FixedTranslationComponent { camera, component } => {
-                    ScaleGauge::FixedTranslationComponent {
-                        camera: camera_destination[camera],
-                        component,
-                    }
-                }
                 ScaleGauge::Free => ScaleGauge::Free,
             },
         })
@@ -216,8 +210,8 @@ impl PreparedSelfCalibratingProblem {
 /// parameter's contribution to the relative radial displacement at the farthest image corner:
 /// `σ(log f)`, `σ(k1)·r²`, and `σ(k2)·r⁴`, with `r` the corner's normalized radius. Exact rank
 /// cannot certify self-calibration: near-critical motion leaves the reduced system numerically
-/// full rank while the intrinsics drift along its weak direction. A group above this bound is not
-/// constrained by its observations and keeps its input intrinsics.
+/// full rank while the intrinsics drift along its weak direction. A required group above this bound
+/// is not constrained by its observations and keeps its input intrinsics.
 const MAX_INTRINSIC_CORNER_DISPLACEMENT_STD: f64 = 0.01;
 
 pub(super) fn solve_self_calibrating(
@@ -232,7 +226,18 @@ pub(super) fn solve_self_calibrating(
     );
     let options = solver_options(problem, config)?;
     let (report, mut workspace) = refine_self_calibrating(&mut prepared, config, options)?;
-    let unconstrained = unconstrained_intrinsics(problem, &prepared, &mut workspace, options);
+    let mut unconstrained = unconstrained_intrinsics(problem, &prepared, &mut workspace, options);
+    // A refined camera must still unproject its whole image, waived or certified: a group that ran
+    // away from it is held like an uncertain one, rather than failing the whole solve.
+    // Holding a group re-solves the others, which gives no guarantee: a group that runs away in
+    // that solve fails it as before.
+    unconstrained.extend(invalid_refined_groups(
+        problem,
+        &prepared.intrinsics,
+        &prepared.fixed_intrinsics,
+    ));
+    unconstrained.sort_unstable();
+    unconstrained.dedup();
     if unconstrained.is_empty() {
         return raise_self_calibrating_solution(problem, prepared, &report, Vec::new());
     }
@@ -248,20 +253,63 @@ pub(super) fn solve_self_calibrating(
     raise_self_calibrating_solution(problem, prepared, &report, unconstrained)
 }
 
-/// Free intrinsic groups whose marginal uncertainty exceeds
-/// [`MAX_INTRINSIC_CORNER_DISPLACEMENT_STD`]; every free group when the final information cannot
-/// be factored, or its direct storage does not fit the workspace budget, because nothing then
-/// certifies the intrinsics.
+/// Free groups whose `refined` focal and distortion do not give a camera that unprojects every
+/// pixel of the group's image, which [`CameraIntrinsics::try_new`] checks.
+pub(super) fn invalid_refined_groups(
+    problem: &BundleProblem,
+    refined: &[RadialCamera],
+    fixed: &[bool],
+) -> Vec<usize> {
+    (0..refined.len())
+        .filter(|&group| {
+            let input = problem.intrinsics()[group].intrinsics();
+            let (width, height) = input.dimensions();
+            !fixed[group]
+                && with_radial_parameters(input.camera(), refined[group])
+                    .ok()
+                    .and_then(|camera| CameraIntrinsics::try_new(camera, width, height).ok())
+                    .is_none()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set, every certification on this thread fails as if the final information could not
+    /// be factored, a failure test fixtures reach through the workspace budget only with brittle
+    /// byte counts.
+    pub(super) static CERTIFICATE_UNAVAILABLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Free groups with [`IntrinsicCertification::Required`](crate::IntrinsicCertification) whose
+/// marginal uncertainty exceeds [`MAX_INTRINSIC_CORNER_DISPLACEMENT_STD`] or is not finite; every
+/// such group when the final information cannot be factored, or its direct storage does not fit
+/// the workspace budget, because nothing then certifies them. Waived groups are never held, and
+/// when every free group is waived nothing is computed.
 fn unconstrained_intrinsics(
     problem: &BundleProblem,
     prepared: &PreparedSelfCalibratingProblem,
-    workspace: &mut SparseSelfCalibrationWorkspace,
+    workspace: &mut SparseWorkspace,
     options: Options,
 ) -> Vec<usize> {
+    let requires_certificate = |group: usize| {
+        !prepared.fixed_intrinsics[group]
+            && match problem.intrinsics()[group].certification() {
+                crate::IntrinsicCertification::Required => true,
+                crate::IntrinsicCertification::Waived => false,
+            }
+    };
+    let selected: Vec<bool> = (0..prepared.intrinsics.len())
+        .map(requires_certificate)
+        .collect();
+    if !selected.contains(&true) {
+        return Vec::new();
+    }
     let marginals = intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
         &prepared.poses,
         &prepared.points,
         &prepared.intrinsics,
+        &selected,
         &prepared.camera_to_intrinsic,
         prepared.measurements(),
         prepared.gauge,
@@ -270,9 +318,15 @@ fn unconstrained_intrinsics(
         options.loss,
         crate::numerics::refine::NoiseModel::Unit,
     );
+    #[cfg(test)]
+    let marginals = if CERTIFICATE_UNAVAILABLE_FOR_TEST.get() {
+        Err(crate::kernel::multi_view::sparse::SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite)
+    } else {
+        marginals
+    };
     let Ok(marginals) = marginals else {
         return (0..prepared.intrinsics.len())
-            .filter(|&group| !prepared.fixed_intrinsics[group])
+            .filter(|&group| requires_certificate(group))
             .collect();
     };
     marginals
@@ -285,17 +339,11 @@ fn unconstrained_intrinsics(
             let radius_squared = (principal.x.max(f64::from(width) - principal.x) / focal).powi(2)
                 + (principal.y.max(f64::from(height) - principal.y) / focal).powi(2);
             let scales = [1.0, radius_squared, radius_squared * radius_squared];
-            let waived = problem
-                .intrinsics()
-                .get(marginal.group)
-                .is_some_and(|block| {
-                    block.certification() == crate::IntrinsicCertification::Waived
-                });
             (0..marginal.dimension).any(|parameter| {
-                // A negative variance (NaN deviation) is as unconstrained as a large one, even
-                // for a waived block.
+                // A group whose marginal could not be formed (NaN) is as unconstrained as one
+                // with a large deviation.
                 let deviation = marginal.matrix[parameter][parameter].sqrt() * scales[parameter];
-                deviation.is_nan() || (!waived && deviation > MAX_INTRINSIC_CORNER_DISPLACEMENT_STD)
+                deviation.is_nan() || deviation > MAX_INTRINSIC_CORNER_DISPLACEMENT_STD
             })
         })
         .map(|marginal| marginal.group)
@@ -306,7 +354,7 @@ fn refine_self_calibrating(
     prepared: &mut PreparedSelfCalibratingProblem,
     config: &SolveConfig,
     options: Options,
-) -> Result<(SparseBundleAdjustmentReport, SparseSelfCalibrationWorkspace), SolveError> {
+) -> Result<(SparseBundleAdjustmentReport, SparseWorkspace), SolveError> {
     // Field borrows, not the helper methods: the solve mutates poses, points, and intrinsics.
     let measurements =
         SelfCalibratingMeasurements::new(&prepared.observations, &prepared.point_offsets);
@@ -316,43 +364,33 @@ fn refine_self_calibrating(
         intrinsics: &prepared.fixed_intrinsics,
         intrinsic_dimensions: &prepared.intrinsic_dimensions,
     };
-    let mut workspace = match config.linear_solver() {
-        LinearSolver::Auto => SparseSelfCalibrationWorkspace::try_new_grouped_auto(
-            prepared.poses.len(),
-            prepared.intrinsics.len(),
-            &prepared.camera_to_intrinsic,
-            measurements,
-            prepared.gauge,
-            fixed,
+    let topology = SparseTopology::grouped(
+        prepared.poses.len(),
+        prepared.intrinsics.len(),
+        &prepared.camera_to_intrinsic,
+        measurements,
+        prepared.gauge,
+    )
+    .with_fixed_blocks(fixed);
+    // Under Auto a self-calibrating solve keeps the default PCG tolerance, not the calibrated 1e-1.
+    let workspace_options = match config.linear_solver() {
+        LinearSolver::Auto => SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
             sparse_memory_budget(config),
+            IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE,
         ),
-        LinearSolver::Direct => {
-            SparseSelfCalibrationWorkspace::try_new_grouped_with_direct_assembly(
-                prepared.poses.len(),
-                prepared.intrinsics.len(),
-                &prepared.camera_to_intrinsic,
-                measurements,
-                prepared.gauge,
-                fixed,
-                DirectSchurAssembly::Auto,
-            )
-        }
+        LinearSolver::Direct => SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Auto,
+        ),
         LinearSolver::Iterative => {
-            SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
-                prepared.poses.len(),
-                prepared.intrinsics.len(),
-                &prepared.camera_to_intrinsic,
-                measurements,
-                prepared.gauge,
-                fixed,
-                iterative_schur_options(),
-            )
+            SparseWorkspaceOptions::iterative_schur(iterative_schur_options())
         }
-    }
-    .map_err(map_native_error)?;
+    };
+    let mut workspace =
+        SparseWorkspace::try_new(topology, workspace_options).map_err(map_native_error)?;
     check_workspace_budget(
         "native self-calibration",
-        workspace.execution_decision().selected_workspace_bytes(),
+        workspace.execution_decision().budgeted_workspace_bytes(),
         config,
     )?;
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(

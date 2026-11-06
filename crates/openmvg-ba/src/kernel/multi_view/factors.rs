@@ -32,7 +32,6 @@ pub struct FixedVariableBlocks<'a> {
 
 impl FixedVariableBlocks<'_> {
     /// No additional fixed variables.
-    #[cfg(any(test, feature = "unstable-internals", feature = "parallel"))]
     pub const NONE: Self = Self {
         camera_poses: &[],
         points: &[],
@@ -51,7 +50,7 @@ impl FixedVariableBlocks<'_> {
 }
 
 impl<'a> FixedVariableBlocks<'a> {
-    #[cfg(any(feature = "faer", test))]
+    #[cfg(feature = "faer")]
     pub(crate) fn canonical_with_camera_zero(self) -> Self {
         let mut canonical = self.canonical();
         if self.camera_poses.iter().any(|&fixed| fixed) {

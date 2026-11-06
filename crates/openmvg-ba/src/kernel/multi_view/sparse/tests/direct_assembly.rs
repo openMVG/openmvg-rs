@@ -61,27 +61,21 @@ fn direct_assembly_is_thread_deterministic_and_matches_serial_numerically() {
     let standard_deviations = (0..fixture.observations.len())
         .map(|observation| 0.8 + 0.05 * (observation % 7) as f64)
         .collect::<Vec<_>>();
-    let mut serial = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        fixed,
+    let mut serial = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge)
+            .with_fixed_blocks(fixed),
         SparseWorkspaceOptions::direct(),
     )
     .expect("serial direct topology is valid");
-    let mut one = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        fixed,
+    let mut one = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge)
+            .with_fixed_blocks(fixed),
         SparseWorkspaceOptions::direct_parallel(1),
     )
     .expect("one-thread direct topology is valid");
-    let mut four = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks(
-        fixture.poses.len(),
-        measurements,
-        gauge,
-        fixed,
+    let mut four = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge)
+            .with_fixed_blocks(fixed),
         SparseWorkspaceOptions::direct_parallel(4),
     )
     .expect("four-thread direct topology is valid");
@@ -182,9 +176,11 @@ fn free_gauge_rank_probe_restores_sparse_values_bitwise() {
     let gauge = ScaleGauge::Free;
     let model = ObservationModel::from(measurements);
     let scene_scale = optimizer::scene_scale(&fixture.poses, &fixture.points, gauge);
-    let mut workspace =
-        SparseBundleAdjustmentWorkspace::try_new(fixture.poses.len(), measurements, gauge)
-            .expect("fixture topology is valid");
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("fixture topology is valid");
     let assembly = assemble_sparse(
         model,
         &fixture.poses,
@@ -232,10 +228,12 @@ fn direct_auto_is_topology_and_memory_gated() {
             point_offsets: &fixture.offsets,
             cameras: &fixture.cameras,
         };
-        SparseBundleAdjustmentWorkspace::try_new_with_options(
-            camera_count,
-            measurements,
-            ScaleGauge::FixedBaseline { camera: 1 },
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(
+                camera_count,
+                measurements,
+                ScaleGauge::FixedBaseline { camera: 1 },
+            ),
             SparseWorkspaceOptions::direct_auto(),
         )
         .expect("auto direct topology is valid")

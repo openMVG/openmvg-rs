@@ -3,7 +3,7 @@
 
 #![cfg(feature = "faer")]
 
-mod dense_parity;
+mod direct;
 mod gauge;
 mod iterative_schur;
 mod workspace;
@@ -15,18 +15,14 @@ use openmvg_ba::kernel::multi_view::sparse::{
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::BundleAdjustmentPriors,
     multi_view::CalibratedBundleAdjustmentProblem, multi_view::FixedVariableBlocks,
-    multi_view::MultiViewBundleAdjustmentError, multi_view::MultiViewMeasurements,
-    multi_view::PixelObservation, multi_view::PointPrior, multi_view::PosePrior,
-    multi_view::ScaleGauge, multi_view::TranslationComponent,
-    multi_view::dense::DenseBundleAdjustmentWorkspace,
-    multi_view::dense::refine_ba_multi_view_dense,
-    multi_view::dense::refine_ba_multi_view_dense_with_factors,
-    multi_view::sparse::IterativeSchurOptions, multi_view::sparse::RetainedCrossPrecision,
-    multi_view::sparse::RetainedSchurMatvec, multi_view::sparse::SparseBundleAdjustmentError,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace,
+    multi_view::MultiViewMeasurements, multi_view::PixelObservation, multi_view::PointPrior,
+    multi_view::PosePrior, multi_view::ScaleGauge, multi_view::sparse::IterativeSchurOptions,
+    multi_view::sparse::RetainedCrossPrecision, multi_view::sparse::RetainedSchurMatvec,
+    multi_view::sparse::SparseBundleAdjustmentError,
     multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseCameraSolveQuality,
     multi_view::sparse::SparseCameraSolver, multi_view::sparse::SparsePointBackSubstitution,
-    multi_view::sparse::SparseWorkspaceOptions, multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::refine_ba_multi_view_sparse,
     multi_view::sparse::refine_ba_multi_view_sparse_with_factors,
 };
 

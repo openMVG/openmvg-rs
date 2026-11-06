@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Multi-view bundle adjustment with BAL-style radial self-calibration.
+//! Multi-view bundle adjustment with radial self-calibration in the style of BAL (Bundle
+//! Adjustment in the Large, Agarwal et al. 2010).
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -38,9 +39,8 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 4: Solve S δc = −ĝ                                              │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Dense Cholesky, sparse LLT (AMD), or retained block-Jacobi PCG. PCG keeps
-//! pose blocks, intrinsic blocks and their edges; point couplings are applied
-//! matrix-free.
+//! Sparse LLT (AMD) or retained block-Jacobi PCG. PCG keeps pose blocks,
+//! intrinsic blocks and their edges; point couplings are applied matrix-free.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -54,8 +54,8 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 6: Accept or reject (Nielsen gain ratio)                        │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Same LM loop and stop tests as the calibrated kernel; the camera step is
-//! not capped at norm 0.5 here.
+//! Same LM loop and stop tests as the calibrated kernel, without the
+//! calibrated camera-step bound.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -75,9 +75,10 @@
 //! point, which is not a variable, and each intrinsic block has one focal
 //! length. The variables of a block are `(log f, k1, k2)`;
 //! `FixedVariableBlocks::intrinsic_dimensions` frees only the leading 1, 2, or
-//! 3 of them (a pinhole camera refines `f` alone), and `intrinsics` fixes whole
-//! blocks. Camera 0 keeps a fixed pose and free intrinsics. A block belongs to
-//! one camera, or is shared through `camera_to_group`: a group is one
+//! 3 of them (a pinhole camera refines `f` alone), and
+//! `FixedVariableBlocks::intrinsics` fixes whole blocks. Camera 0 keeps a fixed
+//! pose and free intrinsics. A block belongs to one camera, or is shared through
+//! `camera_to_group`: a group is one
 //! 3-parameter block however many cameras use it. Loss, noise model, gauge,
 //! priors, and the LM loop are those of the calibrated kernel; only the
 //! Jacobian blocks, the retraction, and the projection domain differ.
@@ -89,24 +90,28 @@
 //! safeguarded by bisection. A measurement outside the branch still has a
 //! forward residual; `noninvertible_measurement_count` reports such
 //! measurements so that a caller can drop them before bearing-based
-//! triangulation. `SelfCalibratingMeasurements::new_signed_depth`
-//! (`unstable-internals`) accepts either depth sign, for BAL data.
+//! triangulation.
 //!
 //! # Failure modes
 //!
 //! Input errors are `InvalidIntrinsics`, `IntrinsicGroupMapCountMismatch`,
 //! `InvalidIntrinsicGroupCount`, `InvalidIntrinsicGroup`,
-//! `UnusedIntrinsicGroup`, and `PointNotProjectable`; the calibrated failure
-//! modes (rejected iterations, `Stalled`, `Degenerate`) apply otherwise. A
+//! `UnusedIntrinsicGroup`, and `PointNotProjectable`;
+//! the calibrated failure modes (rejected iterations, `Stalled`, `Degenerate`)
+//! apply otherwise. A
 //! full-rank final system does not certify the intrinsics: near-critical motion
 //! leaves it numerically full rank while the intrinsics drift along a weak
 //! direction. The native adjuster therefore takes the marginal covariance of
-//! each free group from the final information at unit noise, and holds a group
-//! at its input values, re-solving from the input state, when the standard
-//! deviation of `log f`, `k1 r²`, or `k2 r⁴` (r the normalized radius of the
-//! farthest image corner) exceeds 0.01 or is NaN, or when the information
-//! cannot be factored. Blocks with `IntrinsicCertification::Waived` are exempt
-//! from the bound but not from NaN.
+//! each free group that requires certification from the final information at
+//! unit noise, under a tiny relative damping so that a direction the
+//! observations leave unconstrained holds only the groups it involves. It
+//! holds such a group at its input values, re-solving from the input state,
+//! when the standard deviation of `log f`, `k1 r²`, or `k2 r⁴`
+//! (r the normalized radius of the farthest image corner) exceeds 0.01 or is
+//! NaN, or when the information cannot be factored. Blocks with
+//! `IntrinsicCertification::Waived` are not certified, and never held for lack
+//! of a certificate. Any free group, waived or not, is also held when its
+//! refined focal and distortion do not unproject every pixel of its image.
 //!
 //! # Alternatives
 //!
@@ -120,30 +125,31 @@
 //! returns `SolveError::Unsupported` otherwise. It uses the sparse grouped
 //! solver, where `LinearSolver::Auto` picks LLT while it fits the memory budget
 //! and cached retained PCG otherwise; `RecomputedParallel` is rejected for
-//! self-calibration. The dense solvers (`unstable-internals`) are the
-//! reference.
+//! self-calibration.
+//!
+//! # References
+//!
+//! - S. Agarwal, N. Snavely, S. M. Seitz, R. Szeliski. "Bundle Adjustment in the
+//!   Large." Computer Vision – ECCV 2010, LNCS 6312, Springer, 2010,
+//!   pp. 29-42. DOI 10.1007/978-3-642-15552-9_3.
 
 mod api;
 #[cfg(feature = "unstable-internals")]
 mod covariance;
 pub(super) mod model;
-mod optimizer;
 
 #[cfg(feature = "unstable-internals")]
 pub use super::api::{
     AngularObservation, MultiViewBundleAdjustmentDiagnostics, MultiViewBundleAdjustmentError,
-    MultiViewBundleAdjustmentReport, PixelObservation, ScaleGauge, TranslationComponent,
+    PixelObservation, ScaleGauge,
 };
 #[cfg(feature = "unstable-internals")]
 pub use super::factors::{
     BundleAdjustmentPriors, FixedVariableBlocks, PointPrior, PosePrior, RadialIntrinsicPrior,
 };
 #[cfg(all(feature = "faer", feature = "unstable-internals"))]
-pub use super::sparse::{
-    SparseSelfCalibrationWorkspace,
-    refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
-    refine_ba_multi_view_self_calibrating_sparse,
-};
+pub use super::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors;
+pub(super) use api::radial_model;
 pub use api::{RadialCamera, SelfCalibratingMeasurements};
 #[cfg(feature = "unstable-internals")]
 pub use api::{SelfCalibratingBundleAdjustmentProblem, SelfCalibrationWorkspace};
@@ -151,14 +157,4 @@ pub use api::{SelfCalibratingBundleAdjustmentProblem, SelfCalibrationWorkspace};
 pub use covariance::{
     covariance_ba_multi_view_self_calibrating_dense,
     covariance_ba_multi_view_self_calibrating_grouped_dense,
-};
-pub(super) use optimizer::radial_model;
-#[cfg(feature = "faer")]
-pub(super) use optimizer::{exact_model_reduction, retract_cameras};
-#[cfg(feature = "unstable-internals")]
-pub use optimizer::{
-    refine_ba_multi_view_self_calibrating_dense,
-    refine_ba_multi_view_self_calibrating_dense_with_factors,
-    refine_ba_multi_view_self_calibrating_grouped_dense,
-    refine_ba_multi_view_self_calibrating_grouped_dense_with_factors,
 };

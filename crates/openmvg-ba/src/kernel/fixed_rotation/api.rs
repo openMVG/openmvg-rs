@@ -81,11 +81,10 @@ pub enum FixedRotationGauge {
 
 /// Bounded work limits for the sparse fixed-rotation observability probe.
 ///
-/// The probe selects a deterministic camera-covering subset of tracks. A
-/// positive result is a valid full-problem certificate because every omitted
-/// track contributes another positive-semidefinite Schur term. A negative
-/// result is only "not certified", because a capped subset cannot prove
-/// that the complete problem is rank deficient.
+/// The probe selects a deterministic subset of tracks that covers every free camera. A positive
+/// result certifies the full problem, because every omitted track adds another positive
+/// semidefinite Schur term. A negative result means only "not certified": a capped subset cannot
+/// show that the complete problem is rank deficient.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FixedRotationObservabilityProbeOptions {
     /// Maximum selected point tracks.
@@ -94,9 +93,8 @@ pub struct FixedRotationObservabilityProbeOptions {
     pub max_observations: usize,
     /// Skip individual tracks larger than this bound.
     pub max_observations_per_track: usize,
-    /// Larger per-track bound used only when a free camera has no eligible
-    /// short track. This bounded coverage exception can certify an otherwise
-    /// well-constrained core without admitting arbitrary mega-tracks.
+    /// Larger per-track bound used only when a free camera has no eligible short track, so that
+    /// such a camera can still be covered without admitting tracks of any length.
     pub max_coverage_observations_per_track: usize,
     /// Maximum scalar nonzeros in the assembled lower Schur triangle.
     pub max_reduced_nonzeros: usize,
@@ -137,7 +135,8 @@ pub enum FixedRotationProbeReason {
     SparseFactorizationFailed,
 }
 
-/// Fail-closed outcome of the fixed-rotation observability probe.
+/// Outcome of the fixed-rotation observability probe; anything short of a certificate is
+/// `NotCertified`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixedRotationProbeStatus {
     /// The capped subset alone has a positive-definite gauge-reduced camera Schur system.
@@ -149,7 +148,7 @@ pub enum FixedRotationProbeStatus {
 /// Typed diagnostics from the bounded fixed-rotation observability probe.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FixedRotationObservabilityProbe {
-    /// Fail-closed certification status.
+    /// Certification status.
     pub status: FixedRotationProbeStatus,
     /// Gauge-reduced camera dimension tested by the probe.
     pub pose_dimension: usize,
@@ -173,18 +172,16 @@ pub struct FixedRotationObservabilityProbe {
 pub enum FixedRotationError {
     /// Input dimensions, tracks, or gauge are invalid.
     InvalidProblem(&'static str),
-    /// Loss or convergence options are invalid.
+    /// The robust loss or the probe limits are invalid.
     InvalidOptions(&'static str),
-    /// The probe met a value it cannot evaluate.
-    Numerical(&'static str),
 }
 
 impl fmt::Display for FixedRotationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidProblem(message)
-            | Self::InvalidOptions(message)
-            | Self::Numerical(message) => formatter.write_str(message),
+            Self::InvalidProblem(message) | Self::InvalidOptions(message) => {
+                formatter.write_str(message)
+            }
         }
     }
 }

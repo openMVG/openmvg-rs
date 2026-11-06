@@ -1,53 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Gauge nullity, component gauges, and degenerate camera layouts.
+//! Gauge nullity and degenerate camera layouts.
 
 use super::*;
-
-#[test]
-fn sparse_component_gauge_preserves_exact_coordinate_and_full_rank() {
-    let Fixture {
-        truth_poses,
-        truth_points,
-        observations,
-        offsets,
-        cameras,
-    } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
-        observations: &observations,
-        point_offsets: &offsets,
-        cameras: &cameras,
-    };
-    let gauge = ScaleGauge::FixedTranslationComponent {
-        camera: 1,
-        component: TranslationComponent::X,
-    };
-    let (mut poses, mut points) = perturbed(&truth_poses, &truth_points);
-    let fixed_x = poses[1].translation[0];
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new(4, measurements, gauge)
-        .expect("component-gauge topology is valid");
-    let report = refine_ba_multi_view_sparse(
-        &mut poses,
-        &mut points,
-        measurements,
-        gauge,
-        &mut workspace,
-        Options::l2(60),
-        NoiseModel::Unit,
-    )
-    .expect("component-gauge fixture is valid");
-
-    assert_eq!(poses[1].translation[0], fixed_x);
-    assert_eq!(report.fixed_translation_component, Some(fixed_x));
-    assert_eq!(
-        report.diagnostics.pose_rank,
-        SparseCameraRankAssessment::FullRank
-    );
-    assert!(report.final_damping.is_finite() && report.final_damping > 0.0);
-    assert!(report.last_gain_ratio.is_none_or(f64::is_finite));
-    assert!(report.final_rmse < 1e-7, "{report:#?}");
-}
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 
 #[test]
 fn sparse_free_gauge_reports_only_the_expected_scale_null() {
@@ -64,8 +21,11 @@ fn sparse_free_gauge_reports_only_the_expected_scale_null() {
         cameras: &cameras,
     };
     let (mut poses, mut points) = perturbed(&truth_poses, &truth_points);
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new(4, measurements, ScaleGauge::Free)
-        .expect("fixture topology is valid");
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("fixture topology is valid");
     let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut points,
@@ -116,8 +76,11 @@ fn sparse_solver_reports_coincident_cameras_as_degenerate() {
         point_offsets: &offsets,
         cameras: &cameras,
     };
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new(3, measurements, ScaleGauge::Free)
-        .expect("degenerate geometry still has valid structure");
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(3, measurements, ScaleGauge::Free),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("degenerate geometry still has valid structure");
     let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut points,

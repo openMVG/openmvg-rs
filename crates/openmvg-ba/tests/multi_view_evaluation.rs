@@ -1,16 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#[cfg(feature = "faer")]
+use openmvg_ba::kernel::multi_view::sparse::{
+    SparseTopology, SparseWorkspace, SparseWorkspaceOptions, refine_ba_multi_view_sparse,
+};
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::AngularObservation,
     multi_view::CalibratedBundleAdjustmentProblem, multi_view::MultiViewBundleAdjustmentError,
     multi_view::MultiViewMeasurements, multi_view::MultiViewObservationResidual,
     multi_view::MultiViewTrackClassification, multi_view::MultiViewTrackDiagnostics,
     multi_view::PixelObservation, multi_view::ScaleGauge,
-    multi_view::dense::DenseBundleAdjustmentWorkspace,
-    multi_view::dense::refine_ba_multi_view_dense,
 };
-use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options};
+#[cfg(feature = "faer")]
+use openmvg_ba::numerics::refine::Options;
+use openmvg_ba::numerics::refine::{Loss, NoiseModel};
 
 fn identity_pose() -> RelativePose {
     RelativePose::new(
@@ -467,8 +471,9 @@ fn angular_tracks_use_the_same_borrowed_evaluation_api() {
     assert!(tracks.iter().all(|track| !track.weak));
 }
 
+#[cfg(feature = "faer")]
 #[test]
-fn evaluation_matches_the_dense_solvers_final_observation_evidence() {
+fn evaluation_matches_the_sparse_solvers_final_observation_evidence() {
     let (mut poses, mut points, observations, offsets, cameras) = fixture();
     let problem = CalibratedBundleAdjustmentProblem::new(
         MultiViewMeasurements::Pixel {
@@ -478,9 +483,12 @@ fn evaluation_matches_the_dense_solvers_final_observation_evidence() {
         },
         ScaleGauge::FixedBaseline { camera: 1 },
     );
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(poses.len(), points.len())
-        .expect("small workspace must fit");
-    let report = refine_ba_multi_view_dense(
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(poses.len(), problem.measurements(), problem.gauge()),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("small workspace must fit");
+    let report = refine_ba_multi_view_sparse(
         &mut poses,
         &mut points,
         problem.measurements(),

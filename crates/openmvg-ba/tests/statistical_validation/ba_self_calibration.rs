@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use openmvg_ba::kernel::{
-    RelativePose, multi_view::PixelObservation, multi_view::ScaleGauge,
+    RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
+    multi_view::PixelObservation, multi_view::ScaleGauge,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
     multi_view::self_calibration::SelfCalibrationWorkspace,
     multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_dense,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense,
+    multi_view::sparse::SparseTopology, multi_view::sparse::SparseWorkspace,
+    multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options, RefinementStatus};
@@ -127,8 +130,22 @@ fn self_calibration_covariance_coverage_200_trials() {
     let sigma = 0.08;
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let bins = depth_bins(&truth_points);
-    let mut workspace = SelfCalibrationWorkspace::try_new(3, truth_points.len())
-        .expect("statistical self-calibration workspace must fit");
+    // One intrinsic group per camera; every trial has the same tracks, so one solve workspace
+    // serves them all.
+    let camera_to_group = [0, 1, 2];
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            3,
+            3,
+            &camera_to_group,
+            SelfCalibratingMeasurements::new(&exact, &offsets),
+            gauge,
+        ),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("statistical self-calibration workspace must fit");
+    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(3, truth_points.len())
+        .expect("statistical self-calibration covariance workspace must fit");
     let mut rng = StdRng::seed_from_u64(0x5e1f_ca11_ba03);
     let mut camera_coverage = IndependentCoverage::new("ba_self_cal_camera", 20);
     let mut all_points = ClusteredCoverage::new("ba_self_cal/all_points");
@@ -182,12 +199,15 @@ fn self_calibration_covariance_coverage_200_trials() {
                 camera.k2 - 0.0001,
             )
         });
-        let report = refine_ba_multi_view_self_calibrating_dense(
+        let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
             &mut cameras,
+            &camera_to_group,
             measurements,
             gauge,
+            FixedVariableBlocks::NONE,
+            BundleAdjustmentPriors::NONE,
             &mut workspace,
             Options::l2(60),
             NoiseModel::isotropic(sigma),
@@ -200,7 +220,7 @@ fn self_calibration_covariance_coverage_200_trials() {
             &cameras,
             measurements,
             gauge,
-            &mut workspace,
+            &mut covariance_workspace,
             Loss::L2,
             NoiseModel::isotropic(sigma),
         )

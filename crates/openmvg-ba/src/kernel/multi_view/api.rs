@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Public data model for dense-Schur multi-view bundle adjustment.
+//! Public data model for multi-view bundle adjustment.
 
 #![deny(missing_docs)]
 
@@ -10,15 +10,9 @@ use std::fmt;
 
 use crate::numerics::refine::RefinementError;
 #[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::StepRejections;
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::nonlinear::DEFAULT_INITIAL_DAMPING;
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::{Loss, NoiseModel, RefinementStatus};
+use crate::numerics::refine::{NoiseModel, RefinementStatus};
 
 use super::super::PinholeCamera;
-#[cfg(feature = "unstable-internals")]
-use super::super::RelativePose;
 
 /// Uniform Jacobian dispatch chart for camera poses.
 ///
@@ -52,46 +46,6 @@ pub enum ScaleGauge {
         /// Non-anchor camera whose translation norm is preserved.
         camera: usize,
     },
-    /// Preserve one Cartesian translation component of a non-anchor camera.
-    ///
-    /// This is the subset-parameterization gauge commonly used by generic BA
-    /// frameworks. Unlike [`FixedBaseline`](Self::FixedBaseline), it leaves the
-    /// other two translation components in a Euclidean chart.
-    #[cfg_attr(
-        not(any(test, feature = "unstable-internals")),
-        allow(dead_code, reason = "constructed by the oracle gauge tests")
-    )]
-    FixedTranslationComponent {
-        /// Non-anchor camera containing the fixed component.
-        camera: usize,
-        /// Translation component kept at its input value.
-        component: TranslationComponent,
-    },
-}
-
-/// A Cartesian component of a camera translation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "unstable-internals")),
-    allow(dead_code, reason = "constructed by the oracle gauge tests")
-)]
-pub enum TranslationComponent {
-    /// Horizontal component.
-    X,
-    /// Vertical component.
-    Y,
-    /// Depth component.
-    Z,
-}
-
-impl TranslationComponent {
-    pub(super) const fn index(self) -> usize {
-        match self {
-            Self::X => 0,
-            Self::Y => 1,
-            Self::Z => 2,
-        }
-    }
 }
 
 /// Kind of bundle-adjustment variable block referenced by a typed error.
@@ -222,6 +176,7 @@ impl<'a> MultiViewMeasurements<'a> {
         }
     }
 
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub(super) const fn observation_intrinsics(self) -> Option<&'a [usize]> {
         match self {
             Self::FixedPerspectiveIndexed {
@@ -546,13 +501,12 @@ pub struct MultiViewBundleAdjustmentDiagnostics {
     pub minimum_point_hessian_reciprocal_condition_number: f64,
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 impl MultiViewBundleAdjustmentDiagnostics {
     /// Nullity beyond the direction implied by the selected gauge.
     ///
     /// This returns zero when camera rank was not assessed. Inspect
     /// [`Self::pose_rank_assessed`] when affirmative rank evidence is needed.
-    #[cfg(feature = "unstable-internals")]
     pub const fn additional_camera_nullity(self) -> usize {
         if self.pose_rank_assessed {
             self.pose_dimension
@@ -563,7 +517,6 @@ impl MultiViewBundleAdjustmentDiagnostics {
     }
 
     /// Whether the camera Hessian contains only the expected gauge nullity.
-    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn camera_has_only_expected_nullity(self) -> bool {
         self.pose_rank_assessed
             && self.pose_rank
@@ -573,78 +526,10 @@ impl MultiViewBundleAdjustmentDiagnostics {
     }
 
     /// Whether no assessed camera or point degeneracy was detected.
-    ///
-    /// As with sparse BA, explicitly unassessed rank evidence does not turn a
-    /// numerically successful optimization into a degenerate result.
-    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn is_well_constrained(self) -> bool {
         (!self.pose_rank_assessed || self.camera_has_only_expected_nullity())
             && (!self.point_rank_assessed || self.weak_point_count == 0)
     }
-}
-
-/// Outcome of an in-place multi-view solve.
-#[must_use = "inspect status and diagnostics before accepting the BA solution"]
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg(feature = "unstable-internals")]
-pub struct MultiViewBundleAdjustmentReport {
-    /// Loss used by the solve.
-    pub loss: Loss,
-    /// Explicit numerical solution status.
-    pub status: RefinementStatus,
-    /// Scale-gauge treatment used by the solve.
-    pub scale_gauge: ScaleGauge,
-    /// Finite positive world-coordinate scale used by the local parameterization.
-    pub normalization_scale: f64,
-    /// Preserved baseline norm, or `None` for another gauge choice.
-    pub fixed_baseline: Option<f64>,
-    /// Preserved translation component, or `None` for other gauge choices.
-    pub fixed_translation_component: Option<f64>,
-    /// Number of camera poses.
-    pub pose_count: usize,
-    /// Number of refined 3D points.
-    pub point_count: usize,
-    /// Number of camera observations.
-    pub observation_count: usize,
-    /// Final measurements outside the camera model's unambiguous inverse
-    /// domain.
-    ///
-    /// A nonzero count does not invalidate the forward BA objective: robust
-    /// outliers may legitimately remain. Downstream triangulation should use
-    /// lifecycle decisions or otherwise exclude these measurements.
-    pub noninvertible_measurement_count: usize,
-    /// LM iterations attempted.
-    pub iteration_count: usize,
-    /// Trial steps accepted.
-    pub accepted_step_count: usize,
-    /// Trial steps rejected.
-    pub rejected_step_count: usize,
-    /// The rejected steps by reason; their total is `rejected_step_count`.
-    pub step_rejections: StepRejections,
-    /// Initial robust objective.
-    pub initial_cost: f64,
-    /// Final robust objective.
-    pub final_cost: f64,
-    /// Initial unweighted residual root-mean-square.
-    pub initial_rmse: f64,
-    /// Final unweighted residual root-mean-square.
-    pub final_rmse: f64,
-    /// Maximum full camera-or-point gradient divided by the square root of its
-    /// corresponding diagonal Gauss--Newton curvature.
-    ///
-    /// This is NaN when final diagnostics were explicitly disabled.
-    pub gradient_inf_norm: f64,
-    /// Root-sum-square of camera and dimensionless point-step RMS values.
-    pub step_norm: f64,
-    /// Initial dimensionless Nielsen damping value used by this solve.
-    pub initial_damping: f64,
-    /// Final dimensionless Nielsen damping value.
-    pub final_damping: f64,
-    /// Gain ratio from the last evaluated finite trial step, if available.
-    pub last_gain_ratio: Option<f64>,
-    /// Final undamped rank and conditioning evidence.
-    pub diagnostics: MultiViewBundleAdjustmentDiagnostics,
 }
 
 /// Invalid input or workspace for multi-view bundle adjustment.
@@ -653,9 +538,6 @@ pub struct MultiViewBundleAdjustmentReport {
 pub enum MultiViewBundleAdjustmentError {
     /// Workspace camera dimensions overflowed `usize`.
     CameraCapacityOverflow,
-    /// Initial LM damping is not finite and strictly positive.
-    #[cfg(feature = "unstable-internals")]
-    InitialDampingInvalid,
     /// Too few cameras were supplied.
     InsufficientCameras {
         /// Minimum accepted camera count.
@@ -781,13 +663,6 @@ pub enum MultiViewBundleAdjustmentError {
         /// Invalid gauge camera index.
         camera: usize,
     },
-    /// The selected fixed translation component is zero or non-finite.
-    InvalidGaugeTranslationComponent {
-        /// Invalid gauge camera index.
-        camera: usize,
-        /// Invalid component.
-        component: TranslationComponent,
-    },
     /// A fixed-block mask is neither empty nor the required length.
     FixedBlockCountMismatch {
         /// Kind of fixed block.
@@ -909,10 +784,6 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CameraCapacityOverflow => formatter.write_str("camera capacity is too large"),
-            #[cfg(feature = "unstable-internals")]
-            Self::InitialDampingInvalid => {
-                formatter.write_str("initial damping must be finite and positive")
-            }
             Self::InsufficientCameras { required, actual } => write!(
                 formatter,
                 "multi-view bundle adjustment requires at least {required} cameras, received {actual}"
@@ -995,10 +866,6 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
             Self::InvalidGaugeBaseline { camera } => write!(
                 formatter,
                 "fixed-baseline camera {camera} must have a finite nonzero translation"
-            ),
-            Self::InvalidGaugeTranslationComponent { camera, component } => write!(
-                formatter,
-                "fixed translation component {component:?} of camera {camera} must be finite and nonzero"
             ),
             Self::FixedBlockCountMismatch {
                 block,
@@ -1093,10 +960,9 @@ impl From<RefinementError> for MultiViewBundleAdjustmentError {
     }
 }
 
-/// Reusable storage for the dynamic dense camera system.
+/// Reusable storage for the dense reduced camera system of the covariance.
 ///
-/// [`try_new`](Self::try_new) allocates once. Refinement calls using a
-/// sufficiently large workspace do not allocate.
+/// [`try_new`](Self::try_new) allocates once.
 #[cfg(any(test, feature = "unstable-internals"))]
 pub struct DenseBundleAdjustmentWorkspace {
     pub(super) camera_capacity: usize,
@@ -1106,10 +972,6 @@ pub struct DenseBundleAdjustmentWorkspace {
     pub(super) camera_pose_dimensions: Vec<usize>,
     pub(super) intrinsic_offsets: Vec<usize>,
     pub(super) intrinsic_dimensions: Vec<usize>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) candidate_poses: Vec<RelativePose>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) candidate_points: Vec<[f64; 3]>,
     pub(super) hessian: Vec<f64>,
     pub(super) factor: Vec<f64>,
     pub(super) gradient: Vec<f64>,
@@ -1119,10 +981,6 @@ pub struct DenseBundleAdjustmentWorkspace {
     pub(super) cross: Vec<f64>,
     pub(super) active_parameters: Vec<usize>,
     pub(super) parameter_marks: Vec<bool>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) initial_damping: f64,
-    pub(super) exact_camera_rank_diagnostics: bool,
-    pub(super) final_diagnostics: bool,
 }
 
 #[cfg(any(test, feature = "unstable-internals"))]
@@ -1149,11 +1007,6 @@ impl DenseBundleAdjustmentWorkspace {
         let matrix_size = camera_dimension
             .checked_mul(camera_dimension)
             .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        #[cfg(feature = "unstable-internals")]
-        let placeholder = RelativePose::new(
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [0.0; 3],
-        );
         Ok(Self {
             camera_capacity,
             point_capacity,
@@ -1162,10 +1015,6 @@ impl DenseBundleAdjustmentWorkspace {
             camera_pose_dimensions: vec![0; camera_capacity],
             intrinsic_offsets: vec![0; camera_capacity],
             intrinsic_dimensions: vec![0; camera_capacity],
-            #[cfg(feature = "unstable-internals")]
-            candidate_poses: vec![placeholder; camera_capacity],
-            #[cfg(feature = "unstable-internals")]
-            candidate_points: vec![[0.0; 3]; point_capacity],
             hessian: vec![0.0; matrix_size],
             factor: vec![0.0; matrix_size],
             gradient: vec![0.0; camera_dimension],
@@ -1175,59 +1024,7 @@ impl DenseBundleAdjustmentWorkspace {
             cross: vec![0.0; camera_dimension * 3],
             active_parameters: vec![0; camera_dimension],
             parameter_marks: vec![false; camera_dimension],
-            #[cfg(feature = "unstable-internals")]
-            initial_damping: DEFAULT_INITIAL_DAMPING,
-            exact_camera_rank_diagnostics: true,
-            final_diagnostics: true,
         })
-    }
-
-    /// Select exact final camera-rank and condition-number diagnostics.
-    ///
-    /// The default is enabled. Disabling this preserves point-block checks and
-    /// nonlinear convergence while avoiding the cubic spectral decomposition.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn with_exact_camera_rank_diagnostics(mut self, enabled: bool) -> Self {
-        self.exact_camera_rank_diagnostics = enabled;
-        self
-    }
-
-    /// Whether exact final camera-rank diagnostics are enabled.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn exact_camera_rank_diagnostics(&self) -> bool {
-        self.exact_camera_rank_diagnostics
-    }
-
-    /// Select final undamped camera and point-rank diagnostics.
-    ///
-    /// The default is enabled. Disabling this avoids rebuilding the final
-    /// undamped Schur system. Nonlinear convergence and final objective metrics
-    /// are still evaluated, but rank fields are explicitly marked unassessed.
-    /// This setting takes precedence over exact camera-rank diagnostics.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn with_final_diagnostics(mut self, enabled: bool) -> Self {
-        self.final_diagnostics = enabled;
-        self
-    }
-
-    /// Whether final undamped rank diagnostics are enabled.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn final_diagnostics(&self) -> bool {
-        self.final_diagnostics
-    }
-
-    /// Set the positive finite initial dimensionless LM damping value.
-    /// Invalid values are rejected when refinement begins.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn with_initial_damping(mut self, initial_damping: f64) -> Self {
-        self.initial_damping = initial_damping;
-        self
-    }
-
-    /// Configured initial dimensionless LM damping value.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn initial_damping(&self) -> f64 {
-        self.initial_damping
     }
 
     /// Maximum number of cameras accepted by this workspace.

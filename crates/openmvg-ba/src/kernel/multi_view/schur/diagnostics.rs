@@ -5,16 +5,22 @@
 
 #[cfg(any(test, feature = "unstable-internals"))]
 use super::assembly::Assembly;
+#[cfg(feature = "faer")]
 use super::{multiply_matrix_vector, norm, squared_vector_norm};
+#[cfg(feature = "faer")]
 use crate::kernel::RelativePose;
 #[cfg(any(test, feature = "unstable-internals"))]
 use crate::kernel::multi_view::MultiViewBundleAdjustmentDiagnostics;
 #[cfg(any(test, feature = "unstable-internals"))]
 use crate::kernel::multi_view::dense::{self, DenseBundleAdjustmentWorkspace};
+#[cfg(feature = "faer")]
 use crate::kernel::multi_view::model::{ObservationModel, transform};
+#[cfg(feature = "faer")]
 use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks, ScaleGauge};
+#[cfg(feature = "faer")]
 use crate::numerics::refine::{Loss, NoiseModel};
 
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn metrics(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -50,7 +56,7 @@ pub(in crate::kernel::multi_view) fn diagnostics_with_expected_nullity(
     expected_gauge_nullity: usize,
     assembly: &Assembly,
 ) -> MultiViewBundleAdjustmentDiagnostics {
-    let assessed = workspace.exact_camera_rank_diagnostics && assembly.valid;
+    let assessed = assembly.valid;
     let (rank, rcond) = if assessed {
         dense::spectral_diagnostics(workspace, dimension).unwrap_or((0, 0.0))
     } else {
@@ -71,23 +77,7 @@ pub(in crate::kernel::multi_view) fn diagnostics_with_expected_nullity(
     }
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(in crate::kernel::multi_view) const fn unassessed_diagnostics(
-    camera_dimension: usize,
-    expected_gauge_nullity: usize,
-) -> MultiViewBundleAdjustmentDiagnostics {
-    MultiViewBundleAdjustmentDiagnostics {
-        pose_dimension: camera_dimension,
-        pose_rank_assessed: false,
-        pose_rank: 0,
-        expected_gauge_nullity,
-        observable_camera_hessian_reciprocal_condition_number: 0.0,
-        point_rank_assessed: false,
-        weak_point_count: 0,
-        minimum_point_hessian_reciprocal_condition_number: 0.0,
-    }
-}
-
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn expected_gauge_nullity(
     gauge: ScaleGauge,
     poses: &[RelativePose],

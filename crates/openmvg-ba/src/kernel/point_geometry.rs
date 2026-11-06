@@ -7,8 +7,8 @@
 //! the same ray, has a projection Jacobian that is either unbounded or without depth information.
 //! Its point block is then singular or so badly scaled against the camera blocks that eliminating
 //! it destroys the Schur complement by cancellation. "On a camera center" is relative to the
-//! farther of the point's farthest camera and the scene length, so a cluster of cameras and points
-//! that collapses onto itself is caught even though its cameras stay at similar distances.
+//! farther of the point's farthest camera and the [`scene_length`], so a cluster of cameras and
+//! points that collapses onto itself is caught even though its cameras stay at similar distances.
 //!
 //! Like a point behind the camera, such a point is an invalid evaluation. The Levenberg-Marquardt
 //! candidate keeps such a point at its previous position, and rejects the step only when the
@@ -23,6 +23,26 @@ pub(crate) const MIN_NEAR_FAR_RATIO: f64 = 1e-4;
 /// Smallest admissible sine of the angle between two observing rays of a point: about `1e-3`
 /// degrees, far below the parallax that any triangulation stage admits.
 pub(crate) const MIN_PARALLAX_SINE: f64 = 1.7e-5;
+
+/// The scene length that a camera must not collapse onto: the geometric mean of the
+/// camera-to-point distances of every observation, from their squares. Unlike a root mean square
+/// or a maximum (such as the distance to the farthest camera), a few far points or cameras barely
+/// move it. Unlike a median, it needs no buffer, so the warm solve still allocates nothing: one
+/// pass in a fixed order. Zero without a positive finite distance.
+pub(crate) fn scene_length(squared_distances: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut logarithms, mut count) = (0.0, 0_usize);
+    for squared in squared_distances {
+        if squared.is_finite() && squared > 0.0 {
+            logarithms += squared.ln();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (0.5 * logarithms / count as f64).exp()
+    }
+}
 
 /// Running distance and parallax summary of one landmark's observing cameras.
 #[derive(Clone, Copy, Debug)]

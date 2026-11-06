@@ -83,7 +83,7 @@ required-features = ["unstable-internals"]
 
 [[test]]
 name = "self_calibration"
-required-features = ["unstable-internals"]
+required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "sparse_bundle_adjustment"
@@ -107,7 +107,7 @@ required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "statistical_validation"
-required-features = ["unstable-internals"]
+required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "parallel_assembly_zero_alloc"
@@ -126,12 +126,6 @@ required-features = ["unstable-internals"]
 
 [[bench]]
 name = "multi_view_ba"
-harness = false
-test = false
-required-features = ["unstable-internals", "faer"]
-
-[[bench]]
-name = "dense_vs_sparse_ba"
 harness = false
 test = false
 required-features = ["unstable-internals", "faer"]

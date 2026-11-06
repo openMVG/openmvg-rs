@@ -1,13 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fixed-size scalar forward-mode automatic differentiation.
+//! Forward-mode automatic differentiation with fixed-size dual numbers.
+//!
+//! A [`Jet`] carries a value `a` and its gradient `∇a` with respect to `N` chosen variables.
+//! Every operation applies the chain rule as it computes, so evaluating a residual on jets
+//! returns the residual and its exact Jacobian row together, with no finite-difference step to
+//! tune: `(a, ∇a) · (b, ∇b) = (a b, b ∇a + a ∇b)` and `f(a, ∇a) = (f(a), f′(a) ∇a)`. Seed each
+//! variable with [`Jet::variable`] and every other input with [`Jet::constant`]. The gradient
+//! lives on the stack, so `N` is the tangent dimension of the model, not the number of
+//! observations.
+//!
+//! ```rust
+//! use openmvg_ba::numerics::jet::Jet;
+//!
+//! // f(x, y) = x·y + sin(x) at (2, 3): ∂f/∂x = y + cos(x) and ∂f/∂y = x.
+//! let x = Jet::<2>::variable(2.0, 0);
+//! let y = Jet::<2>::variable(3.0, 1);
+//! let f = x * y + x.sin();
+//! assert!((f.deriv[0] - (3.0 + 2.0_f64.cos())).abs() < 1e-15);
+//! assert_eq!(f.deriv[1], 2.0);
+//! ```
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// A scalar first-order dual number with `N` partial derivatives.
 ///
-/// The value and derivative array are stack-owned and require no allocation.
+/// The value and the derivatives live on the stack.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Jet<const N: usize> {
     /// Function value.

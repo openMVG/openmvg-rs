@@ -99,7 +99,9 @@ impl SolveConfig {
     /// Bound the linear-solver workspace, in bytes; must be positive.
     ///
     /// The native adjuster selects its linear-solver strategy against this budget and
-    /// refuses, before iterating, any solve whose workspace exceeds it.
+    /// refuses, before iterating, any solve whose workspace exceeds it. The workspace is
+    /// counted with every worker thread the problem size admits, even on a smaller thread pool,
+    /// so the same budget makes the same decision on every machine.
     #[must_use]
     pub const fn with_workspace_budget_bytes(mut self, workspace_budget_bytes: u128) -> Self {
         self.workspace_budget_bytes = Some(workspace_budget_bytes);
@@ -512,9 +514,10 @@ impl SolveReport {
         })
     }
 
-    /// Record the free intrinsic groups the solve held at their input values because their
-    /// observations did not constrain them. The list describes the solve attempt, so it stays
-    /// when the adjuster returns the input state instead of its result.
+    /// Record the free intrinsic groups the solve held at their input values, because their
+    /// observations did not constrain them or because their refined values no longer unprojected
+    /// every pixel of the image. The list describes the solve attempt, so it stays when the
+    /// adjuster returns the input state instead of its result.
     #[must_use]
     pub fn with_unconstrained_intrinsics(mut self, intrinsics: Vec<usize>) -> Self {
         self.unconstrained_intrinsics = intrinsics;
@@ -614,9 +617,9 @@ impl SolveReport {
         self.diagnostics
     }
 
-    /// Free intrinsic groups held by the solve attempt because their observations did not
-    /// constrain them, in ascending order. The list stays when the adjuster returns the input
-    /// state instead of its result.
+    /// Free intrinsic groups held by the solve attempt, in ascending order: their observations did
+    /// not constrain them, or their refined values no longer unprojected every pixel of the image.
+    /// The list stays when the adjuster returns the input state instead of its result.
     #[must_use]
     pub fn unconstrained_intrinsics(&self) -> &[usize] {
         &self.unconstrained_intrinsics

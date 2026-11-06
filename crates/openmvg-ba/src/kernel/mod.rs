@@ -9,10 +9,9 @@
 //! blocks and keep their iterative hot paths allocation-free.
 
 //!
-//! The solvers are compiled only for the native adjuster (`faer`) or the
-//! validation surface (`unstable-internals`). Without either feature only the
-//! projection and point-block helpers used by [`crate::Solution::weak_points`]
-//! remain.
+//! The solvers are compiled only for the native adjuster (`faer`) or the validation surface
+//! (`unstable-internals`). Without either feature only the projection and point-block helpers
+//! used by [`crate::Solution::weak_points`] remain.
 
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 mod camera;
@@ -37,5 +36,5 @@ pub use fixed_rotation::{
     FixedRotationProbeStatus, FixedRotationProblem, probe_fixed_rotation_observability,
 };
 pub(crate) use point_block::POINT_BLOCK_QUARANTINE_RCOND;
-pub(crate) use point_geometry::TrackGeometry;
+pub(crate) use point_geometry::{TrackGeometry, scene_length};
 pub(crate) use projection::angular_projection;

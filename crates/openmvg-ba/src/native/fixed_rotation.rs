@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Observability preflight of translation-only problems on the sparse path's prepared frame.
+//! Observability preflight of translation-only problems, in their prepared frame.
+//!
+//! With every rotation fixed, the kernel's probe factors the gauge-reduced camera system of a
+//! subset of the tracks. The other tracks only add positive-semidefinite terms, so a subset of
+//! full rank certifies the whole problem.
 
 use super::calibrated::PreparedCalibratedProblem;
 use super::{NativePreflight, NativePreflightStatus, native_loss};
@@ -15,6 +19,7 @@ use crate::{BundleProblem, Gauge, SolveError};
 use nalgebra::{Matrix3, Vector3};
 use openmvg_core::camera::Camera;
 
+/// The probe's intrinsics of a fixed perspective `camera`; refuse fisheye and spherical cameras.
 fn fixed_rotation_intrinsics(camera: &Camera) -> Result<FixedRotationIntrinsics, SolveError> {
     match camera {
         Camera::Pinhole(camera) => Ok(FixedRotationIntrinsics {
@@ -45,13 +50,15 @@ fn fixed_rotation_intrinsics(camera: &Camera) -> Result<FixedRotationIntrinsics,
     }
 }
 
+/// Probe the observability of `problem` at the state of its lowering `lowered`, with the anchor as
+/// lowered camera 0 and the plan's scale camera.
 pub(super) fn probe_prepared(
     problem: &BundleProblem,
     prepared: &PreparedCalibratedProblem,
 ) -> Result<NativePreflight, SolveError> {
     if prepared.fixed_points.iter().any(|fixed| *fixed) {
         return Err(SolveError::Unsupported(
-            "fixed-rotation observability with fixed point blocks is not implemented".to_owned(),
+            "fixed-rotation observability requires every point to be free".to_owned(),
         ));
     }
     let rotations = prepared
@@ -121,8 +128,7 @@ pub(super) fn probe_prepared(
         })
         .collect::<Vec<_>>();
     let scale_camera = match prepared.gauge {
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => camera,
+        ScaleGauge::FixedBaseline { camera } => camera,
         ScaleGauge::Free => {
             return Err(SolveError::Unsupported(
                 "fixed-rotation observability requires an explicit scale coordinate".to_owned(),
@@ -163,6 +169,9 @@ pub(super) fn probe_prepared(
     native_preflight_from_probe(probe, required_covered_free_cameras)
 }
 
+/// The preflight of a fixed-rotation `probe`. A probe whose sparse factorization failed, with no
+/// weak point and every free camera but the anchor covered, proceeds with
+/// [`NativePreflight::dense_observability_escalation`]: the solve's own rank assessment decides.
 fn native_preflight_from_probe(
     probe: crate::kernel::FixedRotationObservabilityProbe,
     required_covered_free_cameras: usize,

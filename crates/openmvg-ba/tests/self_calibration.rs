@@ -4,18 +4,23 @@
 use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::MultiViewBundleAdjustmentError, multi_view::PixelObservation,
-    multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge, multi_view::TranslationComponent,
+    multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
     multi_view::self_calibration::SelfCalibrationWorkspace,
     multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_dense,
     multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_grouped_dense,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense_with_factors,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_grouped_dense,
+    multi_view::sparse::IterativeSchurOptions, multi_view::sparse::SparseBundleAdjustmentError,
+    multi_view::sparse::SparseBundleAdjustmentReport,
+    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseTopology,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options};
+
+/// One intrinsic group per camera: the per-view self-calibration model.
+const PER_VIEW: [usize; 4] = [0, 1, 2, 3];
 
 fn identity_pose() -> RelativePose {
     RelativePose::new(
@@ -79,7 +84,12 @@ fn self_calibration_contract_fixture_freezes_state_and_workspace_reuse() {
         &poses[1].rotation,
     );
     poses[2].translation[1] -= 0.012;
-    let fixed_x = poses[1].translation[0];
+    let baseline = poses[1]
+        .translation
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
     let mut estimated_points: Vec<_> = truth_points
         .iter()
         .enumerate()
@@ -102,36 +112,64 @@ fn self_calibration_contract_fixture_freezes_state_and_workspace_reuse() {
         k2: truth_cameras[1].k2,
         sqrt_information: [[0.2, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]],
     }];
-    let mut workspace =
-        SelfCalibrationWorkspace::try_new(3, truth_points.len()).expect("small workspace must fit");
-    let report = refine_ba_multi_view_self_calibrating_dense_with_factors(
+    let camera_to_group = &PER_VIEW[..3];
+    let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let fixed = FixedVariableBlocks {
+        camera_poses: &[],
+        points: &[],
+        intrinsics: &fixed_intrinsics,
+        intrinsic_dimensions: &[],
+    };
+    let priors = BundleAdjustmentPriors {
+        poses: &[],
+        points: &[],
+        intrinsics: &intrinsic_priors,
+    };
+    let new_workspace = || {
+        SparseWorkspace::try_new(
+            SparseTopology::grouped(3, 3, camera_to_group, measurements, gauge)
+                .with_fixed_blocks(fixed),
+            SparseWorkspaceOptions::direct(),
+        )
+        .expect("small workspace must fit")
+    };
+    let solve = |poses: &mut [RelativePose],
+                 points: &mut [[f64; 3]],
+                 cameras: &mut [RadialCamera],
+                 workspace: &mut SparseWorkspace| {
+        refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+            poses,
+            points,
+            cameras,
+            camera_to_group,
+            measurements,
+            gauge,
+            fixed,
+            priors,
+            workspace,
+            Options::l2(100),
+            NoiseModel::Unit,
+        )
+    };
+    let mut workspace = new_workspace();
+    let report = solve(
         &mut poses,
         &mut estimated_points,
         &mut cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
-        FixedVariableBlocks {
-            camera_poses: &[],
-            points: &[],
-            intrinsics: &fixed_intrinsics,
-            intrinsic_dimensions: &[],
-        },
-        BundleAdjustmentPriors {
-            poses: &[],
-            points: &[],
-            intrinsics: &intrinsic_priors,
-        },
         &mut workspace,
-        Options::l2(100),
-        NoiseModel::Unit,
     )
     .expect("fixed and prior intrinsic blocks are valid");
 
     assert_eq!(cameras[0], fixed_camera);
-    assert_eq!(poses[1].translation[0], fixed_x);
+    assert_eq!(report.fixed_baseline, Some(baseline));
+    let final_baseline = poses[1]
+        .translation
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    assert!((final_baseline - baseline).abs() <= 1e-12 * baseline);
     assert!((report.initial_cost - 863.644_893_653_298_3).abs() <= 1e-8);
     assert!(report.final_cost <= 1e-14, "{report:#?}");
     const FINAL_STATE_TOLERANCE: f64 = 5e-7;
@@ -162,59 +200,21 @@ fn self_calibration_contract_fixture_freezes_state_and_workspace_reuse() {
     let mut warm_poses = initial_poses;
     let mut warm_points = initial_points.clone();
     let mut warm_cameras = initial_cameras;
-    let warm_report = refine_ba_multi_view_self_calibrating_dense_with_factors(
+    let warm_report = solve(
         &mut warm_poses,
         &mut warm_points,
         &mut warm_cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
-        FixedVariableBlocks {
-            camera_poses: &[],
-            points: &[],
-            intrinsics: &fixed_intrinsics,
-            intrinsic_dimensions: &[],
-        },
-        BundleAdjustmentPriors {
-            poses: &[],
-            points: &[],
-            intrinsics: &intrinsic_priors,
-        },
         &mut workspace,
-        Options::l2(100),
-        NoiseModel::Unit,
     )
     .expect("a reused workspace must solve the same fixture");
     let mut fresh_poses = initial_poses;
     let mut fresh_points = initial_points.clone();
     let mut fresh_cameras = initial_cameras;
-    let mut fresh_workspace =
-        SelfCalibrationWorkspace::try_new(3, truth_points.len()).expect("small workspace must fit");
-    let fresh_report = refine_ba_multi_view_self_calibrating_dense_with_factors(
+    let fresh_report = solve(
         &mut fresh_poses,
         &mut fresh_points,
         &mut fresh_cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
-        FixedVariableBlocks {
-            camera_poses: &[],
-            points: &[],
-            intrinsics: &fixed_intrinsics,
-            intrinsic_dimensions: &[],
-        },
-        BundleAdjustmentPriors {
-            poses: &[],
-            points: &[],
-            intrinsics: &intrinsic_priors,
-        },
-        &mut fresh_workspace,
-        Options::l2(100),
-        NoiseModel::Unit,
+        &mut new_workspace(),
     )
     .expect("a fresh workspace must solve the same fixture");
     assert_eq!(warm_report, fresh_report);
@@ -227,33 +227,17 @@ fn self_calibration_contract_fixture_freezes_state_and_workspace_reuse() {
     let invalid_cameras_before = invalid_cameras;
     let mut rollback_poses = initial_poses;
     let mut rollback_points = initial_points.clone();
-    let rollback_error = refine_ba_multi_view_self_calibrating_dense_with_factors(
+    let rollback_error = solve(
         &mut rollback_poses,
         &mut rollback_points,
         &mut invalid_cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
-        FixedVariableBlocks {
-            camera_poses: &[],
-            points: &[],
-            intrinsics: &fixed_intrinsics,
-            intrinsic_dimensions: &[],
-        },
-        BundleAdjustmentPriors {
-            poses: &[],
-            points: &[],
-            intrinsics: &intrinsic_priors,
-        },
         &mut workspace,
-        Options::l2(100),
-        NoiseModel::Unit,
     );
     assert_eq!(
         rollback_error,
-        Err(MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: 1 })
+        Err(SparseBundleAdjustmentError::Problem(
+            MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: 1 }
+        ))
     );
     assert_eq!(rollback_poses, initial_poses);
     assert_eq!(rollback_points, initial_points);
@@ -335,15 +319,28 @@ fn shared_intrinsic_groups_recover_one_block_for_multiple_views() {
                 + (estimate.k2 - truth.k2).abs()
         })
         .sum();
-    let mut workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
-        .expect("small grouped workspace must fit");
-    let report = refine_ba_multi_view_self_calibrating_grouped_dense(
+    let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            poses.len(),
+            groups.len(),
+            &camera_to_group,
+            measurements,
+            gauge,
+        ),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("small grouped workspace must fit");
+    let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
         &mut groups,
         &camera_to_group,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
+        measurements,
+        gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(100),
         NoiseModel::Unit,
@@ -362,17 +359,23 @@ fn shared_intrinsic_groups_recover_one_block_for_multiple_views() {
     assert!(report.final_rmse < 1e-7, "{report:#?}");
     assert!(final_error < initial_error * 1e-3);
     assert_eq!(report.diagnostics.pose_dimension, 23);
-    assert_eq!(report.diagnostics.pose_rank, 23, "{report:#?}");
+    assert_eq!(
+        report.diagnostics.pose_rank,
+        SparseCameraRankAssessment::FullRank,
+        "{report:#?}"
+    );
     assert!((norm(&poses[1].translation) - baseline).abs() < 2e-13);
 
+    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
+        .expect("small grouped covariance workspace must fit");
     let covariance = covariance_ba_multi_view_self_calibrating_grouped_dense(
         &poses,
         &points,
         &groups,
         &camera_to_group,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut workspace,
+        measurements,
+        gauge,
+        &mut covariance_workspace,
         Loss::L2,
         NoiseModel::Unit,
     )
@@ -405,22 +408,30 @@ fn norm(vector: &[f64; 3]) -> f64 {
     vector.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
+/// Two LM iterations of per-view self-calibration from the exact state, so the report carries the
+/// final rank and conditioning evidence of the true geometry.
 fn exact_report(
     truth_poses: &[RelativePose],
     truth_points: &[[f64; 3]],
     truth_cameras: &[RadialCamera],
     gauge: ScaleGauge,
-) -> openmvg_ba::kernel::multi_view::MultiViewBundleAdjustmentReport {
-    report_with_final_diagnostics(truth_poses, truth_points, truth_cameras, gauge, true)
+) -> SparseBundleAdjustmentReport {
+    exact_report_with_options(
+        truth_poses,
+        truth_points,
+        truth_cameras,
+        gauge,
+        SparseWorkspaceOptions::direct(),
+    )
 }
 
-fn report_with_final_diagnostics(
+fn exact_report_with_options(
     truth_poses: &[RelativePose],
     truth_points: &[[f64; 3]],
     truth_cameras: &[RadialCamera],
     gauge: ScaleGauge,
-    final_diagnostics: bool,
-) -> openmvg_ba::kernel::multi_view::MultiViewBundleAdjustmentReport {
+    options: SparseWorkspaceOptions,
+) -> SparseBundleAdjustmentReport {
     let mut observations = Vec::with_capacity(truth_poses.len() * truth_points.len());
     let mut offsets = Vec::with_capacity(truth_points.len() + 1);
     offsets.push(0);
@@ -439,15 +450,28 @@ fn report_with_final_diagnostics(
     let mut poses = truth_poses.to_vec();
     let mut points = truth_points.to_vec();
     let mut cameras = truth_cameras.to_vec();
-    let mut workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
-        .expect("small diagnostic workspace must fit")
-        .with_final_diagnostics(final_diagnostics);
-    refine_ba_multi_view_self_calibrating_dense(
+    let camera_to_group = &PER_VIEW[..poses.len()];
+    let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            poses.len(),
+            cameras.len(),
+            camera_to_group,
+            measurements,
+            gauge,
+        ),
+        options,
+    )
+    .expect("small diagnostic workspace must fit");
+    refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
         &mut cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
+        camera_to_group,
+        measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(2),
         NoiseModel::Unit,
@@ -455,8 +479,50 @@ fn report_with_final_diagnostics(
     .expect("finite diagnostic geometry must be accepted")
 }
 
+/// Camera rank and conditioning of the undamped reduced system at the exact state, from the
+/// dense covariance: `None` when the camera information is rank deficient, else the reciprocal
+/// condition number of its observable part.
+fn exact_camera_conditioning(
+    truth_poses: &[RelativePose],
+    truth_points: &[[f64; 3]],
+    truth_cameras: &[RadialCamera],
+) -> Option<f64> {
+    let mut observations = Vec::with_capacity(truth_poses.len() * truth_points.len());
+    let mut offsets = Vec::with_capacity(truth_points.len() + 1);
+    offsets.push(0);
+    for point in truth_points {
+        for camera in 0..truth_poses.len() {
+            observations.push(PixelObservation::new(
+                camera,
+                project(
+                    truth_cameras[camera],
+                    transform(truth_poses[camera], *point),
+                ),
+            ));
+        }
+        offsets.push(observations.len());
+    }
+    let mut workspace = SelfCalibrationWorkspace::try_new(truth_poses.len(), truth_points.len())
+        .expect("small diagnostic covariance workspace must fit");
+    let result = covariance_ba_multi_view_self_calibrating_dense(
+        truth_poses,
+        truth_points,
+        truth_cameras,
+        SelfCalibratingMeasurements::new(&observations, &offsets),
+        ScaleGauge::FixedBaseline { camera: 1 },
+        &mut workspace,
+        Loss::L2,
+        NoiseModel::Unit,
+    );
+    result.ok().map(|covariance| {
+        covariance
+            .diagnostics
+            .observable_camera_hessian_reciprocal_condition_number
+    })
+}
+
 #[test]
-fn disabling_final_diagnostics_preserves_the_nonlinear_result() {
+fn disabling_exact_rank_diagnostics_preserves_the_nonlinear_result() {
     let poses = [
         identity_pose(),
         RelativePose::new(manifold::exp_so3(&[0.01, 0.04, -0.02]), [0.8, 0.03, 0.1]),
@@ -477,30 +543,38 @@ fn disabling_final_diagnostics_preserves_the_nonlinear_result() {
         RadialCamera::new(720.0, 0.015, -0.003),
     ];
 
-    let assessed = report_with_final_diagnostics(
-        &poses,
-        &points,
-        &cameras,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        true,
-    );
-    let unassessed = report_with_final_diagnostics(
-        &poses,
-        &points,
-        &cameras,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        false,
-    );
+    // Exact rank diagnostics are optional only for the retained solver.
+    let solve = |exact_rank: bool| {
+        exact_report_with_options(
+            &poses,
+            &points,
+            &cameras,
+            ScaleGauge::FixedBaseline { camera: 1 },
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(exact_rank),
+            ),
+        )
+    };
+    let assessed = solve(true);
+    let unassessed = solve(false);
 
     assert_eq!(unassessed.status, assessed.status);
     assert_eq!(unassessed.iteration_count, assessed.iteration_count);
     assert_eq!(unassessed.final_cost, assessed.final_cost);
     assert_eq!(unassessed.final_rmse, assessed.final_rmse);
-    assert!(assessed.diagnostics.pose_rank_assessed);
-    assert!(assessed.diagnostics.point_rank_assessed);
-    assert!(!unassessed.diagnostics.pose_rank_assessed);
-    assert!(!unassessed.diagnostics.point_rank_assessed);
-    assert!(unassessed.gradient_inf_norm.is_nan());
+    assert_eq!(
+        assessed.diagnostics.pose_rank,
+        SparseCameraRankAssessment::FullRank,
+        "{assessed:#?}"
+    );
+    assert_eq!(
+        unassessed.diagnostics.pose_rank,
+        SparseCameraRankAssessment::NotAssessed
+    );
+    assert_eq!(
+        unassessed.diagnostics.weak_point_count,
+        assessed.diagnostics.weak_point_count
+    );
 }
 
 #[test]
@@ -600,14 +674,22 @@ fn four_view_self_calibration_recovers_focal_lengths_and_radial_distortion() {
         .zip(truth_cameras)
         .map(|(estimate, truth)| (estimate.k1 - truth.k1).abs() + (estimate.k2 - truth.k2).abs())
         .sum();
-    let mut workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
-        .expect("small synthetic workspace must fit");
-    let report = refine_ba_multi_view_self_calibrating_dense(
+    let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(poses.len(), cameras.len(), &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("small synthetic workspace must fit");
+    let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
         &mut cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
+        &PER_VIEW,
+        measurements,
+        gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(100),
         NoiseModel::Unit,
@@ -632,17 +714,23 @@ fn four_view_self_calibration_recovers_focal_lengths_and_radial_distortion() {
     assert!(final_focal_error < initial_focal_error * 1e-4);
     assert!(final_distortion_error < initial_distortion_error * 1e-3);
     assert_eq!(report.diagnostics.pose_dimension, 29);
-    assert_eq!(report.diagnostics.pose_rank, 29, "{report:#?}");
+    assert_eq!(
+        report.diagnostics.pose_rank,
+        SparseCameraRankAssessment::FullRank,
+        "{report:#?}"
+    );
     assert!((norm(&poses[1].translation) - baseline).abs() < 2e-13);
     assert_eq!(poses[0], identity_pose());
 
+    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
+        .expect("small synthetic covariance workspace must fit");
     let covariance = covariance_ba_multi_view_self_calibrating_dense(
         &poses,
         &points,
         &cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut workspace,
+        measurements,
+        gauge,
+        &mut covariance_workspace,
         Loss::L2,
         NoiseModel::Unit,
     )
@@ -689,42 +777,47 @@ fn self_calibration_rejects_nonpositive_focal_length() {
     let observations: [PixelObservation; 12] =
         std::array::from_fn(|index| PixelObservation::new(index % 3, [index as f64, 0.0]));
     let offsets = [0, 3, 6, 9, 12];
-    let mut workspace = SelfCalibrationWorkspace::try_new(3, 4).expect("small workspace");
-    let result = refine_ba_multi_view_self_calibrating_dense(
+    let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let camera_to_group = &PER_VIEW[..3];
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(3, 3, camera_to_group, measurements, gauge),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("small workspace");
+    let result = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
         &mut cameras,
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
+        camera_to_group,
+        measurements,
+        gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(1),
         NoiseModel::Unit,
     );
     assert_eq!(
         result,
-        Err(MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: 1 })
+        Err(SparseBundleAdjustmentError::Problem(
+            MultiViewBundleAdjustmentError::InvalidIntrinsics { camera: 1 }
+        ))
     );
 
-    let mut groups = [RadialCamera::new(500.0, 0.0, 0.0)];
-    let result = refine_ba_multi_view_self_calibrating_grouped_dense(
-        &mut poses,
-        &mut points,
-        &mut groups,
-        &[0, 0],
-        SelfCalibratingMeasurements::new(&observations, &offsets),
-        ScaleGauge::FixedBaseline { camera: 1 },
-        &mut workspace,
-        Options::l2(1),
-        NoiseModel::Unit,
+    // A group map that misses a camera is rejected with the topology, before any solve.
+    let result = SparseWorkspace::try_new(
+        SparseTopology::grouped(3, 1, &[0, 0], measurements, gauge),
+        SparseWorkspaceOptions::direct(),
     );
     assert_eq!(
-        result,
-        Err(
+        result.err(),
+        Some(SparseBundleAdjustmentError::Problem(
             MultiViewBundleAdjustmentError::IntrinsicGroupMapCountMismatch {
                 expected: 3,
                 actual: 2,
             }
-        )
+        ))
     );
 }
 
@@ -771,27 +864,23 @@ fn self_calibration_diagnostics_expose_critical_motion_and_narrow_field_of_view(
         ScaleGauge::FixedBaseline { camera: 1 },
     );
     assert!(healthy.diagnostics.is_well_constrained(), "{healthy:#?}");
+    let healthy_conditioning = exact_camera_conditioning(&healthy_poses, &points, &cameras)
+        .expect("healthy geometry has full camera rank");
+    // A critical configuration shows as a camera null direction or a much smaller reciprocal
+    // condition number than the healthy one. The sparse rank certificate reports `FullRank` for
+    // both, so the evidence comes from the dense spectral diagnostics of the same undamped system.
+    let is_critical = |conditioning: Option<f64>| {
+        conditioning.is_none_or(|rcond| rcond < healthy_conditioning * 1e-4)
+    };
 
     let planar_points: Vec<_> = points
         .iter()
         .map(|point| [point[0], point[1], 4.0])
         .collect();
-    let planar = exact_report(
-        &healthy_poses,
-        &planar_points,
-        &cameras,
-        ScaleGauge::FixedBaseline { camera: 1 },
-    );
+    let planar = exact_camera_conditioning(&healthy_poses, &planar_points, &cameras);
     assert!(
-        planar.diagnostics.additional_camera_nullity() > 0
-            || planar
-                .diagnostics
-                .observable_camera_hessian_reciprocal_condition_number
-                < healthy
-                    .diagnostics
-                    .observable_camera_hessian_reciprocal_condition_number
-                    * 1e-4,
-        "healthy={healthy:#?}\nplanar={planar:#?}"
+        is_critical(planar),
+        "healthy={healthy_conditioning:e}, planar={planar:?}"
     );
 
     let low_parallax_poses = healthy_poses.map(|mut pose| {
@@ -819,21 +908,9 @@ fn self_calibration_diagnostics_expose_critical_motion_and_narrow_field_of_view(
         .iter()
         .map(|point| [point[0] * 1e-3, point[1] * 1e-3, point[2]])
         .collect();
-    let narrow = exact_report(
-        &healthy_poses,
-        &narrow_points,
-        &cameras,
-        ScaleGauge::FixedBaseline { camera: 1 },
-    );
+    let narrow = exact_camera_conditioning(&healthy_poses, &narrow_points, &cameras);
     assert!(
-        narrow.diagnostics.additional_camera_nullity() > 0
-            || narrow
-                .diagnostics
-                .observable_camera_hessian_reciprocal_condition_number
-                < healthy
-                    .diagnostics
-                    .observable_camera_hessian_reciprocal_condition_number
-                    * 1e-4,
-        "healthy={healthy:#?}\nnarrow={narrow:#?}"
+        is_critical(narrow),
+        "healthy={healthy_conditioning:e}, narrow={narrow:?}"
     );
 }

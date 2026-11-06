@@ -1,16 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Construction-time retained Schur execution planning.
+//! The retained Schur operator a policy selects, resolved once at workspace construction.
 
 use super::super::api::{RetainedSchurMatvec, SparseBundleAdjustmentError};
-use super::parallel::{auto_parallel_threads, auto_self_calibration_threads};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::kernel::multi_view::sparse) enum RetainedProblemKind {
-    Calibrated,
-    SelfCalibrating,
-}
+use super::parallel::{auto_parallel_threads, deterministic_point_major_shards};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::kernel::multi_view::sparse) enum RetainedMatvecPlan {
@@ -27,14 +21,18 @@ pub(in crate::kernel::multi_view::sparse) enum RetainedMatvecPlan {
 }
 
 impl RetainedMatvecPlan {
-    /// Resolve validation and topology-dependent policy once, before any
-    /// policy-specific index or scratch allocation.
+    /// Validate `requested` and resolve it for `observation_count` observations and shards of
+    /// `shard_bytes` each, before any operator allocates its index or scratch.
+    ///
+    /// Every parallel operator runs the topology's shards, so its arithmetic does not depend on
+    /// `threads`, which sets only the executor width.
     pub(in crate::kernel::multi_view::sparse) fn compile(
         requested: RetainedSchurMatvec,
-        problem: RetainedProblemKind,
         observation_count: usize,
-        point_major_worker_bytes: usize,
+        shard_bytes: usize,
     ) -> Result<Self, SparseBundleAdjustmentError> {
+        let logical_shards =
+            || deterministic_point_major_shards(observation_count, shard_bytes).unwrap_or(1);
         match requested {
             RetainedSchurMatvec::Fused => Ok(Self::Fused),
             RetainedSchurMatvec::Recomputed => Ok(Self::Recomputed),
@@ -42,48 +40,19 @@ impl RetainedMatvecPlan {
             | RetainedSchurMatvec::PointMajorParallel { threads: 0 } => {
                 Err(SparseBundleAdjustmentError::RetainedSchurThreadsMustBePositive)
             }
-            RetainedSchurMatvec::RecomputedParallel { threads } => match problem {
-                RetainedProblemKind::Calibrated => Ok(Self::RecomputedParallel {
-                    threads,
-                    logical_shards: threads,
-                }),
-                RetainedProblemKind::SelfCalibrating => {
-                    Err(SparseBundleAdjustmentError::RecomputedSchurUnsupportedForSelfCalibration)
-                }
-            },
+            RetainedSchurMatvec::RecomputedParallel { threads } => Ok(Self::RecomputedParallel {
+                threads,
+                logical_shards: logical_shards(),
+            }),
             RetainedSchurMatvec::PointMajorParallel { threads } => Ok(Self::PointMajorParallel {
                 threads,
-                logical_shards: match problem {
-                    RetainedProblemKind::Calibrated => threads,
-                    RetainedProblemKind::SelfCalibrating => {
-                        super::parallel::deterministic_point_major_shards(
-                            observation_count,
-                            point_major_worker_bytes,
-                        )
-                        .unwrap_or(1)
-                    }
-                },
+                logical_shards: logical_shards(),
             }),
-            RetainedSchurMatvec::Auto => {
-                let threads = match problem {
-                    RetainedProblemKind::Calibrated => {
-                        auto_parallel_threads(observation_count, point_major_worker_bytes)
-                    }
-                    RetainedProblemKind::SelfCalibrating => {
-                        auto_self_calibration_threads(observation_count, point_major_worker_bytes)
-                    }
-                };
-                Ok(
-                    threads.map_or(Self::Fused, |threads| Self::PointMajorParallel {
-                        threads,
-                        logical_shards: super::parallel::deterministic_point_major_shards(
-                            observation_count,
-                            point_major_worker_bytes,
-                        )
-                        .unwrap_or(1),
-                    }),
-                )
-            }
+            RetainedSchurMatvec::Auto => Ok(auto_parallel_threads(observation_count, shard_bytes)
+                .map_or(Self::Fused, |threads| Self::PointMajorParallel {
+                    threads,
+                    logical_shards: logical_shards(),
+                })),
         }
     }
 }
@@ -94,40 +63,34 @@ mod tests {
 
     #[test]
     fn explicit_policy_compilation_is_validated_once() {
-        let compile = |requested, problem| RetainedMatvecPlan::compile(requested, problem, 0, 0);
+        let compile = |requested| RetainedMatvecPlan::compile(requested, 0, 0);
         assert_eq!(
-            compile(RetainedSchurMatvec::Fused, RetainedProblemKind::Calibrated),
+            compile(RetainedSchurMatvec::Fused),
             Ok(RetainedMatvecPlan::Fused)
         );
         assert_eq!(
-            compile(
-                RetainedSchurMatvec::PointMajorParallel { threads: 4 },
-                RetainedProblemKind::SelfCalibrating,
-            ),
+            compile(RetainedSchurMatvec::PointMajorParallel { threads: 4 }),
             Ok(RetainedMatvecPlan::PointMajorParallel {
                 threads: 4,
                 logical_shards: 1,
             })
         );
         assert_eq!(
-            compile(
-                RetainedSchurMatvec::PointMajorParallel { threads: 0 },
-                RetainedProblemKind::Calibrated,
-            ),
-            Err(SparseBundleAdjustmentError::RetainedSchurThreadsMustBePositive)
+            compile(RetainedSchurMatvec::RecomputedParallel { threads: 4 }),
+            Ok(RetainedMatvecPlan::RecomputedParallel {
+                threads: 4,
+                logical_shards: 1,
+            })
         );
         assert_eq!(
-            compile(
-                RetainedSchurMatvec::RecomputedParallel { threads: 2 },
-                RetainedProblemKind::SelfCalibrating,
-            ),
-            Err(SparseBundleAdjustmentError::RecomputedSchurUnsupportedForSelfCalibration)
+            compile(RetainedSchurMatvec::PointMajorParallel { threads: 0 }),
+            Err(SparseBundleAdjustmentError::RetainedSchurThreadsMustBePositive)
         );
     }
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn self_calibration_auto_keeps_point_major_at_every_executor_width() {
+    fn auto_keeps_point_major_at_every_executor_width() {
         for threads in [1, 2, 4, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -137,12 +100,11 @@ mod tests {
                 .install(|| {
                     RetainedMatvecPlan::compile(
                         RetainedSchurMatvec::Auto,
-                        RetainedProblemKind::SelfCalibrating,
                         65_536,
                         std::mem::size_of::<f64>(),
                     )
                 })
-                .expect("self-calibration Auto policy is valid");
+                .expect("the Auto policy is valid");
             assert_eq!(
                 plan,
                 RetainedMatvecPlan::PointMajorParallel {

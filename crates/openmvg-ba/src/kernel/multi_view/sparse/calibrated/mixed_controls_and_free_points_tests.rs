@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::PoseVariables;
-use crate::kernel::multi_view::sparse::api::RetainedCrossPrecision;
+use crate::kernel::multi_view::sparse::SparseTopology;
+use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, SparseCameraRankAssessment};
 use crate::kernel::multi_view::sparse::{
     IterativeSchurOptions, RetainedSchurMatvec, SparseWorkspaceOptions,
 };
@@ -244,16 +245,12 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         ),
     ];
     for (name, policy) in policies {
-        let mut workspace =
-            SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                4,
-                measurements,
-                ScaleGauge::Free,
-                fixed,
-                &masks,
-                policy,
-            )
-            .expect("mixed fixed-control/free-point topology");
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(4, measurements, ScaleGauge::Free, &masks)
+                .with_fixed_blocks(fixed),
+            policy,
+        )
+        .expect("mixed fixed-control/free-point topology");
         assert_eq!(workspace.camera_pose_masks(), &masks);
         let mut poses = initial_poses;
         let mut points = initial_points;

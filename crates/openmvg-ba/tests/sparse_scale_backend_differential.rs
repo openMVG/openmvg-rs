@@ -3,12 +3,13 @@
 
 #![cfg(feature = "faer")]
 
+use openmvg_ba::kernel::multi_view::sparse::{SparseTopology, SparseWorkspaceOptions};
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge, multi_view::sparse::IterativeSchurOptions,
     multi_view::sparse::RetainedSchurMatvec, multi_view::sparse::SparseBundleAdjustmentReport,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace,
-    multi_view::sparse::SparseCameraSolveQuality, multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::SparseCameraSolveQuality, multi_view::sparse::SparseWorkspace,
+    multi_view::sparse::refine_ba_multi_view_sparse,
 };
 use openmvg_ba::numerics::refine::{NoiseModel, Options, RefinementStatus};
 
@@ -65,22 +66,21 @@ fn compare_backends(scene: &Scene, scene_scale: f64) {
     let mut direct_points = initial_points.clone();
     let mut iterative_poses = initial_poses;
     let mut iterative_points = initial_points;
-    let mut direct_workspace =
-        SparseBundleAdjustmentWorkspace::try_new(CAMERA_COUNT, measurements, gauge)
-            .expect("seeded direct topology must be valid");
+    let mut direct_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(CAMERA_COUNT, measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("seeded direct topology must be valid");
     let iterative_options = IterativeSchurOptions::new()
         .with_maximum_iterations(400)
         .with_relative_tolerance(1.0e-10)
         .with_matvec(RetainedSchurMatvec::Fused)
         .with_exact_camera_rank_diagnostics(true);
-    let mut iterative_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            CAMERA_COUNT,
-            measurements,
-            gauge,
-            iterative_options,
-        )
-        .expect("seeded iterative topology must be valid");
+    let mut iterative_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(CAMERA_COUNT, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(iterative_options),
+    )
+    .expect("seeded iterative topology must be valid");
     let options = Options::l2(35);
 
     let direct = refine_ba_multi_view_sparse(
@@ -117,7 +117,6 @@ fn compare_backends(scene: &Scene, scene_scale: f64) {
     );
     assert!(iterative.iterative_camera_steps() > 0);
     assert_eq!(iterative.direct_fallback_steps, 0);
-    assert_eq!(iterative.linear_guard_fallback_steps, 0);
 
     assert_scaled_close(
         direct.final_cost,

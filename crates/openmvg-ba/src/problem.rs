@@ -112,10 +112,12 @@ impl BundlePose {
 /// Whether self-calibration must show that an intrinsic block is constrained by its observations
 /// before the solution may change it.
 ///
-/// A required block whose focal or distortion remains uncertain after the solve keeps its input
-/// values. A waived block moves wherever the observations take it; only a block whose uncertainty
-/// cannot be evaluated at all is held. Waive it only for values that are placeholders, such as a
-/// focal length guessed from the image size.
+/// A required block whose focal or distortion remains uncertain after the solve, or whose
+/// uncertainty cannot be evaluated, keeps its input values. A waived block moves wherever the
+/// observations take it, and its uncertainty is not evaluated. Either kind keeps its input values
+/// when its refined focal and distortion no longer unproject every pixel of its image. Waive a
+/// block only for values that are placeholders, such as a focal length guessed from the image
+/// size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IntrinsicCertification {

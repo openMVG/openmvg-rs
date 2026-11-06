@@ -6,12 +6,12 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 use openmvg_ba::kernel::{
     PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge, multi_view::sparse::SparseBundleAdjustmentReport,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace,
-    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseWorkspaceOptions,
-    multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseWorkspace,
+    multi_view::sparse::SparseWorkspaceOptions, multi_view::sparse::refine_ba_multi_view_sparse,
 };
 use openmvg_ba::numerics::refine::{NoiseModel, Options};
 
@@ -81,12 +81,13 @@ fn observe(
 }
 
 /// Refine once to reserve lazy storage, then refine again from the same start
-/// while counting every allocation. Returns the counted solve's results.
+/// while counting every allocation. Both run on the workspace's pool, so its
+/// parallel phases queue no jobs. Returns the counted solve's results.
 fn warm_solve(
     initial_poses: &[RelativePose],
     initial_points: &[[f64; 3]],
     measurements: MultiViewMeasurements<'_>,
-    workspace: &mut SparseBundleAdjustmentWorkspace,
+    workspace: &mut SparseWorkspace,
 ) -> (
     SparseBundleAdjustmentReport,
     Vec<RelativePose>,
@@ -96,15 +97,17 @@ fn warm_solve(
     let mut poses = initial_poses.to_vec();
     let mut points = initial_points.to_vec();
     let mut refine = |poses: &mut [RelativePose], points: &mut [[f64; 3]]| {
-        refine_ba_multi_view_sparse(
-            poses,
-            points,
-            measurements,
-            GAUGE,
-            workspace,
-            Options::l2(8),
-            NoiseModel::Unit,
-        )
+        workspace.install(|workspace| {
+            refine_ba_multi_view_sparse(
+                poses,
+                points,
+                measurements,
+                GAUGE,
+                workspace,
+                Options::l2(8),
+                NoiseModel::Unit,
+            )
+        })
     };
     let warmup = refine(&mut poses, &mut points).unwrap();
     assert!(warmup.final_cost.is_finite());
@@ -172,10 +175,8 @@ fn pooled_rank_certificate_is_allocation_free_and_pool_invariant() {
         })
         .collect();
     let solve = |threads| {
-        let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_options(
-            CAMERAS,
-            measurements,
-            GAUGE,
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(CAMERAS, measurements, GAUGE),
             SparseWorkspaceOptions::direct_parallel(threads),
         )
         .unwrap();

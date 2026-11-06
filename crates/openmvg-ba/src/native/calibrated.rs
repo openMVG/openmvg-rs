@@ -12,7 +12,7 @@ use super::{
     workspace_options,
 };
 use crate::kernel::multi_view::sparse::{
-    SparseBundleAdjustmentReport, SparseBundleAdjustmentWorkspace,
+    SparseBundleAdjustmentReport, SparseTopology, SparseWorkspace,
     refine_ba_multi_view_sparse_with_factors,
 };
 use crate::kernel::multi_view::{
@@ -109,12 +109,6 @@ impl PreparedAngularProblem {
                 ScaleGauge::FixedBaseline { camera } => ScaleGauge::FixedBaseline {
                     camera: camera_destination[camera],
                 },
-                ScaleGauge::FixedTranslationComponent { camera, component } => {
-                    ScaleGauge::FixedTranslationComponent {
-                        camera: camera_destination[camera],
-                        component,
-                    }
-                }
                 ScaleGauge::Free => ScaleGauge::Free,
             },
             pose_masks,
@@ -140,18 +134,20 @@ pub(super) fn solve_angular(
         intrinsics: &[],
         intrinsic_dimensions: &[],
     };
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-        prepared.poses.len(),
-        measurements,
-        prepared.gauge,
-        fixed,
-        &prepared.pose_masks,
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_masks(
+            prepared.poses.len(),
+            measurements,
+            prepared.gauge,
+            &prepared.pose_masks,
+        )
+        .with_fixed_blocks(fixed),
         workspace_options(config),
     )
     .map_err(map_native_error)?;
     check_workspace_budget(
         "native angular BA",
-        workspace.execution_decision().selected_workspace_bytes(),
+        workspace.execution_decision().budgeted_workspace_bytes(),
         config,
     )?;
     let report = refine_ba_multi_view_sparse_with_factors(
@@ -372,12 +368,6 @@ impl PreparedCalibratedProblem {
                 ScaleGauge::FixedBaseline { camera } => ScaleGauge::FixedBaseline {
                     camera: camera_destination[camera],
                 },
-                ScaleGauge::FixedTranslationComponent { camera, component } => {
-                    ScaleGauge::FixedTranslationComponent {
-                        camera: camera_destination[camera],
-                        component,
-                    }
-                }
                 ScaleGauge::Free => ScaleGauge::Free,
             },
             pose_variables,

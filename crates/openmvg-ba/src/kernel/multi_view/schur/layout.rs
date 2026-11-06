@@ -26,7 +26,7 @@ pub(in crate::kernel::multi_view) struct VariableLayout<'a> {
 }
 
 impl<'a> VariableLayout<'a> {
-    #[cfg(any(feature = "faer", test))]
+    #[cfg(any(all(feature = "faer", feature = "unstable-internals"), test))]
     pub const fn calibrated(offsets: &'a [usize], dimensions: &'a [usize]) -> Self {
         Self {
             offsets,
@@ -39,29 +39,14 @@ impl<'a> VariableLayout<'a> {
         }
     }
 
-    #[cfg(feature = "faer")]
-    pub const fn calibrated_translation_only(
-        offsets: &'a [usize],
-        dimensions: &'a [usize],
-    ) -> Self {
-        Self {
-            offsets,
-            pose_dimensions: dimensions,
-            intrinsic_offsets: &[],
-            intrinsic_dimensions: &[],
-            pose_masks: &[],
-            pose_variables: CameraPoseVariables::TranslationOnly,
-        }
-    }
-
-    #[cfg(any(feature = "faer", test))]
+    #[cfg(all(feature = "faer", test))]
     pub const fn with_pose_masks(mut self, masks: &'a [crate::PoseVariables]) -> Self {
         self.pose_masks = masks;
         self
     }
 
     #[inline]
-    pub(super) fn pose_mask(self, camera: usize) -> crate::PoseVariables {
+    pub(in crate::kernel::multi_view) fn pose_mask(self, camera: usize) -> crate::PoseVariables {
         self.pose_masks
             .get(camera)
             .copied()
@@ -69,7 +54,7 @@ impl<'a> VariableLayout<'a> {
     }
 
     #[inline]
-    pub(super) fn intrinsic(self, group: usize) -> Option<(usize, usize)> {
+    pub(in crate::kernel::multi_view) fn intrinsic(self, group: usize) -> Option<(usize, usize)> {
         let dimension = self.intrinsic_dimensions.get(group).copied().unwrap_or(0);
         (dimension > 0).then(|| (self.intrinsic_offsets[group], dimension))
     }
@@ -78,10 +63,16 @@ impl<'a> VariableLayout<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::kernel::multi_view) struct GaugeState {
     pub fixed_camera: Option<usize>,
-    pub fixed_component: Option<usize>,
-    pub fixed_component_value: f64,
     pub baseline: f64,
+    /// Conditioning scale of the point and translation steps and of the priors; not a collapse
+    /// length.
     pub scene_scale: f64,
+    /// The length a camera must not collapse onto in the candidate rule: `scene_scale` unless set
+    /// by [`Self::with_scene_length`], which the solves do with
+    /// [`ObservationModel::scene_length`](super::super::model::ObservationModel::scene_length).
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
+    pub scene_length: f64,
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub direction: [f64; 3],
     pub basis: [[f64; 3]; 2],
 }
@@ -91,10 +82,9 @@ impl GaugeState {
         match gauge {
             ScaleGauge::Free => Self {
                 fixed_camera: None,
-                fixed_component: None,
-                fixed_component_value: 0.0,
                 baseline: 0.0,
                 scene_scale,
+                scene_length: scene_scale,
                 direction: [0.0; 3],
                 basis: [[0.0; 3]; 2],
             },
@@ -103,24 +93,20 @@ impl GaugeState {
                 let direction = poses[camera].translation.map(|value| value / baseline);
                 Self {
                     fixed_camera: Some(camera),
-                    fixed_component: None,
-                    fixed_component_value: 0.0,
                     baseline,
                     scene_scale,
+                    scene_length: scene_scale,
                     direction,
                     basis: manifold::s2_tangent_basis(&direction),
                 }
             }
-            ScaleGauge::FixedTranslationComponent { camera, component } => Self {
-                fixed_camera: Some(camera),
-                fixed_component: Some(component.index()),
-                fixed_component_value: poses[camera].translation[component.index()],
-                baseline: 0.0,
-                scene_scale,
-                direction: [0.0; 3],
-                basis: [[0.0; 3]; 2],
-            },
         }
+    }
+
+    #[cfg(feature = "faer")]
+    pub fn with_scene_length(mut self, scene_length: f64) -> Self {
+        self.scene_length = scene_length;
+        self
     }
 }
 
@@ -208,8 +194,7 @@ pub(in crate::kernel::multi_view) fn configure_grouped_layout_with_fixed(
 const fn gauge_camera(gauge: ScaleGauge) -> Option<usize> {
     match gauge {
         ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => Some(camera),
+        ScaleGauge::FixedBaseline { camera } => Some(camera),
     }
 }
 

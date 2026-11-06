@@ -3,10 +3,7 @@
 
 use super::super::{PinholeCamera, RelativePose};
 use super::camera_kernel::{CameraKernel, CameraTracks, FixedPerspectiveCamera};
-use super::self_calibration::model::{
-    radial_intrinsic_jacobian_signed_depth, radial_linearization,
-    radial_linearization_signed_depth, radial_projection_signed_depth,
-};
+use super::self_calibration::model::radial_linearization;
 use super::{
     AngularObservation, MultiViewBundleAdjustmentError, MultiViewMeasurements, PixelObservation,
     self_calibration::RadialCamera,
@@ -15,27 +12,20 @@ use crate::kernel::projection::{Projection, angular_projection, pixel_projection
 #[cfg(all(feature = "parallel", feature = "faer"))]
 use rayon::prelude::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RadialDepthDomain {
-    Positive,
-    SignedNonzero,
-}
-
 /// Residual model and physical domain bound into a reusable workspace signature.
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ObservationModelIdentity {
     Angular,
     Pinhole,
     FixedPerspective,
     FixedPerspectiveIndexed,
-    RadialPositive,
-    RadialSigned,
+    Radial,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ObservationModel<'a> {
     kind: ObservationKind<'a>,
-    radial_depth: RadialDepthDomain,
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +65,6 @@ impl<'a> ObservationModel<'a> {
                     observations,
                     point_offsets,
                 },
-                radial_depth: RadialDepthDomain::Positive,
             },
             MultiViewMeasurements::Pixel {
                 observations,
@@ -87,7 +76,6 @@ impl<'a> ObservationModel<'a> {
                     point_offsets,
                     cameras,
                 },
-                radial_depth: RadialDepthDomain::Positive,
             },
             MultiViewMeasurements::FixedPerspective {
                 observations,
@@ -100,7 +88,6 @@ impl<'a> ObservationModel<'a> {
                     cameras,
                     observation_intrinsics: None,
                 },
-                radial_depth: RadialDepthDomain::Positive,
             },
             MultiViewMeasurements::FixedPerspectiveIndexed {
                 observations,
@@ -114,11 +101,11 @@ impl<'a> ObservationModel<'a> {
                     cameras,
                     observation_intrinsics: Some(observation_intrinsics),
                 },
-                radial_depth: RadialDepthDomain::Positive,
             },
         }
     }
 
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub const fn identity(self) -> ObservationModelIdentity {
         match self.kind {
             ObservationKind::Angular { .. } => ObservationModelIdentity::Angular,
@@ -133,13 +120,11 @@ impl<'a> ObservationModel<'a> {
                     ObservationModelIdentity::FixedPerspective
                 }
             }
-            ObservationKind::Radial(_) => match self.radial_depth {
-                RadialDepthDomain::Positive => ObservationModelIdentity::RadialPositive,
-                RadialDepthDomain::SignedNonzero => ObservationModelIdentity::RadialSigned,
-            },
+            ObservationKind::Radial(_) => ObservationModelIdentity::Radial,
         }
     }
 
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub const fn observation_intrinsics(self) -> Option<&'a [usize]> {
         match self.kind {
             ObservationKind::FixedPerspective {
@@ -178,22 +163,6 @@ impl<'a> ObservationModel<'a> {
                 point_offsets,
                 cameras,
             )),
-            radial_depth: RadialDepthDomain::Positive,
-        }
-    }
-
-    pub const fn radial_signed_depth(
-        observations: &'a [PixelObservation],
-        point_offsets: &'a [usize],
-        cameras: &'a [RadialCamera],
-    ) -> Self {
-        Self {
-            kind: ObservationKind::Radial(CameraTracks::per_camera(
-                observations,
-                point_offsets,
-                cameras,
-            )),
-            radial_depth: RadialDepthDomain::SignedNonzero,
         }
     }
 
@@ -210,24 +179,6 @@ impl<'a> ObservationModel<'a> {
                 intrinsic_groups,
                 camera_to_group,
             )),
-            radial_depth: RadialDepthDomain::Positive,
-        }
-    }
-
-    pub const fn radial_grouped_signed_depth(
-        observations: &'a [PixelObservation],
-        point_offsets: &'a [usize],
-        intrinsic_groups: &'a [RadialCamera],
-        camera_to_group: &'a [usize],
-    ) -> Self {
-        Self {
-            kind: ObservationKind::Radial(CameraTracks::grouped(
-                observations,
-                point_offsets,
-                intrinsic_groups,
-                camera_to_group,
-            )),
-            radial_depth: RadialDepthDomain::SignedNonzero,
         }
     }
 
@@ -241,11 +192,7 @@ impl<'a> ObservationModel<'a> {
         };
         let measurement = tracks.observations()[observation];
         let camera = tracks.intrinsic(tracks.intrinsic_group(measurement.camera))?;
-        if matches!(self.radial_depth, RadialDepthDomain::SignedNonzero) {
-            radial_linearization_signed_depth(camera, &measurement.point, &camera_point)
-        } else {
-            radial_linearization(camera, &measurement.point, &camera_point)
-        }
+        radial_linearization(camera, &measurement.point, &camera_point)
     }
 
     pub fn observation_count(self) -> usize {
@@ -269,6 +216,18 @@ impl<'a> ObservationModel<'a> {
             | ObservationKind::FixedPerspective { point_offsets, .. } => point_offsets,
             ObservationKind::Radial(tracks) => tracks.offsets(),
         }
+    }
+
+    /// [`scene_length`](crate::kernel::scene_length) of every observation at `poses` and `points`.
+    #[cfg(feature = "faer")]
+    pub fn scene_length(self, poses: &[RelativePose], points: &[[f64; 3]]) -> f64 {
+        let offsets = self.offsets();
+        crate::kernel::scene_length(points.iter().enumerate().flat_map(|(point_index, point)| {
+            (offsets[point_index]..offsets[point_index + 1]).map(move |observation| {
+                let camera_point = transform(&poses[self.camera(observation)], point);
+                camera_point.iter().map(|value| value * value).sum::<f64>()
+            })
+        }))
     }
 
     #[inline(always)]
@@ -304,15 +263,7 @@ impl<'a> ObservationModel<'a> {
             ObservationKind::FixedPerspective { observations, .. } => self
                 .fixed_perspective_camera(observation)?
                 .project(&observations[observation].point, camera_point),
-            ObservationKind::Radial(tracks) => {
-                if matches!(self.radial_depth, RadialDepthDomain::SignedNonzero) {
-                    let measurement = tracks.observations()[observation];
-                    let camera = tracks.intrinsic(tracks.intrinsic_group(measurement.camera))?;
-                    radial_projection_signed_depth(camera, &measurement.point, camera_point)
-                } else {
-                    tracks.project(observation, camera_point)
-                }
-            }
+            ObservationKind::Radial(tracks) => tracks.project(observation, camera_point),
         }
     }
 
@@ -347,6 +298,7 @@ impl<'a> ObservationModel<'a> {
     /// input validation. Centered radial observations outside the central
     /// orientation-preserving branch are counted instead of being hidden by a
     /// finite forward projection.
+    #[cfg(any(test, feature = "faer"))]
     pub fn noninvertible_measurement_count(self) -> usize {
         match self.kind {
             ObservationKind::Radial(tracks) => (0..tracks.observation_count())
@@ -397,13 +349,7 @@ impl<'a> ObservationModel<'a> {
                     .map(|value| value.abs())
                     .fold(0.0, f64::max);
                 let floor = 64.0 * f64::EPSILON * scale;
-                Some(
-                    if matches!(self.radial_depth, RadialDepthDomain::SignedNonzero) {
-                        camera_point[2].abs() > floor
-                    } else {
-                        camera_point[2] > floor
-                    },
-                )
+                Some(camera_point[2] > floor)
             }
         }
     }
@@ -450,15 +396,7 @@ impl<'a> ObservationModel<'a> {
         camera_point: &[f64; 3],
     ) -> Option<[[f64; 3]; 2]> {
         match self.kind {
-            ObservationKind::Radial(tracks) => {
-                if matches!(self.radial_depth, RadialDepthDomain::SignedNonzero) {
-                    let measurement = tracks.observations()[observation];
-                    let camera = tracks.intrinsic(tracks.intrinsic_group(measurement.camera))?;
-                    radial_intrinsic_jacobian_signed_depth(camera, camera_point)
-                } else {
-                    tracks.intrinsic_jacobian(observation, camera_point)
-                }
-            }
+            ObservationKind::Radial(tracks) => tracks.intrinsic_jacobian(observation, camera_point),
             ObservationKind::Angular { .. }
             | ObservationKind::Pixel { .. }
             | ObservationKind::FixedPerspective { .. } => None,
@@ -851,24 +789,6 @@ mod tests {
         assert_eq!(angular.positive_depth(0, &[0.0, -3.0, -4.0]), Some(false));
         assert_eq!(pixel.positive_depth(0, &[0.0, 0.0, 1.0]), Some(true));
         assert_eq!(pixel.positive_depth(0, &[0.0, 0.0, 0.0]), Some(false));
-    }
-
-    #[test]
-    fn signed_radial_depth_is_explicit_and_keeps_the_algebraic_projection() {
-        let observations = [PixelObservation::new(0, [17.0, -23.0])];
-        let offsets = [0, 1];
-        let cameras = [RadialCamera::new(730.0, 0.08, -0.025)];
-        let positive = ObservationModel::radial(&observations, &offsets, &cameras);
-        let signed = ObservationModel::radial_signed_depth(&observations, &offsets, &cameras);
-        let front = [0.71, -0.43, 2.4];
-        let behind = front.map(|value| -value);
-
-        assert!(positive.project(0, &behind).is_none());
-        let front_projection = signed.project(0, &front).unwrap();
-        let behind_projection = signed.project(0, &behind).unwrap();
-        assert_eq!(front_projection.residual, behind_projection.residual);
-        assert_eq!(signed.positive_depth(0, &behind), Some(true));
-        assert_eq!(signed.positive_depth(0, &[0.0; 3]), Some(false));
     }
 
     #[test]

@@ -1,0 +1,682 @@
+// SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Sparse-workspace construction for both kinds of solve.
+//!
+//! ```text
+//! topology + validated policy
+//!   |  per kind: checks, canonical fixed blocks, layout, observation model, signature
+//!   v
+//! cross-row offsets and group runs, block columns, nonzero count
+//!   |  per kind: execution estimates and Auto's selection
+//!   v
+//! policy applied  ->  pattern and symbolic factor, direct executor, retained operator,
+//!                     point-step caches, core, backend, decision receipt
+//! ```
+//!
+//! A calibrated topology is a self-calibrating one with no intrinsic group. The kinds still
+//! differ in their checks and layouts, in their execution estimates and Auto selection, in the
+//! point work their shards balance, and in their rank certificate: a direct calibrated workspace
+//! of at most 2048 coordinates keeps the dense spectrum, and a self-calibrating one reserves the
+//! certificate's values at construction.
+
+use super::pattern::{
+    analyze_reduced_pattern, point_cross_offsets, reduced_block_columns, reduced_nonzero_count,
+};
+use super::topology::{ReducedLayout, SelfCalibrationSignature, SparseProblemSignature};
+use super::{
+    CandidateLenses, DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION, DirectAssemblyState, PointCrossCache,
+    PoseCharts, SparseBackend, SparseScatter, SparseWorkspace, SparseWorkspaceCore, TopologyKind,
+    WorkspacePolicy, block_runs, dense_rank_diagnostic_len, reduced_pattern_size,
+    reserve_direct_numeric,
+};
+use crate::kernel::RelativePose;
+use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::self_calibration::RadialCamera;
+use crate::kernel::multi_view::sparse::api::{
+    DirectSchurAssembly, RetainedCrossPrecision, RetainedSchurMatvec, SparseBundleAdjustmentError,
+    SparseCameraSolver, SparseExecutionBackend, SparsePointBackSubstitution,
+};
+use crate::kernel::multi_view::sparse::direct_assembly::{
+    DirectSchurAssemblyWorkspace, auto_direct_assembly_threads, cap_to_pool_width,
+    estimated_direct_assembly_bytes,
+};
+use crate::kernel::multi_view::sparse::execution_policy::{
+    AutomaticExecutionPlan, ExecutionEstimates, estimated_direct_bytes,
+    estimated_point_cache_bytes, explicit_decision, finish_automatic_decision, select_calibrated,
+    select_self_calibrating,
+};
+use crate::kernel::multi_view::sparse::retained::{
+    GroupRuns, RetainedSchurWorkspace, automatic_recomputed_matvec,
+    estimated_calibrated_retained_bytes, estimated_self_calibrating_retained_bytes,
+};
+use crate::kernel::multi_view::{
+    CameraPoseVariables, FixedVariableBlocks, MultiViewBundleAdjustmentError, ScaleGauge,
+    validation,
+};
+
+impl SparseWorkspace {
+    /// Analyze the topology of `kind` under a validated policy and allocate its storage.
+    pub(super) fn build(
+        camera_count: usize,
+        gauge: ScaleGauge,
+        fixed: FixedVariableBlocks<'_>,
+        kind: TopologyKind<'_>,
+        policy: WorkspacePolicy,
+    ) -> Result<Self, SparseBundleAdjustmentError> {
+        // The lenses a self-calibrating model reads until a solve gives it the caller's.
+        let mut candidate_lenses = Vec::new();
+        let grouping = match kind {
+            TopologyKind::Calibrated { .. } => None,
+            TopologyKind::Grouped {
+                intrinsic_group_count,
+                camera_to_group,
+                ..
+            } => {
+                let signature = SelfCalibrationSignature::try_new(
+                    camera_count,
+                    intrinsic_group_count,
+                    camera_to_group,
+                    fixed,
+                )?;
+                candidate_lenses = vec![RadialCamera::new(1.0, 0.0, 0.0); intrinsic_group_count];
+                Some(signature)
+            }
+        };
+        let (model, camera_to_group, pose_variables, pose_masks) = match kind {
+            TopologyKind::Calibrated {
+                measurements,
+                pose_charts,
+            } => {
+                let (pose_variables, pose_masks) = match pose_charts {
+                    PoseCharts::Uniform(pose_variables) => (pose_variables, None),
+                    PoseCharts::Masks(masks) => (
+                        if masks.iter().all(|mask| !mask.rotation()) {
+                            CameraPoseVariables::TranslationOnly
+                        } else {
+                            CameraPoseVariables::RotationAndTranslation
+                        },
+                        Some(masks),
+                    ),
+                };
+                let model = ObservationModel::from(measurements);
+                (model, &[][..], pose_variables, pose_masks)
+            }
+            TopologyKind::Grouped {
+                camera_to_group,
+                measurements,
+                ..
+            } => (
+                ObservationModel::radial_grouped(
+                    measurements.observations(),
+                    measurements.point_offsets(),
+                    &candidate_lenses,
+                    camera_to_group,
+                ),
+                camera_to_group,
+                CameraPoseVariables::RotationAndTranslation,
+                None,
+            ),
+        };
+        let point_count = model.offsets().len().saturating_sub(1);
+        let intrinsic_group_count = candidate_lenses.len();
+        match grouping {
+            None => validation::topology_with_fixed_points(
+                camera_count,
+                point_count,
+                model,
+                gauge,
+                fixed.points,
+                pose_masks.is_none(),
+            )?,
+            Some(_) => validation::topology(camera_count, point_count, model, gauge)?,
+        }
+        validation::fixed_topology(
+            camera_count,
+            point_count,
+            intrinsic_group_count,
+            gauge,
+            fixed,
+        )?;
+        let fixed = if pose_masks.is_some() {
+            fixed.canonical_with_camera_zero()
+        } else {
+            fixed.canonical()
+        };
+        let layout = match (grouping.is_some(), pose_masks) {
+            (true, _) => {
+                ReducedLayout::try_radial(camera_count, intrinsic_group_count, gauge, fixed)?
+            }
+            (false, Some(masks)) => ReducedLayout::try_calibrated_with_pose_masks(
+                camera_count,
+                gauge,
+                masks,
+                fixed.camera_poses,
+            )?,
+            (false, None) => ReducedLayout::try_calibrated(
+                camera_count,
+                gauge,
+                pose_variables,
+                fixed.camera_poses,
+            )?,
+        };
+        let camera_dimensions = layout.camera_dimensions();
+        let intrinsic_dimensions = layout.intrinsic_dimensions();
+        let dimension = layout.dimension();
+        let cross_len = dimension
+            .checked_mul(3)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        let signature = SparseProblemSignature::try_new(
+            camera_count,
+            model.offsets(),
+            (0..model.observation_count()).map(|observation| model.camera(observation)),
+            gauge,
+            pose_variables,
+            fixed,
+        )?;
+        let signature = match pose_masks {
+            Some(masks) => signature.with_pose_masks(masks, fixed),
+            None => signature,
+        };
+        let signature = if grouping.is_none() {
+            signature
+                .with_model_identity(model.identity())
+                .with_observation_intrinsics(model.observation_intrinsics())
+        } else {
+            signature
+        };
+
+        // The cross rows serve the cached point steps, the retained operator, the direct
+        // executor and Auto's estimates.
+        let cross_rows_requested = policy.point_back_substitution
+            == SparsePointBackSubstitution::Cached
+            || policy.auto_memory_budget.is_some()
+            || policy.camera_solver == SparseCameraSolver::IterativeSchur;
+        let (point_cross_offsets, active_block_references) = if cross_rows_requested {
+            point_cross_offsets(
+                model,
+                point_count,
+                camera_dimensions,
+                intrinsic_dimensions,
+                fixed.points,
+            )?
+        } else {
+            (Vec::new(), 0)
+        };
+        let group_runs = if point_cross_offsets.is_empty() || grouping.is_none() {
+            GroupRuns::default()
+        } else {
+            GroupRuns::try_new(model, camera_to_group, intrinsic_dimensions, fixed.points)?
+        };
+        let point_cross_count = point_cross_offsets.last().copied().unwrap_or(0);
+        // A retained-only self-calibrating solve does not consume the explicit reduced graph.
+        // Defer its potentially quadratic-in-track-length construction until a direct fallback
+        // is actually requested.
+        let block_columns = (grouping.is_none()
+            || policy.auto_memory_budget.is_some()
+            || policy.camera_solver == SparseCameraSolver::DirectLlt
+            || policy.exact_camera_rank_diagnostics)
+            .then(|| {
+                reduced_block_columns(
+                    signature.point_pose_offsets(),
+                    signature.point_poses(),
+                    camera_to_group,
+                    camera_dimensions,
+                    intrinsic_dimensions,
+                    fixed.points,
+                )
+            });
+        let block_offsets = [layout.camera_offsets(), layout.intrinsic_offsets()].concat();
+        let block_dimensions = [camera_dimensions, intrinsic_dimensions].concat();
+        let base_block_edges = camera_to_group
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(camera, group)| {
+                camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0
+            })
+            .map(|(camera, group)| (camera_count + group, camera))
+            .collect::<Vec<_>>();
+        let reduced_nonzero_count = block_columns.as_ref().map_or(0, |block_columns| {
+            reduced_nonzero_count(block_columns, &block_dimensions)
+        });
+        // A calibrated direct assembly counts the unique point-pose incidence: a repeated
+        // observation adds no cross block, so it adds no work.
+        let direct_point_observations = match grouping {
+            None => signature.point_pose_offsets().last().copied().unwrap_or(0),
+            Some(_) => model.observation_count(),
+        };
+        let direct_assembly_plan = |direct_assembly, point_back_substitution, camera_solver| {
+            resolve_direct_assembly_plan(
+                direct_assembly,
+                point_back_substitution,
+                camera_solver,
+                &point_cross_offsets,
+                DirectAssemblyTopologySize {
+                    point_observations: direct_point_observations,
+                    active_block_references,
+                    block_count: block_dimensions.len(),
+                    base_edge_count: base_block_edges.len(),
+                    dimension,
+                },
+                grouping.is_none(),
+            )
+        };
+        let estimated_direct_assembly = direct_assembly_plan(
+            DirectSchurAssembly::Auto,
+            SparsePointBackSubstitution::Cached,
+            SparseCameraSolver::DirectLlt,
+        );
+        let execution_estimates = match &grouping {
+            None => {
+                let cached_point_bytes = estimated_point_cache_bytes(
+                    point_count,
+                    point_cross_count,
+                    true,
+                    Some(RetainedCrossPrecision::F64),
+                );
+                let cached_point_bytes_f32 = estimated_point_cache_bytes(
+                    point_count,
+                    point_cross_count,
+                    true,
+                    Some(RetainedCrossPrecision::F32),
+                );
+                let recomputed_point_bytes =
+                    estimated_point_cache_bytes(point_count, point_cross_count, false, None);
+                let retained = |point_cache_bytes, recomputed| {
+                    estimated_calibrated_retained_bytes(
+                        camera_count,
+                        point_count,
+                        dimension,
+                        model.observation_count(),
+                        point_cache_bytes,
+                        recomputed,
+                    )
+                };
+                ExecutionEstimates {
+                    direct: estimated_direct_bytes(
+                        reduced_nonzero_count,
+                        dimension,
+                        cached_point_bytes,
+                        estimated_direct_assembly.estimated_bytes,
+                        policy.exact_camera_rank_diagnostics
+                            && dimension <= DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION,
+                    ),
+                    cached_retained: retained(cached_point_bytes, false),
+                    cached_retained_f32: Some(retained(cached_point_bytes_f32, false)),
+                    recomputed_retained: Some(retained(recomputed_point_bytes, true)),
+                }
+            }
+            Some(_) => ExecutionEstimates {
+                direct: estimated_direct_bytes(
+                    reduced_nonzero_count,
+                    dimension,
+                    estimated_point_cache_bytes(
+                        point_count,
+                        point_cross_count,
+                        true && fixed.points.is_empty(),
+                        Some(RetainedCrossPrecision::F64),
+                    ),
+                    estimated_direct_assembly.estimated_bytes,
+                    false,
+                ),
+                cached_retained: estimated_self_calibrating_retained_bytes(
+                    block_dimensions.len(),
+                    base_block_edges.len(),
+                    point_count,
+                    point_cross_count,
+                    dimension,
+                    model.observation_count(),
+                    estimated_point_cache_bytes(
+                        point_count,
+                        point_cross_count,
+                        true,
+                        Some(RetainedCrossPrecision::F64),
+                    ),
+                ),
+                cached_retained_f32: None,
+                recomputed_retained: None,
+            },
+        };
+        let automatic_plan: Option<AutomaticExecutionPlan> = policy
+            .auto_memory_budget
+            .map(|budget| match grouping {
+                None => select_calibrated(
+                    budget,
+                    execution_estimates,
+                    model.observation_count(),
+                    dimension,
+                ),
+                Some(_) => select_self_calibrating(budget, execution_estimates),
+            })
+            .transpose()?;
+        // Auto estimates no recomputed operator for intrinsic groups, so it never selects one.
+        let recomputed_matvec = grouping.is_none().then(|| {
+            automatic_recomputed_matvec(camera_count, dimension, model.observation_count())
+        });
+        let policy = policy.select(
+            automatic_plan,
+            estimated_direct_bytes(reduced_nonzero_count, dimension, 0, 0, false),
+            recomputed_matvec,
+        )?;
+        let WorkspacePolicy {
+            point_back_substitution,
+            camera_solver,
+            retained_matvec,
+            retained_cross_precision,
+            iterative_maximum_iterations,
+            iterative_relative_tolerance,
+            iterative_direct_fallback,
+            exact_camera_rank_diagnostics,
+            direct_assembly,
+            ..
+        } = policy;
+        let recomputed_crosses = matches!(
+            retained_matvec,
+            RetainedSchurMatvec::Recomputed | RetainedSchurMatvec::RecomputedParallel { .. }
+        );
+        if grouping.is_some()
+            && camera_solver == SparseCameraSolver::IterativeSchur
+            && matches!(
+                retained_matvec,
+                RetainedSchurMatvec::RecomputedParallel { .. }
+            )
+        {
+            return Err(SparseBundleAdjustmentError::RecomputedSchurUnsupportedForSelfCalibration);
+        }
+
+        let direct_pattern_ready =
+            camera_solver == SparseCameraSolver::DirectLlt || exact_camera_rank_diagnostics;
+        let (mut cholesky, scatter) = if direct_pattern_ready {
+            let block_columns = block_columns
+                .as_ref()
+                .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
+            let (cholesky, scatter) = analyze_reduced_pattern(
+                dimension,
+                block_columns,
+                &block_offsets,
+                &block_dimensions,
+            )?;
+            (Some(cholesky), scatter)
+        } else {
+            (None, SparseScatter::empty())
+        };
+        let (reduced_dimension, reduced_value_count) = reduced_pattern_size(cholesky.as_ref());
+        let DirectAssemblyPlan {
+            threads: direct_assembly_threads,
+            unallocated_bytes: unallocated_worker_bytes,
+            ..
+        } = direct_assembly_plan(direct_assembly, point_back_substitution, camera_solver);
+        // Each kind's direct shards balance the point work of its estimate.
+        let direct_point_work = match grouping {
+            None => signature.point_pose_offsets(),
+            Some(_) => model.offsets(),
+        };
+        let direct_assembly_workspace = direct_assembly_threads
+            .map(|threads| {
+                DirectSchurAssemblyWorkspace::try_new(
+                    threads,
+                    direct_point_work,
+                    &point_cross_offsets,
+                    block_runs(&signature, &layout, &group_runs),
+                    &block_dimensions,
+                    &base_block_edges,
+                    reduced_dimension,
+                    reduced_value_count,
+                    &scatter,
+                )
+            })
+            .transpose()?;
+        let direct_point_hessians = if direct_assembly_workspace.is_some() {
+            vec![Default::default(); point_count]
+        } else {
+            Vec::new()
+        };
+        let reserve_values = camera_solver == SparseCameraSolver::DirectLlt
+            || (grouping.is_some() && exact_camera_rank_diagnostics);
+        let values = if reserve_values {
+            vec![0.0; reserve_direct_numeric(&mut cholesky)?]
+        } else {
+            Vec::new()
+        };
+        let retained = if camera_solver == SparseCameraSolver::IterativeSchur {
+            // Calibrated shards balance their observations, self-calibrating ones their rows.
+            let retained_point_work = match grouping {
+                None => model.offsets(),
+                Some(_) => &point_cross_offsets,
+            };
+            Some(RetainedSchurWorkspace::try_new(
+                layout.camera_offsets(),
+                camera_dimensions,
+                layout.intrinsic_offsets(),
+                intrinsic_dimensions,
+                camera_to_group,
+                point_count,
+                model.observation_count(),
+                retained_point_work,
+                retained_matvec,
+                iterative_maximum_iterations,
+                iterative_relative_tolerance,
+            )?)
+        } else {
+            None
+        };
+        let retained_parallel = retained
+            .as_ref()
+            .and_then(RetainedSchurWorkspace::parallel_threads)
+            .is_some();
+        // Point steps come from the cached rows, which a recomputing operator does not keep.
+        let point_back_substitution = if recomputed_crosses {
+            SparsePointBackSubstitution::Recompute
+        } else {
+            point_back_substitution
+        };
+        let point_step_cache_count =
+            if point_back_substitution == SparsePointBackSubstitution::Cached {
+                point_count
+            } else {
+                0
+            };
+        // Candidate points run in parallel, then sum in point order from this buffer, on the
+        // pool of the column-owned direct assembly or of a parallel retained operator.
+        let parallel_candidates = cfg!(feature = "parallel")
+            && (direct_assembly_workspace.is_some() || retained_parallel);
+        let candidate_point_metrics = if parallel_candidates {
+            vec![[0.0; 3]; point_count]
+        } else {
+            Vec::new()
+        };
+        let anchored_six_camera_layout =
+            intrinsic_dimensions.iter().all(|&dimension| dimension == 0)
+                && camera_dimensions.first() == Some(&0)
+                && camera_dimensions[1..]
+                    .iter()
+                    .all(|&camera_dimension| camera_dimension == 6);
+        // Joint pose/point/intrinsic systems can carry model-specific critical-motion
+        // ambiguities that need their native sparse gauge accounting rather than
+        // calibrated-camera spectral thresholds.
+        let dense_rank_diagnostic = if grouping.is_none()
+            && camera_solver == SparseCameraSolver::DirectLlt
+            && exact_camera_rank_diagnostics
+            && dimension <= DENSE_RANK_DIAGNOSTIC_MAX_DIMENSION
+        {
+            vec![0.0; dense_rank_diagnostic_len(dimension)]
+        } else {
+            Vec::new()
+        };
+        let placeholder_decision = explicit_decision(
+            if recomputed_crosses {
+                SparseExecutionBackend::RecomputedIterativeSchur
+            } else if camera_solver.uses_retained_schur() {
+                SparseExecutionBackend::CachedIterativeSchur
+            } else {
+                SparseExecutionBackend::DirectLlt
+            },
+            0,
+            0,
+            direct_assembly_threads,
+            retained
+                .as_ref()
+                .and_then(RetainedSchurWorkspace::parallel_threads),
+        );
+        let identity = RelativePose::new(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.0; 3],
+        );
+        let core = SparseWorkspaceCore {
+            execution_decision: placeholder_decision,
+            signature,
+            point_back_substitution,
+            layout,
+            anchored_six_camera_layout,
+            candidate_poses: vec![identity; camera_count],
+            candidate_points: vec![[0.0; 3]; point_count],
+            candidate_point_metrics,
+            cholesky,
+            reduced_nonzero_count,
+            values,
+            scatter,
+            exact_camera_rank_diagnostics,
+            iterative_direct_fallback,
+            initial_damping: camera_solver.default_initial_damping(),
+            dense_rank_diagnostic,
+            #[cfg(test)]
+            fail_next_direct_storage_for_test: false,
+            gradient: vec![0.0; dimension],
+            full_gradient: vec![0.0; dimension],
+            step: vec![0.0; dimension],
+            diagonal: vec![0.0; dimension],
+            cross: vec![0.0; cross_len],
+            active_parameters: vec![0; dimension],
+            parameter_marks: vec![false; dimension],
+            point_cache_valid: vec![false; point_step_cache_count],
+            point_inverse_gradients: vec![[0.0; 3]; point_step_cache_count],
+            point_damping_diagonals: vec![[0.0; 3]; point_step_cache_count],
+            point_cross_offsets,
+            group_runs,
+            point_inverse_cross_values: PointCrossCache::new(
+                point_cross_count,
+                retained_cross_precision,
+                !recomputed_crosses,
+            ),
+        };
+        let backend = match retained {
+            Some(retained) => SparseBackend::Retained(Box::new(retained)),
+            None => SparseBackend::Direct(DirectAssemblyState::new(
+                direct_assembly_workspace,
+                direct_point_hessians,
+            )),
+        };
+        // `install` may run a solve, and its factorizations, on any worker of the backend's pool,
+        // so every worker gets faer's packing buffer now rather than in a later solve.
+        #[cfg(all(feature = "parallel", feature = "unstable-internals"))]
+        if let Some(pool) = backend.thread_pool() {
+            pool.install(crate::numerics::sparse::warm_up_workers);
+        }
+        let mut workspace = Self {
+            core,
+            backend,
+            lenses: grouping.map(|signature| CandidateLenses {
+                signature,
+                candidates: candidate_lenses,
+            }),
+        };
+        workspace.core.execution_decision = match automatic_plan {
+            Some(plan) => finish_automatic_decision(
+                plan,
+                workspace.solver_specific_working_set_bytes(),
+                unallocated_worker_bytes,
+                workspace.direct_schur_parallel_threads(),
+                workspace.retained_schur_parallel_threads(),
+            ),
+            None => explicit_decision(
+                placeholder_decision.selected_backend(),
+                workspace.solver_specific_working_set_bytes(),
+                unallocated_worker_bytes,
+                workspace.direct_schur_parallel_threads(),
+                workspace.retained_schur_parallel_threads(),
+            ),
+        };
+        Ok(workspace)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DirectAssemblyTopologySize {
+    point_observations: usize,
+    active_block_references: usize,
+    block_count: usize,
+    base_edge_count: usize,
+    dimension: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DirectAssemblyPlan {
+    /// Column-owned workers to allocate, at most the pool width under `Auto`.
+    threads: Option<usize>,
+    /// Auxiliary bytes of the workers the topology admits, which the budget decisions read.
+    estimated_bytes: usize,
+    /// The part of `estimated_bytes` that a pool narrower than the topology leaves unallocated.
+    unallocated_bytes: usize,
+}
+
+/// The column-owned direct-assembly workers of `policy` and their scratch; none for a retained
+/// solver. A calibrated `Auto` assembly also needs cached point steps, as its executor serves
+/// them.
+fn resolve_direct_assembly_plan(
+    policy: DirectSchurAssembly,
+    point_back_substitution: SparsePointBackSubstitution,
+    camera_solver: SparseCameraSolver,
+    point_cross_offsets: &[usize],
+    topology: DirectAssemblyTopologySize,
+    calibrated: bool,
+) -> DirectAssemblyPlan {
+    const SERIAL: DirectAssemblyPlan = DirectAssemblyPlan {
+        threads: None,
+        estimated_bytes: 0,
+        unallocated_bytes: 0,
+    };
+    if camera_solver != SparseCameraSolver::DirectLlt {
+        return SERIAL;
+    }
+    let estimate = |threads| {
+        estimated_direct_assembly_bytes(
+            threads,
+            point_cross_offsets.len().saturating_sub(1),
+            topology.point_observations,
+            topology.active_block_references,
+            topology.block_count,
+            topology.base_edge_count,
+            topology.dimension,
+        )
+    };
+    match policy {
+        DirectSchurAssembly::Serial => SERIAL,
+        DirectSchurAssembly::Parallel { threads } => DirectAssemblyPlan {
+            threads: Some(threads),
+            estimated_bytes: estimate(threads),
+            unallocated_bytes: 0,
+        },
+        DirectSchurAssembly::Auto => {
+            if calibrated && point_back_substitution != SparsePointBackSubstitution::Cached {
+                return SERIAL;
+            }
+            let coupling_terms = point_cross_offsets
+                .windows(2)
+                .map(|range| {
+                    let dimension = range[1].saturating_sub(range[0]);
+                    dimension.saturating_mul(dimension.saturating_add(1)) / 2
+                })
+                .fold(0usize, usize::saturating_add);
+            let threads =
+                auto_direct_assembly_threads(coupling_terms, topology.point_observations, estimate);
+            let allocated = threads.map(cap_to_pool_width);
+            let estimated_bytes = threads.map_or(0, estimate);
+            DirectAssemblyPlan {
+                threads: allocated,
+                estimated_bytes,
+                unallocated_bytes: estimated_bytes.saturating_sub(allocated.map_or(0, estimate)),
+            }
+        }
+    }
+}

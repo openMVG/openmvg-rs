@@ -3,9 +3,8 @@
 
 //! Topology-specific sparse storage and symbolic analysis.
 
-mod calibrated;
+mod construction;
 mod pattern;
-mod self_calibration;
 #[cfg(test)]
 mod tests;
 mod topology;
@@ -17,14 +16,22 @@ use super::super::super::point_block::PackedPointBlock;
 use super::super::schur::PointCrossCacheMut;
 use super::super::self_calibration::RadialCamera;
 use super::api::{
-    RetainedCrossPrecision, SparseBundleAdjustmentError, SparseCameraSolver,
-    SparseExecutionBackend, SparseExecutionDecision, SparsePointBackSubstitution,
-    SparseWorkspaceMemoryBudget,
+    DirectSchurAssembly, IterativeSchurOptions, RetainedCrossPrecision, RetainedSchurMatvec,
+    SparseBundleAdjustmentError, SparseCameraSolver, SparseExecutionBackend,
+    SparseExecutionDecision, SparsePointBackSubstitution, SparseWorkspaceMemoryBudget,
+    SparseWorkspaceOptions,
 };
 use super::direct_assembly::DirectSchurAssemblyWorkspace;
-use super::execution_policy::direct_fits_budget;
-use super::retained::RetainedSchurWorkspace;
-use super::self_calibration_retained::SelfCalibrationRetainedWorkspace;
+use super::execution_policy::{AutomaticExecutionPlan, direct_fits_budget};
+use super::quirks::DriverQuirks;
+#[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
+use super::quirks::RetainedDirect;
+use super::retained::{BlockRuns, GroupRuns, RetainedSchurWorkspace};
+use crate::kernel::multi_view::model::ObservationModel;
+use crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements;
+use crate::kernel::multi_view::{
+    CameraPoseVariables, FixedVariableBlocks, MultiViewMeasurements, ScaleGauge,
+};
 use crate::numerics::sparse::SparseCholesky;
 
 pub(super) enum DirectAssemblyState {
@@ -56,6 +63,14 @@ impl DirectAssemblyState {
         }
     }
 
+    #[cfg(feature = "parallel")]
+    pub(super) fn thread_pool(&self) -> Option<&std::sync::Arc<rayon::ThreadPool>> {
+        match self {
+            Self::Serial => None,
+            Self::ColumnOwned { executor, .. } => Some(executor.thread_pool()),
+        }
+    }
+
     fn auxiliary_bytes(&self) -> usize {
         match self {
             Self::Serial => 0,
@@ -70,16 +85,36 @@ impl DirectAssemblyState {
     }
 }
 
-pub(super) enum CalibratedBackend {
+pub(super) enum SparseBackend {
+    /// Exact LLT of the materialized reduced system.
     Direct(DirectAssemblyState),
+    /// Retained Schur-PCG over the pose blocks and, for self-calibration, the intrinsic-group
+    /// blocks.
     Retained(Box<RetainedSchurWorkspace>),
 }
 
-impl CalibratedBackend {
+impl SparseBackend {
     const fn camera_solver(&self) -> SparseCameraSolver {
         match self {
             Self::Direct(_) => SparseCameraSolver::DirectLlt,
             Self::Retained(retained) => retained.camera_solver(),
+        }
+    }
+
+    /// Run `operation` on the backend's worker pool, or return `None` when it has none.
+    #[cfg(feature = "parallel")]
+    pub(super) fn install_parallel<R: Send>(
+        &self,
+        operation: impl FnOnce() -> R + Send,
+    ) -> Option<R> {
+        self.thread_pool().map(|pool| pool.install(operation))
+    }
+
+    #[cfg(feature = "parallel")]
+    fn thread_pool(&self) -> Option<&std::sync::Arc<rayon::ThreadPool>> {
+        match self {
+            Self::Direct(state) => state.thread_pool(),
+            Self::Retained(retained) => retained.thread_pool(),
         }
     }
 
@@ -92,31 +127,269 @@ impl CalibratedBackend {
     }
 }
 
-pub(super) enum SelfCalibrationBackend {
-    Direct(DirectAssemblyState),
-    Iterative(Box<SelfCalibrationRetainedWorkspace>),
+/// The backend controls of a sparse workspace, resolved from [`SparseWorkspaceOptions`]; Auto
+/// replaces most of them once it has selected a backend.
+#[derive(Clone, Copy)]
+struct WorkspacePolicy {
+    auto_memory_budget: Option<SparseWorkspaceMemoryBudget>,
+    point_back_substitution: SparsePointBackSubstitution,
+    camera_solver: SparseCameraSolver,
+    retained_matvec: RetainedSchurMatvec,
+    retained_cross_precision: RetainedCrossPrecision,
+    iterative_maximum_iterations: usize,
+    iterative_relative_tolerance: f64,
+    iterative_direct_fallback: bool,
+    exact_camera_rank_diagnostics: bool,
+    direct_assembly: DirectSchurAssembly,
 }
 
-impl SelfCalibrationBackend {
-    const fn camera_solver(&self) -> SparseCameraSolver {
-        match self {
-            Self::Direct(_) => SparseCameraSolver::DirectLlt,
-            Self::Iterative(_) => SparseCameraSolver::IterativeSchur,
+impl WorkspacePolicy {
+    /// The policy of `options`, or why it is invalid.
+    fn try_from_options(
+        options: SparseWorkspaceOptions,
+    ) -> Result<Self, SparseBundleAdjustmentError> {
+        let mut policy = Self {
+            auto_memory_budget: None,
+            point_back_substitution: SparsePointBackSubstitution::Cached,
+            camera_solver: SparseCameraSolver::DirectLlt,
+            retained_matvec: RetainedSchurMatvec::Fused,
+            retained_cross_precision: RetainedCrossPrecision::F64,
+            iterative_maximum_iterations: IterativeSchurOptions::DEFAULT_MAXIMUM_ITERATIONS,
+            iterative_relative_tolerance: IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE,
+            iterative_direct_fallback: true,
+            exact_camera_rank_diagnostics: true,
+            direct_assembly: DirectSchurAssembly::Serial,
+        };
+        match options {
+            SparseWorkspaceOptions::Auto {
+                memory_budget,
+                iterative_relative_tolerance_bits,
+            } => {
+                policy.auto_memory_budget = Some(memory_budget);
+                policy.iterative_relative_tolerance =
+                    f64::from_bits(iterative_relative_tolerance_bits);
+                policy.direct_assembly = DirectSchurAssembly::Auto;
+            }
+            SparseWorkspaceOptions::Direct {
+                point_back_substitution,
+            } => policy.point_back_substitution = point_back_substitution,
+            SparseWorkspaceOptions::DirectWithAssembly {
+                point_back_substitution,
+                assembly,
+            } => {
+                policy.point_back_substitution = point_back_substitution;
+                policy.direct_assembly = assembly;
+            }
+            SparseWorkspaceOptions::IterativeSchur(iterative) => {
+                policy.camera_solver = SparseCameraSolver::IterativeSchur;
+                policy.retained_matvec = iterative.matvec();
+                policy.retained_cross_precision = iterative.cross_precision();
+                policy.iterative_maximum_iterations = iterative.maximum_iterations();
+                policy.iterative_relative_tolerance = iterative.relative_tolerance();
+                policy.iterative_direct_fallback = iterative.direct_fallback();
+                policy.exact_camera_rank_diagnostics = iterative.exact_camera_rank_diagnostics();
+            }
+        }
+        if matches!(
+            policy.direct_assembly,
+            DirectSchurAssembly::Parallel { threads: 0 }
+        ) {
+            return Err(SparseBundleAdjustmentError::DirectSchurThreadsMustBePositive);
+        }
+        if matches!(policy.direct_assembly, DirectSchurAssembly::Parallel { .. })
+            && policy.point_back_substitution != SparsePointBackSubstitution::Cached
+        {
+            return Err(SparseBundleAdjustmentError::DirectSchurParallelRequiresCachedPoints);
+        }
+        let iterative = policy.camera_solver == SparseCameraSolver::IterativeSchur;
+        if iterative && policy.iterative_maximum_iterations == 0 {
+            return Err(SparseBundleAdjustmentError::IterativeSchurIterationsMustBePositive);
+        }
+        if iterative
+            && !(policy.iterative_relative_tolerance.is_finite()
+                && policy.iterative_relative_tolerance > 0.0
+                && policy.iterative_relative_tolerance < 1.0)
+        {
+            return Err(SparseBundleAdjustmentError::IterativeSchurToleranceInvalid);
+        }
+        Ok(policy)
+    }
+
+    /// The policy of the backend Auto selected in `plan`, if any.
+    ///
+    /// A retained backend keeps the exact rank certificate only when its `certificate_bytes` fit
+    /// beside it; a recomputed one runs `recomputed_matvec`, which only calibrated cameras have.
+    fn select(
+        mut self,
+        plan: Option<AutomaticExecutionPlan>,
+        certificate_bytes: usize,
+        recomputed_matvec: Option<RetainedSchurMatvec>,
+    ) -> Result<Self, SparseBundleAdjustmentError> {
+        let Some(plan) = plan else {
+            return Ok(self);
+        };
+        self.retained_cross_precision = plan.retained_cross_precision;
+        match plan.selected {
+            SparseExecutionBackend::DirectLlt => {
+                self.point_back_substitution = SparsePointBackSubstitution::Cached;
+                self.camera_solver = SparseCameraSolver::DirectLlt;
+                self.direct_assembly = DirectSchurAssembly::Auto;
+                self.retained_matvec = RetainedSchurMatvec::Fused;
+                self.exact_camera_rank_diagnostics = true;
+            }
+            SparseExecutionBackend::CachedIterativeSchur => {
+                self.point_back_substitution = SparsePointBackSubstitution::Cached;
+                self.camera_solver = SparseCameraSolver::IterativeSchur;
+                self.direct_assembly = DirectSchurAssembly::Serial;
+                self.retained_matvec = RetainedSchurMatvec::Auto;
+                // Speed selects the iterative steps; a commit gate still needs the rank
+                // certificate, so keep its one final factorization whenever it fits.
+                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits(certificate_bytes);
+            }
+            SparseExecutionBackend::RecomputedIterativeSchur => {
+                self.point_back_substitution = SparsePointBackSubstitution::Recompute;
+                self.camera_solver = SparseCameraSolver::IterativeSchur;
+                self.direct_assembly = DirectSchurAssembly::Serial;
+                self.retained_matvec = recomputed_matvec.ok_or(
+                    SparseBundleAdjustmentError::RecomputedSchurUnsupportedForSelfCalibration,
+                )?;
+                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits(certificate_bytes);
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// The topology a sparse workspace is built for: the cameras and the observation tracks, the
+/// gauge, the fixed blocks, and the pose charts of calibrated cameras or the intrinsic grouping
+/// of self-calibration.
+///
+/// All of it is part of the workspace: a solve with another topology is refused.
+#[derive(Clone, Copy)]
+pub struct SparseTopology<'a> {
+    camera_count: usize,
+    gauge: ScaleGauge,
+    fixed: FixedVariableBlocks<'a>,
+    kind: TopologyKind<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum TopologyKind<'a> {
+    Calibrated {
+        measurements: MultiViewMeasurements<'a>,
+        pose_charts: PoseCharts<'a>,
+    },
+    Grouped {
+        intrinsic_group_count: usize,
+        camera_to_group: &'a [usize],
+        measurements: SelfCalibratingMeasurements<'a>,
+    },
+}
+
+/// The pose blocks of calibrated cameras.
+#[derive(Clone, Copy)]
+enum PoseCharts<'a> {
+    /// Camera 0 fixed and one chart for every other camera.
+    #[cfg_attr(
+        not(any(test, feature = "unstable-internals")),
+        allow(dead_code, reason = "the native adjuster builds explicit masks")
+    )]
+    Uniform(CameraPoseVariables),
+    /// One exact rotation/center mask per camera.
+    Masks(&'a [crate::PoseVariables]),
+}
+
+impl<'a> SparseTopology<'a> {
+    /// Calibrated cameras observing `measurements`; camera 0 is fixed and every other camera
+    /// refines its rotation and translation.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub const fn calibrated(
+        camera_count: usize,
+        measurements: MultiViewMeasurements<'a>,
+        gauge: ScaleGauge,
+    ) -> Self {
+        Self::calibrated_with_pose_variables(
+            camera_count,
+            measurements,
+            gauge,
+            CameraPoseVariables::RotationAndTranslation,
+        )
+    }
+
+    /// Calibrated cameras observing `measurements`; camera 0 is fixed and every other camera
+    /// refines `pose_variables`.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub const fn calibrated_with_pose_variables(
+        camera_count: usize,
+        measurements: MultiViewMeasurements<'a>,
+        gauge: ScaleGauge,
+        pose_variables: CameraPoseVariables,
+    ) -> Self {
+        Self {
+            camera_count,
+            gauge,
+            fixed: FixedVariableBlocks::NONE,
+            kind: TopologyKind::Calibrated {
+                measurements,
+                pose_charts: PoseCharts::Uniform(pose_variables),
+            },
         }
     }
 
-    #[cfg(feature = "parallel")]
-    pub(super) fn install_parallel<R: Send>(
-        &self,
-        operation: impl FnOnce() -> R + Send,
-    ) -> Option<R> {
-        match self {
-            Self::Direct(DirectAssemblyState::ColumnOwned { executor, .. }) => {
-                Some(executor.install_parallel(operation))
-            }
-            Self::Iterative(retained) => retained.install_parallel(operation),
-            Self::Direct(DirectAssemblyState::Serial) => None,
+    /// Calibrated cameras observing `measurements`, with the exact rotation/center mask of each
+    /// camera in `pose_masks`.
+    ///
+    /// At least one camera and one point are required; track information and final rank decide
+    /// whether the requested coordinates are observable. Unlike the uniform charts, no camera is
+    /// fixed implicitly, and whole poses held by the fixed blocks are held whatever their mask. A
+    /// baseline chart requires a center-zero reference frame; its observability is still
+    /// assessed on the requested active coordinates. Cartesian projection-translation gauges are
+    /// rejected for rotation-only poses; their fixed-center chart preserves translation norm,
+    /// not components. Selected covariance queries reject these workspaces; they support only
+    /// the uniform charts.
+    pub const fn calibrated_with_pose_masks(
+        camera_count: usize,
+        measurements: MultiViewMeasurements<'a>,
+        gauge: ScaleGauge,
+        pose_masks: &'a [crate::PoseVariables],
+    ) -> Self {
+        Self {
+            camera_count,
+            gauge,
+            fixed: FixedVariableBlocks::NONE,
+            kind: TopologyKind::Calibrated {
+                measurements,
+                pose_charts: PoseCharts::Masks(pose_masks),
+            },
         }
+    }
+
+    /// Radial intrinsic groups refined with the poses and points of the cameras observing
+    /// `measurements`; camera 0 is fixed. Every group must be referenced by a camera.
+    pub const fn grouped(
+        camera_count: usize,
+        intrinsic_group_count: usize,
+        camera_to_group: &'a [usize],
+        measurements: SelfCalibratingMeasurements<'a>,
+        gauge: ScaleGauge,
+    ) -> Self {
+        Self {
+            camera_count,
+            gauge,
+            fixed: FixedVariableBlocks::NONE,
+            kind: TopologyKind::Grouped {
+                intrinsic_group_count,
+                camera_to_group,
+                measurements,
+            },
+        }
+    }
+
+    /// The same topology with the blocks `fixed` marks held exactly. A calibrated topology must
+    /// mark no intrinsic block.
+    pub const fn with_fixed_blocks(mut self, fixed: FixedVariableBlocks<'a>) -> Self {
+        self.fixed = fixed;
+        self
     }
 }
 
@@ -170,51 +443,14 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) point_inverse_gradients: Vec<[f64; 3]>,
     pub(super) point_damping_diagonals: Vec<[f64; 3]>,
     pub(super) point_cross_offsets: Vec<usize>,
-    pub(super) point_parameters: Vec<u32>,
+    /// The intrinsic-group runs of each point's cross rows; empty for calibrated cameras.
+    pub(super) group_runs: GroupRuns,
     pub(super) point_inverse_cross_values: PointCrossCache,
 }
 
 impl SparseWorkspaceCore {
-    #[cfg(feature = "unstable-internals")]
-    pub(super) const fn camera_count(&self) -> usize {
-        self.signature.camera_count()
-    }
-
-    #[cfg(feature = "unstable-internals")]
-    pub(super) const fn point_count(&self) -> usize {
-        self.signature.point_count()
-    }
-
     pub(super) const fn dimension(&self) -> usize {
         self.layout.dimension()
-    }
-
-    pub(super) fn observation_cameras(&self) -> &[u32] {
-        self.signature.observation_cameras()
-    }
-
-    pub(super) fn point_offsets(&self) -> &[usize] {
-        self.signature.point_offsets()
-    }
-
-    pub(super) fn fixed_points(&self) -> &[bool] {
-        self.signature.fixed_points()
-    }
-
-    pub(super) fn camera_offsets(&self) -> &[usize] {
-        self.layout.camera_offsets()
-    }
-
-    pub(super) fn camera_dimensions(&self) -> &[usize] {
-        self.layout.camera_dimensions()
-    }
-
-    pub(super) fn intrinsic_offsets(&self) -> &[usize] {
-        self.layout.intrinsic_offsets()
-    }
-
-    pub(super) fn intrinsic_dimensions(&self) -> &[usize] {
-        self.layout.intrinsic_dimensions()
     }
 
     pub(super) fn point_linearization_cache_bytes(&self) -> usize {
@@ -222,8 +458,18 @@ impl SparseWorkspaceCore {
             + self.point_inverse_gradients.capacity() * std::mem::size_of::<[f64; 3]>()
             + self.point_damping_diagonals.capacity() * std::mem::size_of::<[f64; 3]>()
             + self.point_cross_offsets.capacity() * std::mem::size_of::<usize>()
-            + self.point_parameters.capacity() * std::mem::size_of::<u32>()
+            + self.group_runs.capacity_bytes()
             + self.point_inverse_cross_values.capacity_bytes()
+    }
+
+    /// The block runs of every point's cross rows.
+    pub(super) fn block_runs(&self) -> BlockRuns<'_> {
+        block_runs(&self.signature, &self.layout, &self.group_runs)
+    }
+
+    /// Bytes of the per-point candidate metrics a parallel executor sums in point order.
+    pub(super) fn candidate_point_metric_bytes(&self) -> usize {
+        self.candidate_point_metrics.capacity() * std::mem::size_of::<[f64; 3]>()
     }
 
     pub(super) fn direct_numeric_bytes(&self) -> usize {
@@ -275,6 +521,22 @@ impl SparseWorkspaceCore {
     }
 }
 
+/// The block runs of the cross rows of the points of `signature` over `layout`.
+pub(super) fn block_runs<'a>(
+    signature: &'a SparseProblemSignature,
+    layout: &'a ReducedLayout,
+    group_runs: &'a GroupRuns,
+) -> BlockRuns<'a> {
+    group_runs.runs(
+        signature.point_pose_offsets(),
+        signature.point_poses(),
+        layout.camera_offsets(),
+        layout.camera_dimensions(),
+        layout.intrinsic_offsets(),
+        layout.intrinsic_dimensions(),
+    )
+}
+
 /// Dimension and entry count of `cholesky`'s pattern, zero without one.
 pub(super) fn reduced_pattern_size(cholesky: Option<&SparseCholesky>) -> (usize, usize) {
     cholesky.map_or((0, 0), |cholesky| {
@@ -297,12 +559,6 @@ pub(super) fn reserve_direct_numeric(
         return Err(SparseBundleAdjustmentError::NumericalWorkspaceAllocation);
     }
     Ok(cholesky.pattern().value_count())
-}
-
-/// Reusable calibrated sparse storage for one exact visibility graph and gauge.
-pub struct SparseBundleAdjustmentWorkspace {
-    pub(super) core: SparseWorkspaceCore,
-    pub(super) backend: CalibratedBackend,
 }
 
 pub(super) enum PointCrossCache {
@@ -332,14 +588,6 @@ impl PointCrossCache {
             Self::Recomputed { .. } => {
                 unreachable!("recomputed Schur does not retain transformed cross rows")
             }
-        }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::F64(values) => values.len(),
-            Self::F32(values) => values.len(),
-            Self::Recomputed { len } => *len,
         }
     }
 
@@ -396,25 +644,431 @@ impl PointCrossCache {
     }
 }
 
-/// Exact-topology sparse workspace for radial-camera self-calibration.
+/// Reusable sparse storage for one exact visibility graph, gauge and set of fixed-block masks,
+/// and for self-calibration one intrinsic grouping.
 ///
 /// The default camera solve is sparse direct LLT. Opt-in retained Schur-PCG
-/// stores the exact pose-to-intrinsic base edges and either retains or
-/// analytically recomputes point-elimination rows, so per-view and
-/// shared-intrinsic systems remain matrix-free without changing their model.
+/// applies the reduced system without forming it, from point-elimination rows
+/// it retains or recomputes; for self-calibration it also stores the exact
+/// pose-to-intrinsic edges, so shared-intrinsic systems stay matrix-free
+/// without changing their model.
 ///
 /// The workspace owns no caller state, but it is specific to the observation
-/// camera ordering, point offsets, gauge, intrinsic grouping, and fixed-block
-/// masks supplied at construction. Measurement coordinates, parameter values,
-/// and prior values may change between solves. Point/operator scratch is
-/// allocated eagerly. Exact LLT storage is eager for direct or exact-rank
-/// workspaces and otherwise lazy; call [`Self::try_reserve_direct_storage`]
-/// when the direct fallback must remain allocation-free.
-pub struct SparseSelfCalibrationWorkspace {
-    pub(super) sparse: SparseWorkspaceCore,
-    signature: SelfCalibrationSignature,
-    pub(super) backend: SelfCalibrationBackend,
-    pub(super) candidate_cameras: Vec<RadialCamera>,
+/// camera ordering, point offsets, gauge, fixed-block masks, and intrinsic
+/// grouping supplied at construction. Measurement coordinates, parameter
+/// values, and prior values may change between solves. Point/operator scratch
+/// is allocated eagerly. Exact LLT storage is eager for direct or exact-rank
+/// workspaces and otherwise lazy; call `try_reserve_direct_storage` when the
+/// direct fallback must remain allocation-free. A warm solve then allocates
+/// nothing itself; called from outside the workspace's worker pool, each of
+/// its parallel phases queues one job on that pool, whose job queue allocates
+/// a block every 63 jobs, outside this guarantee. Running the solve on the
+/// pool (`install`, under `unstable-internals`) queues one job per solve.
+pub struct SparseWorkspace {
+    pub(super) core: SparseWorkspaceCore,
+    pub(super) backend: SparseBackend,
+    /// The intrinsic grouping and candidate lenses of a self-calibrating workspace; `None` for
+    /// calibrated cameras, which is how the workspace knows its kind.
+    pub(super) lenses: Option<CandidateLenses>,
+}
+
+/// What a self-calibrating workspace adds: the intrinsic grouping its topology was built for,
+/// and the lens values a candidate step retracts to.
+pub(super) struct CandidateLenses {
+    pub(super) signature: SelfCalibrationSignature,
+    pub(super) candidates: Vec<RadialCamera>,
+}
+
+impl SparseWorkspace {
+    /// Analyze `topology` and allocate the storage `options` selects.
+    ///
+    /// Direct workspaces and retained ones with exact rank diagnostics build the reduced pattern
+    /// and its symbolic factorization here; retained-only workspaces defer them, with the direct
+    /// numerical storage, to the first exact fallback.
+    pub fn try_new(
+        topology: SparseTopology<'_>,
+        options: SparseWorkspaceOptions,
+    ) -> Result<Self, SparseBundleAdjustmentError> {
+        let SparseTopology {
+            camera_count,
+            gauge,
+            fixed,
+            kind,
+        } = topology;
+        if let TopologyKind::Calibrated {
+            pose_charts: PoseCharts::Masks(masks),
+            ..
+        } = kind
+            && !matches!(gauge, ScaleGauge::Free)
+            && masks.first().is_some_and(|mask| mask.translation())
+            && !fixed.camera_poses.first().copied().unwrap_or(false)
+        {
+            return Err(SparseBundleAdjustmentError::GaugeReferenceCenterIsFree);
+        }
+        let policy = WorkspacePolicy::try_from_options(options)?;
+        Self::build(camera_count, gauge, fixed, kind, policy)
+    }
+
+    /// Run `op` with this workspace on its worker pool, where the parallel phases of the solve it
+    /// runs execute in place: the call queues one job on the pool instead of one per phase.
+    /// Without a pool, `op` runs on the calling thread.
+    #[cfg(feature = "unstable-internals")]
+    pub fn install<R: Send>(&mut self, op: impl FnOnce(&mut Self) -> R + Send) -> R {
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = self.backend.thread_pool().cloned() {
+            return pool.install(|| op(self));
+        }
+        op(self)
+    }
+
+    /// Set the initial dimensionless LM damping; a solve rejects a value that is not finite and
+    /// positive.
+    #[cfg(feature = "unstable-internals")]
+    pub fn with_initial_damping(mut self, initial_damping: f64) -> Self {
+        self.core.initial_damping = initial_damping;
+        self
+    }
+
+    /// Configured initial dimensionless LM damping value.
+    #[cfg(feature = "unstable-internals")]
+    pub const fn initial_damping(&self) -> f64 {
+        self.core.initial_damping
+    }
+
+    #[cfg(test)]
+    pub(in crate::kernel::multi_view::sparse) fn take_retained_for_test(
+        &mut self,
+    ) -> Option<RetainedSchurWorkspace> {
+        let backend = std::mem::replace(
+            &mut self.backend,
+            SparseBackend::Direct(DirectAssemblyState::Serial),
+        );
+        match backend {
+            SparseBackend::Retained(retained) => Some(*retained),
+            backend => {
+                self.backend = backend;
+                None
+            }
+        }
+    }
+
+    /// Whether this workspace was built for these calibrated cameras, measurements, gauge and
+    /// fixed blocks.
+    pub(in crate::kernel::multi_view::sparse) fn matches_calibrated(
+        &self,
+        camera_count: usize,
+        measurements: MultiViewMeasurements<'_>,
+        gauge: ScaleGauge,
+        fixed: FixedVariableBlocks<'_>,
+    ) -> bool {
+        self.lenses.is_none()
+            && self.core.signature.matches(
+                camera_count,
+                measurements.point_offsets(),
+                (0..measurements.observation_count())
+                    .map(|observation| measurements.observation_camera(observation)),
+                gauge,
+                self.core.signature.pose_variables(),
+                fixed,
+            )
+            && self
+                .core
+                .signature
+                .model_identity_matches(ObservationModel::from(measurements).identity())
+            && self
+                .core
+                .signature
+                .observation_intrinsics_match(measurements.observation_intrinsics())
+            && fixed.intrinsics.is_empty()
+    }
+
+    /// Whether this workspace was built for these cameras, intrinsic grouping, measurements,
+    /// gauge and fixed blocks.
+    pub(in crate::kernel::multi_view::sparse) fn matches_self_calibrating(
+        &self,
+        camera_count: usize,
+        intrinsic_group_count: usize,
+        camera_to_group: &[usize],
+        measurements: SelfCalibratingMeasurements<'_>,
+        gauge: ScaleGauge,
+        fixed: FixedVariableBlocks<'_>,
+    ) -> bool {
+        let Some(lenses) = &self.lenses else {
+            return false;
+        };
+        self.core.signature.matches(
+            camera_count,
+            measurements.point_offsets(),
+            measurements
+                .observations()
+                .iter()
+                .map(|observation| observation.camera),
+            gauge,
+            CameraPoseVariables::RotationAndTranslation,
+            fixed,
+        ) && lenses
+            .signature
+            .matches(intrinsic_group_count, camera_to_group, fixed)
+    }
+
+    /// The numerical differences of this workspace's kind of solve.
+    pub(in crate::kernel::multi_view::sparse) const fn quirks(&self) -> DriverQuirks {
+        if self.lenses.is_some() {
+            DriverQuirks::SELF_CALIBRATING
+        } else {
+            DriverQuirks::CALIBRATED
+        }
+    }
+
+    /// Exact camera count accepted by this topology-specific workspace.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub const fn camera_count(&self) -> usize {
+        self.core.signature.camera_count()
+    }
+
+    /// Exact point count accepted by this topology-specific workspace.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub const fn point_count(&self) -> usize {
+        self.core.signature.point_count()
+    }
+
+    /// Total number of intrinsic groups, exactly fixed ones included; zero for calibrated
+    /// cameras.
+    #[cfg(feature = "unstable-internals")]
+    pub fn intrinsic_group_count(&self) -> usize {
+        self.lenses
+            .as_ref()
+            .map_or(0, |lenses| lenses.signature.intrinsic_group_count())
+    }
+
+    /// Dimension of the reduced system: the free pose coordinates and, for self-calibration, the
+    /// free intrinsic coordinates.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub const fn reduced_dimension(&self) -> usize {
+        self.core.layout.dimension()
+    }
+
+    /// Uniform Jacobian dispatch used by this workspace. Per-camera masks may
+    /// remove coordinates from this chart; the `camera_pose_masks` getter under
+    /// `unstable-internals` exposes the exact masks.
+    pub const fn camera_pose_variables(&self) -> CameraPoseVariables {
+        self.core.signature.pose_variables()
+    }
+
+    /// Exact rotation/center masks, including explicit quotient anchors.
+    #[cfg(any(feature = "unstable-internals", all(test, feature = "parallel")))]
+    pub fn camera_pose_masks(&self) -> &[crate::PoseVariables] {
+        self.core.signature.pose_masks()
+    }
+
+    /// Stored lower-triangular scalar entries in the reduced system.
+    pub fn reduced_nonzero_count(&self) -> usize {
+        self.core.reduced_nonzero_count
+    }
+
+    /// Bytes reserved for cached inverse point gradients, inverse cross rows,
+    /// damping diagonals, validity bits, point offsets and the parameter index
+    /// used by Schur back-substitution and LM gain evaluation.
+    pub fn point_linearization_cache_bytes(&self) -> usize {
+        self.core.point_linearization_cache_bytes()
+    }
+
+    /// Point back-substitution policy selected at construction.
+    #[cfg(feature = "unstable-internals")]
+    pub const fn point_back_substitution(&self) -> SparsePointBackSubstitution {
+        self.core.point_back_substitution
+    }
+
+    /// Camera-system solver selected at construction.
+    pub const fn camera_solver(&self) -> SparseCameraSolver {
+        self.backend.camera_solver()
+    }
+
+    /// Immutable construction-time backend and memory-planning receipt.
+    pub const fn execution_decision(
+        &self,
+    ) -> crate::kernel::multi_view::sparse::SparseExecutionDecision {
+        self.core.execution_decision
+    }
+
+    /// Resolved direct-Schur assembly worker count.
+    ///
+    /// `None` means no parallel assembly workers are active.
+    pub fn direct_schur_parallel_threads(&self) -> Option<usize> {
+        match &self.backend {
+            SparseBackend::Direct(assembly) => assembly.parallel_threads(),
+            SparseBackend::Retained(_) => None,
+        }
+    }
+
+    /// Additional bytes reserved for deterministic direct-Schur assembly.
+    ///
+    /// Cached transformed cross rows are reported separately by
+    /// [`Self::point_linearization_cache_bytes`]. Executor-internal storage is
+    /// not included.
+    pub fn direct_schur_assembly_bytes(&self) -> usize {
+        match &self.backend {
+            SparseBackend::Direct(assembly) => assembly.auxiliary_bytes(),
+            SparseBackend::Retained(_) => 0,
+        }
+    }
+
+    /// Requested retained Schur matvec policy, or `None` for direct LLT.
+    #[cfg(feature = "unstable-internals")]
+    pub fn retained_schur_matvec(&self) -> Option<RetainedSchurMatvec> {
+        match &self.backend {
+            SparseBackend::Direct(_) => None,
+            SparseBackend::Retained(retained) => Some(retained.matvec_policy()),
+        }
+    }
+
+    /// Storage precision of cached retained transformed cross rows.
+    ///
+    /// Returns `None` when no cross-row cache is allocated, including the
+    /// recomputed policy and direct point recomputation.
+    #[cfg(feature = "unstable-internals")]
+    pub fn retained_cross_precision(&self) -> Option<RetainedCrossPrecision> {
+        self.core.point_inverse_cross_values.precision()
+    }
+
+    /// Allocated bytes used only by cached retained `V^-1 W'` cross rows.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub fn retained_cross_row_bytes(&self) -> usize {
+        self.core.point_inverse_cross_values.capacity_bytes()
+    }
+
+    /// Whether transformed point/parameter cross rows are retained for Schur
+    /// operator use or point back-substitution.
+    #[cfg(any(test, feature = "unstable-internals"))]
+    pub fn retains_cross_rows(&self) -> bool {
+        self.core.point_inverse_cross_values.retains_rows()
+    }
+
+    /// Resolved retained-Schur worker count. `None` means the fused or the
+    /// serial recomputed operator is active, including when
+    /// [`RetainedSchurMatvec::Auto`] selects the fused one.
+    pub fn retained_schur_parallel_threads(&self) -> Option<usize> {
+        match &self.backend {
+            SparseBackend::Direct(_) => None,
+            SparseBackend::Retained(retained) => retained.parallel_threads(),
+        }
+    }
+
+    /// Configured finite PCG iteration guard, or `None` for a non-iterative
+    /// camera solver.
+    #[cfg(feature = "unstable-internals")]
+    pub fn iterative_schur_maximum_iterations(&self) -> Option<usize> {
+        match &self.backend {
+            SparseBackend::Direct(_) => None,
+            SparseBackend::Retained(retained) => Some(retained.iterative_maximum_iterations()),
+        }
+    }
+
+    /// Accepted true relative PCG residual, or `None` for a non-iterative
+    /// camera solver.
+    pub fn iterative_schur_relative_tolerance(&self) -> Option<f64> {
+        match &self.backend {
+            SparseBackend::Direct(_) => None,
+            SparseBackend::Retained(retained) => Some(retained.iterative_relative_tolerance()),
+        }
+    }
+
+    /// Whether the final reduced system receives an exact rank assessment.
+    #[cfg(feature = "unstable-internals")]
+    pub const fn exact_camera_rank_diagnostics(&self) -> bool {
+        self.core.exact_camera_rank_diagnostics
+    }
+
+    /// Additional explicit bytes reserved by the retained Schur accelerator.
+    /// Executor-internal allocations are not included.
+    pub fn retained_schur_bytes(&self) -> usize {
+        match &self.backend {
+            SparseBackend::Direct(_) => 0,
+            SparseBackend::Retained(retained) => retained.retained_bytes(),
+        }
+    }
+
+    /// Combined retained-operator auxiliary and point-linearization cache
+    /// bytes.
+    ///
+    /// This is the relevant retained working-set quantity when comparing the
+    /// matrix-free Schur path with direct numeric storage. It does not include
+    /// common pose/point candidate buffers or symbolic sparsity metadata.
+    pub fn retained_working_set_bytes(&self) -> usize {
+        self.retained_schur_bytes()
+            .saturating_add(self.point_linearization_cache_bytes())
+    }
+
+    /// Combined point cache, retained/direct-assembly auxiliary, and direct
+    /// numeric bytes currently reserved by the selected solver, with the
+    /// per-point candidate metrics a parallel executor sums in point order.
+    ///
+    /// Common pose/point candidate buffers and symbolic sparsity metadata are
+    /// excluded. Unlike [`Self::retained_working_set_bytes`], this quantity
+    /// grows if lazy LLT fallback or exact rank diagnostics allocate direct
+    /// numerical storage.
+    pub fn solver_specific_working_set_bytes(&self) -> usize {
+        self.retained_working_set_bytes()
+            .saturating_add(self.direct_schur_assembly_bytes())
+            .saturating_add(self.direct_numeric_bytes())
+            .saturating_add(self.core.candidate_point_metric_bytes())
+    }
+
+    /// Bytes currently reserved for explicit Schur values, LLT values, and
+    /// faer's numerical scratch buffer.
+    pub fn direct_numeric_bytes(&self) -> usize {
+        self.core.direct_numeric_bytes()
+    }
+
+    /// Bytes retained by the scalar reduced pattern and assembly scatter.
+    ///
+    /// Retained-only workspaces keep this near zero until exact fallback,
+    /// explicit reservation, or rank diagnostics require the direct system.
+    /// Faer's opaque symbolic-factor ordering is not included.
+    #[cfg(feature = "unstable-internals")]
+    pub fn direct_pattern_bytes(&self) -> usize {
+        self.core.direct_pattern_bytes()
+    }
+
+    /// Reserve exact-LLT and final-rank diagnostic storage before entering an
+    /// allocation-free solve region.
+    ///
+    /// This is only necessary for allocation-free fallback when iterative
+    /// options disable exact final rank diagnostics. The default exact-rank
+    /// policy allocates this storage at construction.
+    #[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
+    pub fn try_reserve_direct_storage(&mut self) -> Result<(), SparseBundleAdjustmentError> {
+        self.ensure_direct_storage()?;
+        let column_owned = matches!(self.quirks().retained_direct, RetainedDirect::ColumnOwned);
+        let Self { core, backend, .. } = self;
+        // Recomputed rows reach the direct system through the serial assembly, which needs no
+        // materializer.
+        if let SparseBackend::Retained(retained) = backend
+            && column_owned
+            && !retained.uses_recomputed_cross_rows()
+        {
+            retained.ensure_fallback_materializer(core)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::kernel::multi_view::sparse) fn ensure_direct_storage(
+        &mut self,
+    ) -> Result<(), SparseBundleAdjustmentError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.core.fail_next_direct_storage_for_test) {
+            return Err(SparseBundleAdjustmentError::NumericalWorkspaceAllocation);
+        }
+        if self.core.cholesky.is_none() {
+            self.core.check_lazy_direct_storage()?;
+            let Self { core, lenses, .. } = self;
+            let camera_to_group = lenses
+                .as_ref()
+                .map_or(&[][..], |lenses| lenses.signature.camera_to_group());
+            pattern::analyze_direct_pattern(core, camera_to_group)?;
+        }
+        self.core.ensure_numeric_storage()
+    }
 }
 
 /// Block-aware numeric scatter metadata for a scalar CSC pattern.

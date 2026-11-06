@@ -7,16 +7,18 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │                 Multi-view bundle adjustment kernel                  │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Input: poses (R, t) per camera with X_camera = R X + t, camera 0 fixed;
-//! points Xᵢ ∈ ℝ³; point-major tracks; one 2-D residual per observation
-//! (rad or px); loss; noise σ; scale gauge; optional fixed blocks and priors
+//! Input: poses (R, t) per camera with X_camera = R X + t; points Xᵢ ∈ ℝ³;
+//! point-major tracks; one 2-D residual per observation (rad or px); loss;
+//! noise σ; scale gauge; the held coordinates (camera 0 under the uniform
+//! charts, explicit per-camera masks otherwise); optional fixed blocks, priors
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 1: Check the input                                              │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Finite poses with R ∈ SO(3), identity anchor, 2 or more observations per
-//! free point, projectable points. Failure: a typed error before any update.
+//! Finite poses with R ∈ SO(3), an identity anchor under the uniform charts,
+//! 2 or more observations per free point under them, projectable points.
+//! Failure: a typed error before any update.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -37,8 +39,8 @@
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 4: Solve S δc = −ĝ                                              │
 //! └──────────────────────────────────────────────────────────────────────┘
-//! Dense: Cholesky of S. Sparse (faer): exact LLT with AMD ordering, or
-//! block-Jacobi PCG on S without forming it, with an optional LLT fallback.
+//! Exact sparse LLT with AMD ordering, or block-Jacobi PCG on S without
+//! forming it, with an optional LLT fallback.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -46,14 +48,16 @@
 //! └──────────────────────────────────────────────────────────────────────┘
 //! δpᵢ = −V̂ᵢ⁻¹ (gᵢ + Wᵢᵀ δc). Pose blocks are capped at norm 0.5;
 //! R ← exp(ω) R, t ← t + s δt (S² chart for a baseline camera), X ← X + s δp;
-//! s is the scene scale: RMS point norm, or the baseline norm if fixed.
+//! s is the scene scale: RMS point norm, or the baseline norm if fixed. A point
+//! whose step is unusable keeps its position.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
 //! │ Step 6: Accept or reject (Nielsen gain ratio)                        │
 //! └──────────────────────────────────────────────────────────────────────┘
 //! ρ = actual / predicted cost reduction. ρ > 0 accepts and lowers λ, else λ
-//! grows. Stops on gradient, step, relative cost, or the iteration budget.
+//! grows. Stops on gradient, step, relative cost, or the iteration budget;
+//! otherwise the next iteration starts again at Step 2.
 //!   │
 //!   ▼
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -74,8 +78,7 @@
 //! `FixedPerspective` and `FixedPerspectiveIndexed` (fixed Core pinhole or
 //! Brown-Conrady models, pixels). `ScaleGauge::Free` leaves one null direction
 //! in `S`, which the final check expects unless a fixed pose, a fixed point, or
-//! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S², and
-//! `FixedTranslationComponent` holds one translation component.
+//! a prior constrains scale; `FixedBaseline` puts one camera on SO(3) × S².
 //!
 //! The damping `λ` scales the pre-elimination diagonals of `U` and `Vᵢ`,
 //! floored per block at `64 ε` times the block maximum. The predicted reduction
@@ -86,6 +89,14 @@
 //! tests are scaled gradient ≤ `gradient·(1+cost)`, step norm ≤ `step`, and
 //! relative cost reduction ≤ `relative_cost` (1e-10, 1e-10, 1e-12 in
 //! `ConvergenceCriteria::DEFAULT`).
+//!
+//! The sparse path runs this loop once for calibrated and self-calibrating
+//! problems: a calibrated problem is a self-calibrating one with no intrinsic
+//! block. The numerical differences the two kinds keep are named in one place
+//! beside the driver, with the ones they keep elsewhere: each kind's layout,
+//! execution estimates and rank certificate, the point work its shards
+//! balance, and where it checks its fixed blocks. Its input checks run in one
+//! documented order.
 //!
 //! The retained solver applies `S x = U x − Σᵢ Wᵢ V̂ᵢ⁻¹ Wᵢᵀ x` point by point,
 //! from cached `V̂ᵢ⁻¹ Wᵢᵀ` rows (`f64` or `f32`) or rows recomputed per
@@ -121,8 +132,7 @@
 //! Translation-only problems, distorted cameras included, use this kernel with
 //! `CameraPoseVariables::TranslationOnly`, and `kernel::fixed_rotation` probes
 //! their observability before the solve. `self_calibration` adds
-//! focal length and radial coefficients as variables. The `dense` path
-//! (`unstable-internals`) is the auditable reference. The native adjuster uses
+//! focal length and radial coefficients as variables. The native adjuster uses
 //! the sparse path, where `LinearSolver::Auto` picks LLT when its memory
 //! estimate fits four fifths of the budget (1 GiB default), cached retained PCG
 //! first for 250 000 or more observations with D ≥ 768 when it fits, and
@@ -148,6 +158,8 @@ pub mod sparse;
 mod triangulation;
 mod validation;
 
+#[cfg(any(test, feature = "unstable-internals"))]
+pub use api::MultiViewBundleAdjustmentDiagnostics;
 pub use api::{
     AngularObservation, BundleAdjustmentBlock, CameraPoseVariables, MultiViewBundleAdjustmentError,
     MultiViewMeasurements, PixelObservation, ScaleGauge,
@@ -155,12 +167,10 @@ pub use api::{
 #[cfg(feature = "unstable-internals")]
 pub use api::{
     CalibratedBundleAdjustmentProblem, MultiViewBundleAdjustmentEvaluation,
-    MultiViewBundleAdjustmentReport, MultiViewObservationResidual, MultiViewTrackClassification,
-    MultiViewTrackDiagnostics, MultiViewTrackLifecycleEvaluation, MultiViewTrackLifecycleSummary,
+    MultiViewObservationResidual, MultiViewTrackClassification, MultiViewTrackDiagnostics,
+    MultiViewTrackLifecycleEvaluation, MultiViewTrackLifecycleSummary,
     MultiViewTriangulationReport,
 };
-#[cfg(any(test, feature = "unstable-internals"))]
-pub use api::{MultiViewBundleAdjustmentDiagnostics, TranslationComponent};
 #[cfg(any(test, feature = "unstable-internals"))]
 pub use factors::PosePrior;
 #[cfg(feature = "unstable-internals")]

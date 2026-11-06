@@ -1,81 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Dense reduced-camera Cholesky and spectral diagnostics (Householder tridiagonalization and
+//! Spectral diagnostics of the dense reduced camera system (Householder tridiagonalization and
 //! implicit QL, eigenvalues only).
 
 use super::DenseBundleAdjustmentWorkspace;
-
-pub(in crate::kernel::multi_view) fn solve_camera_step(
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    dimension: usize,
-) -> bool {
-    let matrix_len = dimension * dimension;
-    workspace.factor[..matrix_len].copy_from_slice(&workspace.hessian[..matrix_len]);
-    let scale = (0..dimension)
-        .map(|index| workspace.factor[index * dimension + index].abs())
-        .fold(0.0, f64::max);
-    let tolerance = 64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE);
-    for column in 0..dimension {
-        for row in column..dimension {
-            let (head, tail) = workspace.factor.split_at_mut(row * dimension);
-            let row_start = if row == column {
-                // The row being factored is also the pivot row: read it from `tail` below.
-                None
-            } else {
-                Some(&head[column * dimension..column * dimension + column])
-            };
-            let row_prefix = &tail[..column];
-            let dot = match row_start {
-                Some(pivot_prefix) => dot_product(row_prefix, pivot_prefix),
-                None => dot_product(row_prefix, row_prefix),
-            };
-            let value = tail[column] - dot;
-            if row == column {
-                if !(value.is_finite() && value > tolerance) {
-                    return false;
-                }
-                workspace.factor[row * dimension + column] = value.sqrt();
-            } else {
-                workspace.factor[row * dimension + column] =
-                    value / workspace.factor[column * dimension + column];
-            }
-        }
-    }
-    for row in 0..dimension {
-        let mut value = -workspace.gradient[row];
-        for column in 0..row {
-            value -= workspace.factor[row * dimension + column] * workspace.step[column];
-        }
-        workspace.step[row] = value / workspace.factor[row * dimension + row];
-    }
-    for row in (0..dimension).rev() {
-        let mut value = workspace.step[row];
-        for column in row + 1..dimension {
-            value -= workspace.factor[column * dimension + row] * workspace.step[column];
-        }
-        workspace.step[row] = value / workspace.factor[row * dimension + row];
-    }
-    workspace.step[..dimension]
-        .iter()
-        .all(|value| value.is_finite())
-}
-
-/// Dot product with four independent accumulators, so the loop vectorizes: a single running sum
-/// serializes every addition and keeps the compiler from using SIMD.
-#[inline]
-fn dot_product(left: &[f64], right: &[f64]) -> f64 {
-    let (left_blocks, left_tail) = left.as_chunks::<4>();
-    let (right_blocks, right_tail) = right.as_chunks::<4>();
-    let mut sums = [0.0f64; 4];
-    for (a, b) in left_blocks.iter().zip(right_blocks) {
-        for lane in 0..4 {
-            sums[lane] += a[lane] * b[lane];
-        }
-    }
-    let remainder: f64 = left_tail.iter().zip(right_tail).map(|(a, b)| a * b).sum();
-    (sums[0] + sums[1]) + (sums[2] + sums[3]) + remainder
-}
 
 pub(in crate::kernel::multi_view) fn spectral_diagnostics(
     workspace: &mut DenseBundleAdjustmentWorkspace,

@@ -9,3 +9,4 @@ mod dense_oracle;
 mod direct_assembly;
 pub(super) mod fixture;
 mod retained;
+mod scene_length;

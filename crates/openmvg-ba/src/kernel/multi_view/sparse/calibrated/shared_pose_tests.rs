@@ -6,7 +6,8 @@
 use super::*;
 use crate::PoseVariables;
 use crate::kernel::multi_view::PixelObservation;
-use crate::kernel::multi_view::sparse::api::RetainedCrossPrecision;
+use crate::kernel::multi_view::sparse::SparseTopology;
+use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, SparseCameraRankAssessment};
 use crate::kernel::multi_view::sparse::{
     IterativeSchurOptions, RetainedSchurMatvec, SparseWorkspaceOptions,
 };
@@ -316,16 +317,12 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
             ),
         ),
     ] {
-        let mut workspace =
-            SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                3,
-                measurements,
-                ScaleGauge::Free,
-                fixed,
-                &masks,
-                policy,
-            )
-            .expect("shared-pose topology");
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(3, measurements, ScaleGauge::Free, &masks)
+                .with_fixed_blocks(fixed),
+            policy,
+        )
+        .expect("shared-pose topology");
         assert_eq!(
             workspace.core.layout.dimension(),
             6,

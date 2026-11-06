@@ -1,243 +1,119 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lock-free point-major retained operator and worker reduction.
+//! The shards of the parallel retained operators.
+//!
+//! ```text
+//! points  | shard 0 | shard 1 | ... | shard k-1 |   topology-defined ranges, balanced by work
+//!              |         |               |
+//!          own scratch: blocks, edges, vectors, partial product, cross-row scratch
+//!              |         |               |
+//!          on the pool with `parallel`, in order without it
+//!              v         v               v
+//!          merged in shard order  ->  the same bits at every thread count and in every build
+//! ```
 
 use super::operator::*;
-#[cfg(feature = "parallel")]
 use super::recomputed::RecomputedMatvecWorkspace;
 use super::*;
 
-pub(super) struct PointMajorParallelWorkspace {
-    pub(super) threads: usize,
-    pub(super) dimension: usize,
-    pub(super) point_ranges: Vec<usize>,
-    pub(super) partial_outputs: Vec<f64>,
-    #[cfg(feature = "parallel")]
-    pub(super) assembly_scratch: Vec<RetainedAssemblyScratch>,
-    #[cfg(feature = "parallel")]
-    pub(super) pool: rayon::ThreadPool,
+/// Run `left` and `right`, in parallel on the current pool with the `parallel` feature.
+#[cfg(feature = "parallel")]
+use rayon::join;
+
+#[cfg(not(feature = "parallel"))]
+fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
+    (left(), right())
 }
 
-#[cfg(feature = "parallel")]
-pub(super) struct RetainedAssemblyScratch {
-    pub(super) camera_blocks: Vec<PackedCameraBlock>,
+/// One shard's scratch: its partial blocks, edges and vectors, its recomputed cross rows, and
+/// the point terms of its last assembly, all merged in shard order.
+pub(super) struct ShardScratch {
+    pub(super) blocks: Vec<PackedBlock>,
+    pub(super) edges: Vec<PoseIntrinsicEdge>,
     pub(super) gradient: Vec<f64>,
     pub(super) full_gradient: Vec<f64>,
     pub(super) diagonal: Vec<f64>,
     pub(super) recomputed: RecomputedMatvecWorkspace,
+    pub(super) assembly: Option<schur::Assembly>,
 }
 
-#[cfg(feature = "parallel")]
-impl RetainedAssemblyScratch {
-    pub(super) fn try_new(
-        camera_count: usize,
+impl ShardScratch {
+    fn try_new(
+        block_count: usize,
+        edge_topology: &[PoseIntrinsicEdge],
         dimension: usize,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         Ok(Self {
-            camera_blocks: vec![PackedCameraBlock::default(); camera_count],
+            blocks: vec![PackedBlock::default(); block_count],
+            edges: edge_topology.to_vec(),
             gradient: vec![0.0; dimension],
             full_gradient: vec![0.0; dimension],
             diagonal: vec![0.0; dimension],
             recomputed: RecomputedMatvecWorkspace::new(dimension)?,
+            assembly: None,
         })
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.camera_blocks.capacity() * std::mem::size_of::<PackedCameraBlock>()
+    fn retained_bytes(&self) -> usize {
+        self.blocks.capacity() * std::mem::size_of::<PackedBlock>()
+            + self.edges.capacity() * std::mem::size_of::<PoseIntrinsicEdge>()
             + (self.gradient.capacity() + self.full_gradient.capacity() + self.diagonal.capacity())
                 * std::mem::size_of::<f64>()
             + self.recomputed.retained_bytes()
     }
 }
 
-#[cfg(feature = "parallel")]
-#[derive(Clone, Copy)]
-pub(super) struct RetainedAssemblyContext<'a> {
-    pub(super) model: ObservationModel<'a>,
-    pub(super) poses: &'a [RelativePose],
-    pub(super) gauge: GaugeState,
-    pub(super) loss: Loss,
-    pub(super) noise: NoiseModel<'a>,
-    pub(super) damping: f64,
-    pub(super) dimension: usize,
-    pub(super) parameter_cameras: &'a [usize],
-    pub(super) camera_offsets: &'a [usize],
-    pub(super) camera_dimensions: &'a [usize],
-    pub(super) pose_masks: &'a [crate::PoseVariables],
-    pub(super) point_cross_offsets: &'a [usize],
-}
-
-#[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)]
-fn assemble_retained_partitions<const TRANSLATION_ONLY: bool>(
-    context: RetainedAssemblyContext<'_>,
-    point_ranges: &[usize],
-    scratch: &mut [RetainedAssemblyScratch],
-    points: &[[f64; 3]],
-    point_start: usize,
-    point_hessians: &mut [PackedPointBlock],
-    point_cache_valid: &mut [bool],
-    point_inverse_gradients: &mut [[f64; 3]],
-    point_damping_diagonals: &mut [[f64; 3]],
-    point_inverse_cross_values: PointCrossCacheMut<'_>,
-    cross_start: usize,
-) -> schur::Assembly {
-    if scratch.len() == 1 {
-        let worker = &mut scratch[0];
-        let mut hessian = RetainedBlockHessian {
-            camera_blocks: &mut worker.camera_blocks,
-            parameter_cameras: context.parameter_cameras,
-            camera_offsets: context.camera_offsets,
-            valid: true,
-        };
-        let point_cache = PointCacheBuffers {
-            point_steps: (!point_cache_valid.is_empty()).then_some(PointStepCacheBuffers {
-                valid: point_cache_valid,
-                inverse_gradients: point_inverse_gradients,
-                damping_diagonals: point_damping_diagonals,
-            }),
-            cross_offsets: context.point_cross_offsets,
-            inverse_cross_values: point_inverse_cross_values,
-            point_offset: point_start,
-            cross_offset: cross_start,
-            damped_hessians: Some(point_hessians),
-        };
-        return if TRANSLATION_ONLY {
-            schur::assemble_retained_range_translation_only(
-                context.model,
-                context.poses,
-                points,
-                point_start,
-                &[],
-                &[],
-                1.0,
-                context.gauge,
-                context.loss,
-                context.noise,
-                context.damping,
-                context.dimension,
-                &mut hessian,
-                &mut worker.gradient,
-                &mut worker.full_gradient,
-                &mut worker.diagonal,
-                &mut worker.recomputed.cross,
-                &mut worker.recomputed.active_parameters,
-                &mut worker.recomputed.parameter_marks,
-                VariableLayout::calibrated_translation_only(
-                    context.camera_offsets,
-                    context.camera_dimensions,
-                )
-                .with_pose_masks(context.pose_masks),
-                point_cache,
-            )
-        } else {
-            schur::assemble_retained_range(
-                context.model,
-                context.poses,
-                points,
-                point_start,
-                &[],
-                &[],
-                1.0,
-                context.gauge,
-                context.loss,
-                context.noise,
-                context.damping,
-                context.dimension,
-                &mut hessian,
-                &mut worker.gradient,
-                &mut worker.full_gradient,
-                &mut worker.diagonal,
-                &mut worker.recomputed.cross,
-                &mut worker.recomputed.active_parameters,
-                &mut worker.recomputed.parameter_marks,
-                VariableLayout::calibrated(context.camera_offsets, context.camera_dimensions)
-                    .with_pose_masks(context.pose_masks),
-                point_cache,
-            )
-        };
-    }
-
-    let middle = scratch.len() / 2;
-    let point_split = point_ranges[middle];
-    let local_point_split = point_split - point_start;
-    let cross_split = context.point_cross_offsets[point_split];
-    let local_cross_split = cross_split - cross_start;
-    let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
-    let (left_points, right_points) = points.split_at(local_point_split);
-    let (left_hessians, right_hessians) = point_hessians.split_at_mut(local_point_split);
-    let cache_split = if point_cache_valid.is_empty() {
-        0
-    } else {
-        local_point_split
-    };
-    let (left_valid, right_valid) = point_cache_valid.split_at_mut(cache_split);
-    let (left_gradients, right_gradients) = point_inverse_gradients.split_at_mut(cache_split);
-    let (left_diagonals, right_diagonals) = point_damping_diagonals.split_at_mut(cache_split);
-    let (left_crosses, right_crosses) = point_inverse_cross_values.split_at_mut(local_cross_split);
-    let (left, right) = rayon::join(
-        || {
-            assemble_retained_partitions::<TRANSLATION_ONLY>(
-                context,
-                &point_ranges[..=middle],
-                left_scratch,
-                left_points,
-                point_start,
-                left_hessians,
-                left_valid,
-                left_gradients,
-                left_diagonals,
-                left_crosses,
-                cross_start,
-            )
-        },
-        || {
-            assemble_retained_partitions::<TRANSLATION_ONLY>(
-                context,
-                &point_ranges[middle..],
-                right_scratch,
-                right_points,
-                point_split,
-                right_hessians,
-                right_valid,
-                right_gradients,
-                right_diagonals,
-                right_crosses,
-                cross_split,
-            )
-        },
+/// Bytes of one shard: its scratch and its partial product.
+pub(super) fn shard_bytes(block_count: usize, edge_count: usize, dimension: usize) -> usize {
+    let vector_bytes = dimension.saturating_mul(
+        7 * std::mem::size_of::<f64>() + std::mem::size_of::<usize>() + std::mem::size_of::<bool>(),
     );
-    merge_assemblies(left, right)
+    vector_bytes
+        .saturating_add(block_count.saturating_mul(std::mem::size_of::<PackedBlock>()))
+        .saturating_add(edge_count.saturating_mul(std::mem::size_of::<PoseIntrinsicEdge>()))
 }
 
-#[cfg(feature = "parallel")]
-fn merge_assemblies(mut left: schur::Assembly, right: schur::Assembly) -> schur::Assembly {
-    left.valid &= right.valid;
-    left.weak_point_count += right.weak_point_count;
-    left.minimum_point_rcond = left.minimum_point_rcond.min(right.minimum_point_rcond);
-    left.scaled_gradient_inf_norm = left
-        .scaled_gradient_inf_norm
-        .max(right.scaled_gradient_inf_norm);
-    left.point_model_reduction += right.point_model_reduction;
-    left.cost += right.cost;
-    left.squared_residual += right.squared_residual;
-    left
+/// The shards of a parallel retained operator: point ranges defined by the topology alone,
+/// each with its own scratch and partial product.
+pub(super) struct ShardWorkspace {
+    pub(super) threads: usize,
+    pub(super) dimension: usize,
+    pub(super) point_ranges: Vec<usize>,
+    pub(super) partial_outputs: Vec<f64>,
+    pub(super) scratch: Vec<ShardScratch>,
+    #[cfg(feature = "parallel")]
+    pub(super) pool: std::sync::Arc<rayon::ThreadPool>,
 }
 
-impl PointMajorParallelWorkspace {
+/// The state, policy and layout of one sharded assembly.
+#[derive(Clone, Copy)]
+struct ShardAssemblyContext<'a> {
+    problem: schur::BaProblemView<'a>,
+    policy: schur::LinearizationPolicy<'a>,
+    layout: schur::VariableLayout<'a>,
+    dimension: usize,
+    pose_edges: &'a [usize],
+    parameter_blocks: &'a [usize],
+    block_offsets: &'a [usize],
+    camera_count: usize,
+    point_cross_offsets: &'a [usize],
+}
+
+impl ShardWorkspace {
+    /// `logical_shards` ranges of `point_work`, the prefix-summed work of each point, on a pool
+    /// of `threads` workers.
     pub(super) fn try_new(
         threads: usize,
         logical_shards: usize,
-        _camera_count: usize,
+        block_count: usize,
+        edge_topology: &[PoseIntrinsicEdge],
         dimension: usize,
-        point_offsets: &[usize],
+        point_work: &[usize],
     ) -> Result<Self, SparseBundleAdjustmentError> {
-        #[cfg(feature = "parallel")]
-        let pool = try_build_retained_schur_pool(threads)?;
-        let point_ranges = balanced_contiguous_ranges(point_offsets, logical_shards);
-        let worker_count = point_ranges.len().saturating_sub(1);
-        let partial_len = worker_count
+        let point_ranges = balanced_contiguous_ranges(point_work, logical_shards);
+        let shard_count = point_ranges.len().saturating_sub(1);
+        let partial_len = shard_count
             .checked_mul(dimension)
             .ok_or(SparseBundleAdjustmentError::RetainedSchurIndexCapacityOverflow)?;
         Ok(Self {
@@ -245,358 +121,580 @@ impl PointMajorParallelWorkspace {
             dimension,
             point_ranges,
             partial_outputs: vec![0.0; partial_len],
-            #[cfg(feature = "parallel")]
-            assembly_scratch: (0..worker_count)
-                .map(|_| RetainedAssemblyScratch::try_new(_camera_count, dimension))
+            scratch: (0..shard_count)
+                .map(|_| ShardScratch::try_new(block_count, edge_topology, dimension))
                 .collect::<Result<_, _>>()?,
             #[cfg(feature = "parallel")]
-            pool,
+            pool: std::sync::Arc::new(try_build_retained_schur_pool(threads)?),
         })
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        let bytes = self.partial_outputs.capacity() * std::mem::size_of::<f64>()
-            + self.point_ranges.capacity() * std::mem::size_of::<usize>();
-        #[cfg(feature = "parallel")]
-        let bytes = bytes
+        self.partial_outputs.capacity() * std::mem::size_of::<f64>()
+            + self.point_ranges.capacity() * std::mem::size_of::<usize>()
             + self
-                .assembly_scratch
+                .scratch
                 .iter()
-                .map(RetainedAssemblyScratch::retained_bytes)
-                .sum::<usize>();
-        bytes
+                .map(ShardScratch::retained_bytes)
+                .sum::<usize>()
     }
 
-    #[cfg(feature = "parallel")]
-    pub(super) fn build_diagonal_point_coupling(
+    /// Run `shard` on every point range with its partial product and scratch.
+    fn for_each_shard(
         &mut self,
-        sparse: &SparseWorkspaceCore,
-        point_hessians: &[PackedPointBlock],
-        output: &mut [PackedCameraBlock],
-    ) -> bool {
-        let valid = self.pool.install(|| {
-            self.point_ranges
-                .par_windows(2)
-                .zip(self.assembly_scratch.par_iter_mut())
-                .map(|(range, scratch)| {
-                    for block in &mut scratch.camera_blocks {
-                        block.values.fill(0.0);
-                    }
-                    for (point, point_hessian) in point_hessians
-                        .iter()
-                        .enumerate()
-                        .take(range[1])
-                        .skip(range[0])
-                    {
-                        if sparse.point_cross_offsets[point]
-                            == sparse.point_cross_offsets[point + 1]
-                        {
-                            continue;
-                        }
-                        let mut cross_offset = sparse.point_cross_offsets[point];
-                        for observation in sparse.signature.point_pose_offsets()[point]
-                            ..sparse.signature.point_pose_offsets()[point + 1]
-                        {
-                            let camera = sparse.signature.point_poses()[observation] as usize;
-                            let dimension = sparse.layout.camera_dimensions()[camera];
-                            for row in 0..dimension {
-                                for column in 0..=row {
-                                    let left =
-                                        sparse.point_inverse_cross_values.get(cross_offset + row);
-                                    let right = sparse
-                                        .point_inverse_cross_values
-                                        .get(cross_offset + column);
-                                    let value = point_hessian.bilinear(&left, &right);
-                                    scratch.camera_blocks[camera].add(row, column, value);
-                                }
-                            }
-                            cross_offset += dimension;
-                        }
-                        if cross_offset != sparse.point_cross_offsets[point + 1] {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .all(|valid| valid)
-        });
-        if !valid {
-            return false;
-        }
-        for block in &mut *output {
-            block.values.fill(0.0);
-        }
-        for scratch in &self.assembly_scratch {
-            for (target, source) in output.iter_mut().zip(&scratch.camera_blocks) {
-                for (target, source) in target.values.iter_mut().zip(source.values) {
-                    *target += source;
-                }
-            }
-        }
-        output
-            .iter()
-            .all(|block| block.values.iter().all(|value| value.is_finite()))
-    }
-
-    #[cfg(feature = "parallel")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn assemble_retained(
-        &mut self,
-        model: ObservationModel<'_>,
-        poses: &[RelativePose],
-        points: &[[f64; 3]],
-        gauge: GaugeState,
-        loss: Loss,
-        noise: NoiseModel<'_>,
-        damping: f64,
-        parameter_cameras: &[usize],
-        camera_offsets: &[usize],
-        camera_dimensions: &[usize],
-        point_cross_offsets: &[usize],
-        camera_blocks: &mut [PackedCameraBlock],
-        point_hessians: &mut [PackedPointBlock],
-        gradient: &mut [f64],
-        full_gradient: &mut [f64],
-        diagonal: &mut [f64],
-        point_cache_valid: &mut [bool],
-        point_inverse_gradients: &mut [[f64; 3]],
-        point_damping_diagonals: &mut [[f64; 3]],
-        point_inverse_cross_values: PointCrossCacheMut<'_>,
-        pose_variables: CameraPoseVariables,
-        pose_masks: &[crate::PoseVariables],
-    ) -> schur::Assembly {
-        match pose_variables {
-            CameraPoseVariables::RotationAndTranslation => assemble_retained_with_workers::<false>(
-                &self.pool,
-                &self.point_ranges,
-                &mut self.assembly_scratch,
-                self.dimension,
-                model,
-                poses,
-                points,
-                gauge,
-                loss,
-                noise,
-                damping,
-                parameter_cameras,
-                camera_offsets,
-                camera_dimensions,
-                point_cross_offsets,
-                camera_blocks,
-                point_hessians,
-                gradient,
-                full_gradient,
-                diagonal,
-                point_cache_valid,
-                point_inverse_gradients,
-                point_damping_diagonals,
-                point_inverse_cross_values,
-                pose_masks,
-            ),
-            CameraPoseVariables::TranslationOnly => assemble_retained_with_workers::<true>(
-                &self.pool,
-                &self.point_ranges,
-                &mut self.assembly_scratch,
-                self.dimension,
-                model,
-                poses,
-                points,
-                gauge,
-                loss,
-                noise,
-                damping,
-                parameter_cameras,
-                camera_offsets,
-                camera_dimensions,
-                point_cross_offsets,
-                camera_blocks,
-                point_hessians,
-                gradient,
-                full_gradient,
-                diagonal,
-                point_cache_valid,
-                point_inverse_gradients,
-                point_damping_diagonals,
-                point_inverse_cross_values,
-                pose_masks,
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply(
-        &mut self,
-        _model: ObservationModel<'_>,
-        sparse: &SparseWorkspaceCore,
-        camera_blocks: Option<&[PackedCameraBlock]>,
-        point_hessians: &[PackedPointBlock],
-        input: &[f64],
-        output: &mut [f64],
-        coupling_scale: f64,
+        shard: impl Fn(std::ops::Range<usize>, &mut [f64], &mut ShardScratch) + Sync + Send,
     ) {
         let dimension = self.dimension;
         #[cfg(feature = "parallel")]
         self.pool.install(|| {
             self.point_ranges
                 .par_windows(2)
-                .zip(self.partial_outputs.par_chunks_mut(dimension))
-                .for_each(|(range, partial)| {
-                    let point_start = range[0];
-                    let point_end = range[1];
-                    partial.fill(0.0);
-                    accumulate_point_coupling_range::<true>(
-                        sparse,
-                        point_hessians,
-                        input,
-                        partial,
-                        point_start,
-                        point_end,
-                        1.0,
-                    );
+                .zip(self.partial_outputs.par_chunks_mut(dimension.max(1)))
+                .zip(self.scratch.par_iter_mut())
+                .for_each(|((range, partial), scratch)| {
+                    shard(range[0]..range[1], partial, scratch)
                 });
         });
         #[cfg(not(feature = "parallel"))]
-        std::thread::scope(|scope| {
-            for (range, partial) in self
-                .point_ranges
-                .windows(2)
-                .zip(self.partial_outputs.chunks_mut(dimension))
-            {
-                let point_start = range[0];
-                let point_end = range[1];
-                scope.spawn(move || {
-                    partial.fill(0.0);
-                    accumulate_point_coupling_range::<true>(
-                        sparse,
-                        point_hessians,
-                        input,
-                        partial,
-                        point_start,
-                        point_end,
-                        1.0,
-                    );
-                });
+        self.point_ranges
+            .windows(2)
+            .zip(self.partial_outputs.chunks_mut(dimension.max(1)))
+            .zip(self.scratch.iter_mut())
+            .for_each(|((range, partial), scratch)| shard(range[0]..range[1], partial, scratch));
+    }
+
+    /// `output = blocks input - (point coupling) input` from the cached cross rows, each shard
+    /// summing its points into its partial product.
+    pub(super) fn apply(
+        &mut self,
+        sparse: &SparseWorkspaceCore,
+        blocks: ReducedBlocks<'_>,
+        point_hessians: &[PackedPointBlock],
+        input: &[f64],
+        output: &mut [f64],
+    ) {
+        self.for_each_shard(|range, partial, _| {
+            partial.fill(0.0);
+            accumulate_point_coupling_range::<true>(
+                sparse,
+                point_hessians,
+                input,
+                partial,
+                range.start,
+                range.end,
+                1.0,
+            );
+        });
+        reduce_point_major_outputs(
+            Some(blocks),
+            &self.partial_outputs,
+            self.dimension,
+            input,
+            output,
+            -1.0,
+        );
+    }
+
+    /// [`Self::apply`] with the cross rows recomputed at `context`; `NaN` in a shard whose point
+    /// does not project.
+    pub(super) fn apply_recomputed(
+        &mut self,
+        context: RecomputedSchurContext<'_>,
+        sparse: &SparseWorkspaceCore,
+        blocks: ReducedBlocks<'_>,
+        point_inverses: &[PackedPointBlock],
+        input: &[f64],
+        output: &mut [f64],
+    ) {
+        self.for_each_shard(|range, partial, scratch| {
+            partial.fill(0.0);
+            if !scratch.recomputed.apply_point_range(
+                context,
+                sparse,
+                point_inverses,
+                input,
+                partial,
+                range.start,
+                range.end,
+                1.0,
+            ) {
+                partial.fill(f64::NAN);
             }
         });
-
-        output.fill(0.0);
         reduce_point_major_outputs(
-            sparse,
-            camera_blocks,
+            Some(blocks),
             &self.partial_outputs,
-            dimension,
+            self.dimension,
             input,
-            0,
-            sparse.signature.camera_count(),
-            0,
             output,
-            coupling_scale,
+            -1.0,
         );
+    }
+
+    /// The point coupling within every block, from the cached rows `crosses` or, with
+    /// `context`, the recomputed ones, each shard into its own blocks; false when a point fails
+    /// or a value is not finite.
+    pub(super) fn build_diagonal_coupling<C: PointCrossStorage + ?Sized>(
+        &mut self,
+        sparse: &SparseWorkspaceCore,
+        point_hessians: &[PackedPointBlock],
+        rows: ShardRows<'_, C>,
+        output: &mut [PackedBlock],
+    ) -> bool {
+        self.for_each_shard(|range, _, scratch| {
+            for block in &mut scratch.blocks {
+                block.values.fill(0.0);
+            }
+            let valid = match rows {
+                ShardRows::Cached(crosses) => accumulate_diagonal_coupling_range(
+                    sparse,
+                    point_hessians,
+                    crosses,
+                    &mut scratch.blocks,
+                    range.start,
+                    range.end,
+                ),
+                ShardRows::Recomputed(context) => scratch.recomputed.accumulate_diagonal_range(
+                    *context,
+                    sparse,
+                    point_hessians,
+                    &mut scratch.blocks,
+                    range.start,
+                    range.end,
+                ),
+            };
+            if !valid && let Some(block) = scratch.blocks.first_mut() {
+                block.values[0] = f64::NAN;
+            }
+        });
+        if !self
+            .scratch
+            .iter()
+            .all(|scratch| blocks_are_finite(&scratch.blocks))
+        {
+            return false;
+        }
+        for block in &mut *output {
+            block.values.fill(0.0);
+        }
+        for scratch in &self.scratch {
+            for (target, source) in output.iter_mut().zip(&scratch.blocks) {
+                for (target, source) in target.values.iter_mut().zip(source.values) {
+                    *target += source;
+                }
+            }
+        }
+        blocks_are_finite(output)
+    }
+
+    /// Assemble the retained blocks, edges, vectors and point rows of `problem` on the shards,
+    /// then the camera priors, damping and checks of the merged system.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assemble(
+        &mut self,
+        problem: schur::BaProblemView<'_>,
+        policy: schur::LinearizationPolicy<'_>,
+        hessian: RetainedHessian<'_>,
+        sparse: &mut SparseWorkspaceCore,
+        point_hessians: &mut [PackedPointBlock],
+    ) -> schur::Assembly {
+        let SparseWorkspaceCore {
+            signature,
+            layout: reduced_layout,
+            gradient,
+            full_gradient,
+            diagonal,
+            point_cache_valid,
+            point_inverse_gradients,
+            point_damping_diagonals,
+            point_cross_offsets,
+            point_inverse_cross_values,
+            ..
+        } = sparse;
+        let layout = reduced_layout.variable_layout(signature);
+        let RetainedHessian {
+            blocks,
+            edges,
+            pose_edges,
+            parameter_blocks,
+            block_offsets,
+            camera_count,
+            ..
+        } = hessian;
+        let context = ShardAssemblyContext {
+            problem,
+            policy,
+            layout,
+            dimension: reduced_layout.dimension(),
+            pose_edges,
+            parameter_blocks,
+            block_offsets,
+            camera_count,
+            point_cross_offsets,
+        };
+        let point_steps = (!point_cache_valid.is_empty()).then_some(schur::PointStepCacheBuffers {
+            valid: point_cache_valid,
+            inverse_gradients: point_inverse_gradients,
+            damping_diagonals: point_damping_diagonals,
+        });
+        let point_count = problem.points.len();
+        if point_hessians.len() != point_count
+            || point_cross_offsets.len() != point_count + 1
+            || self.point_ranges.last().copied() != Some(point_count)
+        {
+            return schur::Assembly::invalid();
+        }
+        let point_ranges = &self.point_ranges;
+        let scratch = &mut self.scratch;
+        let assemble = || {
+            assemble_shards(
+                context,
+                point_ranges,
+                scratch,
+                problem.points,
+                0,
+                point_steps,
+                point_inverse_cross_values.as_mut(),
+                0,
+                point_hessians,
+            );
+        };
+        #[cfg(feature = "parallel")]
+        self.pool.install(assemble);
+        #[cfg(not(feature = "parallel"))]
+        assemble();
+
+        for block in &mut *blocks {
+            block.values.fill(0.0);
+        }
+        for edge in &mut *edges {
+            edge.values.fill(0.0);
+        }
+        gradient.fill(0.0);
+        full_gradient.fill(0.0);
+        diagonal.fill(0.0);
+        // Every partial sum merges in shard order, so the result does not depend on the pool.
+        let mut assembly = schur::Assembly::empty();
+        for scratch in &mut self.scratch {
+            match scratch.assembly.take() {
+                Some(shard) => assembly.merge(shard),
+                None => return schur::Assembly::invalid(),
+            }
+            for (target, source) in blocks.iter_mut().zip(&scratch.blocks) {
+                for (target, source) in target.values.iter_mut().zip(source.values) {
+                    *target += source;
+                }
+            }
+            for (target, source) in edges.iter_mut().zip(&scratch.edges) {
+                for (target, source) in target.values.iter_mut().zip(source.values) {
+                    *target += source;
+                }
+            }
+            for (target, source) in gradient.iter_mut().zip(&scratch.gradient) {
+                *target += source;
+            }
+            for (target, source) in full_gradient.iter_mut().zip(&scratch.full_gradient) {
+                *target += source;
+            }
+            for (target, source) in diagonal.iter_mut().zip(&scratch.diagonal) {
+                *target += source;
+            }
+        }
+        let mut hessian = RetainedHessian {
+            blocks,
+            edges,
+            pose_edges,
+            parameter_blocks,
+            block_offsets,
+            camera_count,
+            valid: true,
+        };
+        let accumulate_camera_priors = match layout.pose_variables {
+            CameraPoseVariables::RotationAndTranslation => schur::accumulate_camera_priors,
+            CameraPoseVariables::TranslationOnly => {
+                schur::accumulate_camera_priors_translation_only
+            }
+        };
+        accumulate_camera_priors(
+            problem.model,
+            problem.poses,
+            policy.gauge,
+            layout,
+            problem.priors,
+            policy.prior_sqrt_scale,
+            &mut hessian,
+            gradient,
+            full_gradient,
+            diagonal,
+            &mut assembly,
+        );
+        schur::finalize_assembly(
+            &mut hessian,
+            gradient,
+            full_gradient,
+            diagonal,
+            policy.damping,
+            reduced_layout.dimension(),
+            layout,
+            assembly,
+        )
+    }
+
+    /// Evaluate every candidate point on the shards, each with its own point-step scratch;
+    /// false when a point fails.
+    #[cfg(feature = "parallel")]
+    pub(super) fn evaluate_recomputed_candidates(
+        &mut self,
+        inputs: &CandidateInputs<'_>,
+        steps: RecomputedSteps<'_>,
+        candidate_poses: &[RelativePose],
+        candidate_points: &mut [[f64; 3]],
+        point_metrics: &mut [[f64; 3]],
+    ) -> bool {
+        let Self {
+            point_ranges,
+            scratch,
+            pool,
+            ..
+        } = self;
+        pool.install(|| {
+            evaluate_candidate_shards(
+                inputs,
+                steps,
+                candidate_poses,
+                point_ranges,
+                scratch,
+                candidate_points,
+                point_metrics,
+                0,
+            )
+        })
+    }
+}
+
+/// Where a shard reads its cross rows: the cached ones, or recomputed at a state.
+pub(super) enum ShardRows<'a, C: ?Sized> {
+    Cached(&'a C),
+    Recomputed(&'a RecomputedSchurContext<'a>),
+}
+
+impl<C: ?Sized> Clone for ShardRows<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: ?Sized> Copy for ShardRows<'_, C> {}
+
+/// Assemble each shard's points into its own scratch, splitting the point slices between the
+/// two halves of the shards.
+#[allow(clippy::too_many_arguments)]
+fn assemble_shards(
+    context: ShardAssemblyContext<'_>,
+    shard_ranges: &[usize],
+    scratch: &mut [ShardScratch],
+    points: &[[f64; 3]],
+    point_start: usize,
+    point_steps: Option<schur::PointStepCacheBuffers<'_>>,
+    inverse_crosses: PointCrossCacheMut<'_>,
+    cross_start: usize,
+    point_hessians: &mut [PackedPointBlock],
+) {
+    if let [shard] = scratch {
+        let ShardScratch {
+            blocks,
+            edges,
+            gradient,
+            full_gradient,
+            diagonal,
+            recomputed,
+            assembly,
+        } = shard;
+        let mut hessian = RetainedHessian {
+            blocks,
+            edges,
+            pose_edges: context.pose_edges,
+            parameter_blocks: context.parameter_blocks,
+            block_offsets: context.block_offsets,
+            camera_count: context.camera_count,
+            valid: true,
+        };
+        let point_cache = schur::PointCacheBuffers {
+            point_steps,
+            cross_offsets: context.point_cross_offsets,
+            inverse_cross_values: inverse_crosses,
+            point_offset: point_start,
+            cross_offset: cross_start,
+            damped_hessians: Some(point_hessians),
+        };
+        let assemble_range = match context.layout.pose_variables {
+            CameraPoseVariables::RotationAndTranslation => schur::assemble_retained_range,
+            CameraPoseVariables::TranslationOnly => schur::assemble_retained_range_translation_only,
+        };
+        let mut result = assemble_range(
+            context.problem.model,
+            context.problem.poses,
+            points,
+            point_start,
+            context.problem.fixed.points,
+            context.problem.priors.points,
+            context.policy.prior_sqrt_scale,
+            context.policy.gauge,
+            context.policy.loss,
+            context.policy.noise,
+            context.policy.damping,
+            context.dimension,
+            &mut hessian,
+            gradient,
+            full_gradient,
+            diagonal,
+            &mut recomputed.cross,
+            &mut recomputed.active_parameters,
+            &mut recomputed.parameter_marks,
+            context.layout,
+            point_cache,
+        );
+        result.valid &= hessian.is_finite();
+        *assembly = Some(result);
+        return;
+    }
+    if scratch.is_empty() {
+        return;
+    }
+    let middle = scratch.len() / 2;
+    let point_split = shard_ranges[middle];
+    let local_point_split = point_split - point_start;
+    let cross_split = context.point_cross_offsets[point_split];
+    let local_cross_split = cross_split - cross_start;
+    let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
+    let (left_points, right_points) = points.split_at(local_point_split);
+    let (left_steps, right_steps) = split_point_steps(point_steps, local_point_split);
+    let (left_hessians, right_hessians) = point_hessians.split_at_mut(local_point_split);
+    let (left_crosses, right_crosses) = inverse_crosses.split_at_mut(local_cross_split);
+    join(
+        || {
+            assemble_shards(
+                context,
+                &shard_ranges[..=middle],
+                left_scratch,
+                left_points,
+                point_start,
+                left_steps,
+                left_crosses,
+                cross_start,
+                left_hessians,
+            );
+        },
+        || {
+            assemble_shards(
+                context,
+                &shard_ranges[middle..],
+                right_scratch,
+                right_points,
+                point_split,
+                right_steps,
+                right_crosses,
+                cross_split,
+                right_hessians,
+            );
+        },
+    );
+}
+
+fn split_point_steps(
+    point_steps: Option<schur::PointStepCacheBuffers<'_>>,
+    middle: usize,
+) -> (
+    Option<schur::PointStepCacheBuffers<'_>>,
+    Option<schur::PointStepCacheBuffers<'_>>,
+) {
+    match point_steps {
+        Some(schur::PointStepCacheBuffers {
+            valid,
+            inverse_gradients,
+            damping_diagonals,
+        }) => {
+            let (left_valid, right_valid) = valid.split_at_mut(middle);
+            let (left_gradients, right_gradients) = inverse_gradients.split_at_mut(middle);
+            let (left_diagonals, right_diagonals) = damping_diagonals.split_at_mut(middle);
+            (
+                Some(schur::PointStepCacheBuffers {
+                    valid: left_valid,
+                    inverse_gradients: left_gradients,
+                    damping_diagonals: left_diagonals,
+                }),
+                Some(schur::PointStepCacheBuffers {
+                    valid: right_valid,
+                    inverse_gradients: right_gradients,
+                    damping_diagonals: right_diagonals,
+                }),
+            )
+        }
+        None => (None, None),
     }
 }
 
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
-fn assemble_retained_with_workers<const TRANSLATION_ONLY: bool>(
-    pool: &rayon::ThreadPool,
+fn evaluate_candidate_shards(
+    inputs: &CandidateInputs<'_>,
+    steps: RecomputedSteps<'_>,
+    candidate_poses: &[RelativePose],
     point_ranges: &[usize],
-    assembly_scratch: &mut [RetainedAssemblyScratch],
-    dimension: usize,
-    model: ObservationModel<'_>,
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    gauge: GaugeState,
-    loss: Loss,
-    noise: NoiseModel<'_>,
-    damping: f64,
-    parameter_cameras: &[usize],
-    camera_offsets: &[usize],
-    camera_dimensions: &[usize],
-    point_cross_offsets: &[usize],
-    camera_blocks: &mut [PackedCameraBlock],
-    point_hessians: &mut [PackedPointBlock],
-    gradient: &mut [f64],
-    full_gradient: &mut [f64],
-    diagonal: &mut [f64],
-    point_cache_valid: &mut [bool],
-    point_inverse_gradients: &mut [[f64; 3]],
-    point_damping_diagonals: &mut [[f64; 3]],
-    point_inverse_cross_values: PointCrossCacheMut<'_>,
-    pose_masks: &[crate::PoseVariables],
-) -> schur::Assembly {
-    let context = RetainedAssemblyContext {
-        model,
-        poses,
-        gauge,
-        loss,
-        noise,
-        damping,
-        dimension,
-        parameter_cameras,
-        camera_offsets,
-        camera_dimensions,
-        pose_masks,
-        point_cross_offsets,
-    };
-    let mut assembly = pool.install(|| {
-        assemble_retained_partitions::<TRANSLATION_ONLY>(
-            context,
-            point_ranges,
-            assembly_scratch,
-            points,
-            0,
-            point_hessians,
-            point_cache_valid,
-            point_inverse_gradients,
-            point_damping_diagonals,
-            point_inverse_cross_values,
-            0,
-        )
-    });
-
-    for block in &mut *camera_blocks {
-        block.values.fill(0.0);
+    scratch: &mut [ShardScratch],
+    candidate_points: &mut [[f64; 3]],
+    point_metrics: &mut [[f64; 3]],
+    point_start: usize,
+) -> bool {
+    if let [shard] = scratch {
+        let worker = &mut shard.recomputed;
+        for (local_point, (candidate, metrics)) in
+            candidate_points.iter_mut().zip(point_metrics).enumerate()
+        {
+            let point = point_start + local_point;
+            let Some((position, evaluated)) =
+                evaluate_point(inputs, candidate_poses, point, || {
+                    steps.step(point, worker.point_step_scratch())
+                })
+            else {
+                return false;
+            };
+            *candidate = position;
+            *metrics = evaluated;
+        }
+        return true;
     }
-    gradient.fill(0.0);
-    full_gradient.fill(0.0);
-    diagonal.fill(0.0);
-    for scratch in &*assembly_scratch {
-        for (target, source) in camera_blocks.iter_mut().zip(&scratch.camera_blocks) {
-            for (target, source) in target.values.iter_mut().zip(source.values) {
-                *target += source;
-            }
-        }
-        for (target, source) in gradient.iter_mut().zip(&scratch.gradient) {
-            *target += source;
-        }
-        for (target, source) in full_gradient.iter_mut().zip(&scratch.full_gradient) {
-            *target += source;
-        }
-        for (target, source) in diagonal.iter_mut().zip(&scratch.diagonal) {
-            *target += source;
-        }
-    }
-    let mut hessian = RetainedBlockHessian {
-        camera_blocks,
-        parameter_cameras,
-        camera_offsets,
-        valid: true,
-    };
-    let layout = if TRANSLATION_ONLY {
-        schur::VariableLayout::calibrated_translation_only(camera_offsets, camera_dimensions)
-    } else {
-        schur::VariableLayout::calibrated(camera_offsets, camera_dimensions)
-    };
-    let layout = layout.with_pose_masks(pose_masks);
-    assembly = schur::finalize_assembly(
-        &mut hessian,
-        gradient,
-        full_gradient,
-        diagonal,
-        damping,
-        dimension,
-        layout,
-        assembly,
+    let middle = scratch.len() / 2;
+    let point_split = point_ranges[middle];
+    let local_split = point_split - point_start;
+    let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
+    let (left_points, right_points) = candidate_points.split_at_mut(local_split);
+    let (left_metrics, right_metrics) = point_metrics.split_at_mut(local_split);
+    let (left, right) = join(
+        || {
+            evaluate_candidate_shards(
+                inputs,
+                steps,
+                candidate_poses,
+                &point_ranges[..=middle],
+                left_scratch,
+                left_points,
+                left_metrics,
+                point_start,
+            )
+        },
+        || {
+            evaluate_candidate_shards(
+                inputs,
+                steps,
+                candidate_poses,
+                &point_ranges[middle..],
+                right_scratch,
+                right_points,
+                right_metrics,
+                point_split,
+            )
+        },
     );
-    assembly
+    left && right
 }

@@ -18,6 +18,7 @@ pub(super) trait CameraKernel<const INTRINSIC_DIMENSION: usize>: Copy {
     fn intrinsic_jacobian(self, camera_point: &[f64; 3])
     -> Option<[[f64; INTRINSIC_DIMENSION]; 2]>;
 
+    #[cfg(any(test, feature = "faer"))]
     fn plus(self, delta: &[f64; INTRINSIC_DIMENSION]) -> Self;
 }
 
@@ -100,6 +101,7 @@ impl CameraKernel<0> for FixedPerspectiveCamera<'_> {
         Some([[]; 2])
     }
 
+    #[cfg(any(test, feature = "faer"))]
     fn plus(self, _delta: &[f64; 0]) -> Self {
         self
     }

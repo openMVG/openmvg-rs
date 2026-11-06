@@ -21,13 +21,13 @@ use openmvg_ba::kernel::{
     multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::MultiViewBundleAdjustmentError, multi_view::MultiViewMeasurements,
     multi_view::PixelObservation, multi_view::PosePrior, multi_view::ScaleGauge,
-    multi_view::TranslationComponent, multi_view::sparse::SparseBundleAdjustmentError,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace,
-    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseWorkspaceOptions,
-    multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::SparseBundleAdjustmentError,
+    multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseWorkspace,
+    multi_view::sparse::SparseWorkspaceOptions, multi_view::sparse::refine_ba_multi_view_sparse,
     multi_view::sparse::refine_ba_multi_view_sparse_with_factors,
 };
 
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options};
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -219,7 +219,7 @@ fn translation_only_workspace(
     camera_count: usize,
     measurements: MultiViewMeasurements<'_>,
     gauge: ScaleGauge,
-) -> SparseBundleAdjustmentWorkspace {
+) -> SparseWorkspace {
     translation_only_workspace_with_options(
         camera_count,
         measurements,
@@ -233,13 +233,14 @@ fn translation_only_workspace_with_options(
     measurements: MultiViewMeasurements<'_>,
     gauge: ScaleGauge,
     options: SparseWorkspaceOptions,
-) -> SparseBundleAdjustmentWorkspace {
-    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_variables(
-        camera_count,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        CameraPoseVariables::TranslationOnly,
+) -> SparseWorkspace {
+    SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_variables(
+            camera_count,
+            measurements,
+            gauge,
+            CameraPoseVariables::TranslationOnly,
+        ),
         options,
     )
     .expect("translation-only sparse workspace must be supported")
@@ -250,13 +251,15 @@ fn translation_only_workspace_with_fixed(
     measurements: MultiViewMeasurements<'_>,
     gauge: ScaleGauge,
     fixed: FixedVariableBlocks<'_>,
-) -> SparseBundleAdjustmentWorkspace {
-    SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_variables(
-        camera_count,
-        measurements,
-        gauge,
-        fixed,
-        CameraPoseVariables::TranslationOnly,
+) -> SparseWorkspace {
+    SparseWorkspace::try_new(
+        SparseTopology::calibrated_with_pose_variables(
+            camera_count,
+            measurements,
+            gauge,
+            CameraPoseVariables::TranslationOnly,
+        )
+        .with_fixed_blocks(fixed),
         SparseWorkspaceOptions::direct(),
     )
     .expect("translation-only direct workspace with fixed blocks must be supported")

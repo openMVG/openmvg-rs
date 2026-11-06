@@ -4,6 +4,7 @@
 //! Fixed blocks, pose priors, validation, and covariance rejection.
 
 use super::*;
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 
 #[test]
 fn translation_only_preserves_fixed_pose_and_point_blocks_bit_exactly() {
@@ -68,12 +69,14 @@ fn translation_only_pose_priors_reject_fixed_targets_and_support_free_cameras() 
             .with_exact_camera_rank_diagnostics(false),
     );
     let make_workspace = || {
-        SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_variables(
-            fixture.initial_poses.len(),
-            measurements,
-            gauge,
-            fixed,
-            CameraPoseVariables::TranslationOnly,
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_variables(
+                fixture.initial_poses.len(),
+                measurements,
+                gauge,
+                CameraPoseVariables::TranslationOnly,
+            )
+            .with_fixed_blocks(fixed),
             workspace_options,
         )
         .expect("translation-only retained workspace with fixed cameras is valid")
@@ -197,10 +200,7 @@ fn translation_only_validation_errors_are_atomic() {
         &mut poses,
         &mut points,
         measurements,
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: TranslationComponent::X,
-        },
+        ScaleGauge::FixedBaseline { camera: 2 },
         &mut workspace,
         Options::l2(10),
         NoiseModel::Unit,

@@ -34,6 +34,7 @@ impl LmRunState {
         Self::with_controller(NielsenController::new())
     }
 
+    #[cfg(any(test, feature = "faer"))]
     pub const fn with_initial_damping(damping: f64) -> Self {
         Self::with_controller(NielsenController::with_initial(damping))
     }
@@ -134,8 +135,8 @@ impl LmRunState {
 
     /// Record a committed step and return its target-stage stop candidate.
     ///
-    /// Sparse drivers decide whether their linear solve is accurate enough to
-    /// certify the returned reason. Dense drivers certify it immediately.
+    /// The sparse driver decides whether its linear solve is accurate enough to
+    /// certify the returned reason; the two-view driver certifies it immediately.
     pub fn record_accepted_step(
         &mut self,
         step_norm: f64,
