@@ -46,9 +46,8 @@ fn self_calibrating_iterative_initial_damping_override_is_reported() {
 fn iterative_self_calibration_is_bitwise_stable_across_thread_counts() {
     const MULTI_SHARD_POINT_COUNT: usize = 14_337;
     let (truth_poses, seed_points) = scene();
-    // 57,348 observations force eight topology-defined logical shards. This
-    // exercises genuinely different executor widths instead of proving only
-    // that a single shard is stable when installed on differently sized pools.
+    // 57,348 observations make eight logical shards, which the topology defines, so the pool
+    // widths run different schedules rather than one shard on pools of different sizes.
     let truth_points = (0..MULTI_SHARD_POINT_COUNT)
         .map(|index| {
             let mut point = seed_points[index % seed_points.len()];
@@ -220,7 +219,10 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     .expect("retained-only self-calibration topology is valid");
     assert_eq!(workspace.direct_numeric_bytes(), 0);
     let lazy_pattern_bytes = workspace.direct_pattern_bytes();
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    // Construction counts the reduced entries, which the budget of a direct fallback reads,
+    // without building the pattern.
+    let reduced_nonzero_count = workspace.reduced_nonzero_count();
+    assert!(reduced_nonzero_count > 0);
 
     let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
@@ -244,7 +246,7 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     );
     assert_eq!(workspace.direct_numeric_bytes(), 0);
     assert_eq!(workspace.direct_pattern_bytes(), lazy_pattern_bytes);
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    assert_eq!(workspace.reduced_nonzero_count(), reduced_nonzero_count);
     assert_eq!(
         report.solver_working_set_bytes,
         workspace.solver_specific_working_set_bytes()
@@ -277,7 +279,10 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     .expect("guarded retained topology is valid");
     assert_eq!(guarded_workspace.direct_numeric_bytes(), 0);
     assert_eq!(guarded_workspace.direct_pattern_bytes(), lazy_pattern_bytes);
-    assert_eq!(guarded_workspace.reduced_nonzero_count(), 0);
+    assert_eq!(
+        guarded_workspace.reduced_nonzero_count(),
+        reduced_nonzero_count
+    );
     let guarded = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
@@ -295,7 +300,10 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     assert_eq!(guarded.direct_fallback_steps, 1, "{guarded:#?}");
     assert!(guarded_workspace.direct_numeric_bytes() > 0);
     assert!(guarded_workspace.direct_pattern_bytes() > lazy_pattern_bytes);
-    assert!(guarded_workspace.reduced_nonzero_count() > 0);
+    assert_eq!(
+        guarded_workspace.reduced_nonzero_count(),
+        reduced_nonzero_count
+    );
 }
 
 #[test]
@@ -319,15 +327,16 @@ fn retained_only_self_calibration_materializes_direct_pattern_on_demand() {
     )
     .expect("retained-only self-calibration topology is valid");
     let lazy_pattern_bytes = workspace.direct_pattern_bytes();
+    let reduced_nonzero_count = workspace.reduced_nonzero_count();
 
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    assert!(reduced_nonzero_count > 0);
     assert_eq!(workspace.direct_numeric_bytes(), 0);
 
     workspace
         .try_reserve_direct_storage()
         .expect("the deferred direct pattern is materialized on demand");
 
-    assert!(workspace.reduced_nonzero_count() > 0);
+    assert_eq!(workspace.reduced_nonzero_count(), reduced_nonzero_count);
     assert!(workspace.direct_pattern_bytes() > lazy_pattern_bytes);
     assert!(workspace.direct_numeric_bytes() > 0);
 }

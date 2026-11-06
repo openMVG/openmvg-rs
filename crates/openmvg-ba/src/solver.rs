@@ -18,44 +18,53 @@ use crate::{BundleObservation, BundleProblem, IntrinsicVariables, ResidualScale,
 ///
 /// # When to change it
 ///
-/// Keep [`Auto`](Self::Auto): it factors the camera system exactly on small and medium
-/// problems, and switches to the iterative solver on large ones or when the factorization does
-/// not fit the workspace budget. Choose [`Direct`](Self::Direct) to force the exact
-/// factorization, raising [`SolveConfig::with_workspace_budget_bytes`] if it does not fit.
-/// Choose [`Iterative`](Self::Iterative) to keep memory low even when the factorization would
-/// fit; its steps are approximate, so it usually needs more iterations. Each choice is
-/// deterministic, but the two take different steps, so their results can differ within the
-/// convergence tolerances. [`SolveDiagnostics::linear_solver`] reports the one that ran.
+/// Keep [`Auto`](Self::Auto): it factors the camera system exactly on small and medium problems,
+/// and switches to the iterative solver on large, densely connected ones or when the factorization
+/// does not fit the workspace budget. Choose [`Direct`](Self::Direct) to force the exact
+/// factorization, raising [`SolveConfig::with_workspace_budget_bytes`] if it does not fit. Choose
+/// [`Iterative`](Self::Iterative) to keep memory low even when the factorization would fit; its
+/// steps are approximate, so it usually needs more iterations. Each choice is deterministic, but
+/// the two take different steps, so their results can differ within the convergence tolerances.
+/// [`SolveDiagnostics::linear_solver`] reports the one that ran.
 ///
 /// Every solve ends with an exact rank check of the camera system, which
 /// [`Solution::audit_for_commit`] needs, even when the iterative solver took the steps. Only
 /// under an explicit [`SolveConfig::with_workspace_budget_bytes`] can `Auto` skip it, when the
-/// check does not fit beside the iterative solver's storage: the report's observability is then
+/// check fits beside no storage of the iterative solver that fits the budget: `Auto` takes a
+/// smaller storage that leaves room for the check over a larger one that does not, so a larger
+/// budget never loses a check that a smaller one keeps. The report's observability is then
 /// [`Observability::NotAssessed`](crate::Observability::NotAssessed) and the audit fails. Raise
 /// the budget, or choose `Iterative`, which always keeps the check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinearSolver {
-    /// Choose the solver from the problem size and the workspace budget
-    /// ([`SolveConfig::workspace_budget_bytes`]). A large problem, with hundreds of thousands of
-    /// observations and hundreds of camera parameters, gets the iterative solver, which is
-    /// faster there. Otherwise the exact factorization runs when it fits comfortably within the
-    /// budget, and the iterative solver when it does not. The choice is made once, when the
-    /// workspace is built, and kept for every iteration.
+    /// Choose the solver from the problem's structure and the workspace budget
+    /// ([`SolveConfig::workspace_budget_bytes`]). A problem whose exact factorization would cost
+    /// much more than the conjugate gradients that replace it, typically thousands of camera
+    /// parameters on a densely connected camera graph, gets the iterative solver. Otherwise the
+    /// exact factorization runs when it fits comfortably within the budget, and the iterative
+    /// solver when it does not. The choice is made once, when the workspace is built, and kept
+    /// for every iteration. It depends on the problem alone, not on the machine or its threads,
+    /// so it is the same on every host. The sparse factorization runs on one thread (only a nearly
+    /// dense one is split into tiles across threads), while the iterative solver uses every
+    /// thread; so in serial and WASM builds `Direct` can be the faster choice for a problem on
+    /// which `Auto` picks the iterative solver.
     #[default]
     Auto,
     /// Exact sparse factorization of the reduced camera system.
     Direct,
-    /// Conjugate gradients on the reduced camera system, preconditioned with its per-camera
-    /// diagonal blocks (block Jacobi), which needs less memory than the factorization on large
+    /// Conjugate gradients on the reduced camera system, preconditioned by its per-camera
+    /// diagonal blocks (block Jacobi), plus a correction on the seven motions that move the whole
+    /// scene when intrinsics are fixed; it needs less memory than the factorization on large
     /// problems.
     Iterative,
 }
 
-/// Execution policy that does not alter the problem's objective.
+/// Iteration limit, stopping tolerances and linear-solver settings of a solve; they do not change
+/// the objective.
 ///
 /// Start from [`SolveConfig::default`] and override fields with the `with_*` methods.
-/// Values are checked by [`SolveConfig::validate`] when a solve starts. The defaults are 50
+/// [`SolveConfig::validate`] checks the values when a solve starts. The defaults are 50
 /// iterations, a function tolerance of `1e-6`, a gradient tolerance of `1e-10`, a parameter
 /// tolerance of `1e-8`, [`LinearSolver::Auto`], and an automatic workspace budget
 /// (`NativeBundleAdjuster::AUTO_WORKSPACE_BYTES`, 1 GiB). Each tolerance says what its stop
@@ -63,15 +72,15 @@ pub enum LinearSolver {
 /// loosen a tolerance to stop sooner, or tighten it to settle closer to the minimum, within the
 /// iteration limit.
 ///
-/// It is plain data and `Copy`: the same `config` can go to a solve and then to
+/// It is `Copy`, so the same `config` can go to a solve and then to
 /// [`Solution::audit_for_commit`].
 ///
 /// ```
 /// use openmvg_ba::SolveConfig;
 ///
 /// let config = SolveConfig::default().with_max_iterations(100);
-/// let (for_solve, for_audit) = (config, config); // a copy each, no clone needed
-/// assert_eq!(for_solve.max_iterations(), for_audit.max_iterations());
+/// assert!(config.validate().is_ok());
+/// assert_eq!(config.max_iterations(), 100);
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct SolveConfig {
@@ -104,7 +113,12 @@ impl SolveConfig {
     /// The native adjuster selects its linear-solver strategy against this budget and
     /// refuses, before iterating, any solve whose workspace exceeds it. The workspace is
     /// counted with every worker thread the problem size admits, even on a smaller thread pool,
-    /// so the same budget makes the same decision on every machine.
+    /// so the same budget makes the same decision on every machine, and with the numeric storage
+    /// a solve allocates after it starts, such as the factorization of the iterative solver's
+    /// exact steps and final rank check. The count leaves out the index structures of the exact
+    /// system (its sparsity pattern, the map that assembles it and the symbolic factorization),
+    /// which a solve builds at its start or at its first exact step, so the memory a solve holds
+    /// can exceed the budget by them.
     #[must_use]
     pub const fn with_workspace_budget_bytes(mut self, workspace_budget_bytes: u128) -> Self {
         self.workspace_budget_bytes = Some(workspace_budget_bytes);
@@ -350,7 +364,7 @@ impl SolveDiagnostics {
         }
     }
 
-    /// Record why the solve attempts rejected their trial steps.
+    /// For adjuster implementers: record why the solve rejected its trial steps.
     #[must_use]
     pub const fn with_step_rejections(mut self, step_rejections: StepRejections) -> Self {
         self.step_rejections = step_rejections;
@@ -380,16 +394,16 @@ impl SolveDiagnostics {
     }
 
     /// The linear solver that solved the camera system: [`LinearSolver::Direct`] or
-    /// [`LinearSolver::Iterative`], so with [`LinearSolver::Auto`] this is the one it chose
-    /// from the problem size and the memory budget. The native adjuster reports `Direct` for
+    /// [`LinearSolver::Iterative`], so with [`LinearSolver::Auto`] this is the one it chose from
+    /// the problem's structure and the workspace budget. The native adjuster reports `Direct` for
     /// two-view problems, which it solves exactly. `None` when the adjuster does not report it.
     #[must_use]
     pub const fn linear_solver(self) -> Option<LinearSolver> {
         self.linear_solver
     }
 
-    /// Nonlinear steps accepted by the solve attempts, including steps discarded when the
-    /// adjuster returned the input state instead ([`SolveStatus::Skipped`]).
+    /// Nonlinear steps accepted, including those discarded when the adjuster returned the input
+    /// state instead ([`SolveStatus::Skipped`]).
     #[must_use]
     pub const fn accepted_step_count(self) -> usize {
         self.accepted_step_count

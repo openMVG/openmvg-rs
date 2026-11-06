@@ -24,7 +24,8 @@ use crate::kernel::multi_view::sparse::api::{
 };
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::sparse::api::{
-    SparseExecutionBackend, SparseExecutionDecision, SparseWorkspaceMemoryBudget,
+    IterativeSchurOptions, RetainedSchurMatvec, SparseExecutionBackend, SparseExecutionDecision,
+    SparseWorkspaceMemoryBudget,
 };
 use crate::kernel::multi_view::{
     FixedVariableBlocks, MultiViewBundleAdjustmentError, MultiViewMeasurements, ScaleGauge,
@@ -275,6 +276,58 @@ fn a_workspace_matches_only_the_kind_it_was_built_for() {
         gauge,
         FixedVariableBlocks::NONE,
     ));
+}
+
+/// Under `Auto`, a direct solve whose point steps are recomputed assembles serially for both
+/// kinds: a column-owned executor would cache cross rows that no point step reads.
+#[test]
+fn auto_direct_assembly_stays_serial_for_recomputed_point_steps() {
+    // 35 000 observations: Auto runs column-owned workers for cached point steps.
+    let (camera_count, point_count, track) = (8, 7_000, 5);
+    let observations: Vec<_> = (0..point_count)
+        .flat_map(|point| {
+            (0..track)
+                .map(move |step| PixelObservation::new((point + step) % camera_count, [0.0; 2]))
+        })
+        .collect();
+    let point_offsets: Vec<_> = (0..=point_count).map(|point| point * track).collect();
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); camera_count];
+    let camera_to_group: Vec<_> = (0..camera_count).map(|camera| camera % 4).collect();
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let topologies = [
+        SparseTopology::calibrated(
+            camera_count,
+            MultiViewMeasurements::FixedPerspective {
+                observations: &observations,
+                point_offsets: &point_offsets,
+                cameras: &cameras,
+            },
+            gauge,
+        ),
+        SparseTopology::grouped(
+            camera_count,
+            4,
+            &camera_to_group,
+            SelfCalibratingMeasurements::new(&observations, &point_offsets),
+            gauge,
+        ),
+    ];
+    for topology in topologies {
+        let workspace = |point_back_substitution| {
+            SparseWorkspace::try_new(
+                topology,
+                SparseWorkspaceOptions::direct_with_assembly(
+                    point_back_substitution,
+                    DirectSchurAssembly::Auto,
+                ),
+            )
+            .expect("fixture topology is valid")
+        };
+        let recomputed = workspace(SparsePointBackSubstitution::Recompute);
+        assert_eq!(recomputed.direct_schur_assembly_bytes(), 0);
+        assert!(!recomputed.retains_cross_rows());
+        assert!(workspace(SparsePointBackSubstitution::Cached).direct_schur_assembly_bytes() > 0);
+    }
 }
 
 #[test]
@@ -607,6 +660,111 @@ fn auto_decides_alike_at_every_pool_width() {
     }
 }
 
+/// A forced-iterative self-calibrating workspace, as native builds one, runs as many of its five
+/// shards at once as the pool has workers, and construction builds its column-owned materializer
+/// for that many workers. Its budget counts the materializer with a worker per shard, so the bytes
+/// a budget check compares are the same at every pool width, and equal the reserved bytes on a
+/// pool at least as wide as the shards.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_forced_iterative_budget_counts_a_materializer_worker_per_shard() {
+    // 35 000 observations: five retained shards.
+    let (camera_count, point_count, track) = (8, 7_000, 5);
+    let observations: Vec<_> = (0..point_count)
+        .flat_map(|point| {
+            (0..track)
+                .map(move |step| PixelObservation::new((point + step) % camera_count, [0.0; 2]))
+        })
+        .collect();
+    let point_offsets: Vec<_> = (0..=point_count).map(|point| point * track).collect();
+    let camera_to_group: Vec<_> = (0..camera_count).map(|camera| camera % 4).collect();
+    let decision = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test pool is constructible");
+        pool.install(|| {
+            SparseWorkspace::try_new(
+                SparseTopology::grouped(
+                    camera_count,
+                    4,
+                    &camera_to_group,
+                    SelfCalibratingMeasurements::new(&observations, &point_offsets),
+                    ScaleGauge::FixedBaseline { camera: 1 },
+                ),
+                SparseWorkspaceOptions::iterative_schur(
+                    IterativeSchurOptions::new()
+                        .with_direct_fallback(false)
+                        .with_matvec(RetainedSchurMatvec::Auto),
+                ),
+            )
+            .expect("self-calibrating topology is valid")
+            .execution_decision()
+        })
+    };
+    let one = decision(1);
+    assert_eq!(one.retained_threads, Some(1));
+    assert!(one.budgeted_workspace_bytes > one.selected_workspace_bytes);
+    let wide = decision(5);
+    assert_eq!(wide.retained_threads, Some(5));
+    assert!(wide.selected_workspace_bytes > one.selected_workspace_bytes);
+    assert_eq!(wide.budgeted_workspace_bytes, wide.selected_workspace_bytes);
+    for threads in 2..=16 {
+        assert_eq!(
+            decision(threads).budgeted_workspace_bytes,
+            one.budgeted_workspace_bytes,
+            "{threads} threads"
+        );
+    }
+}
+
+/// A self-calibrating direct estimate counts the point steps its column-owned executor caches
+/// whether or not some points are fixed, as the workspace allocates them: fixing one point
+/// removes only that point's rows and incidence, not every point's cached step.
+#[cfg(feature = "parallel")]
+#[test]
+fn fixing_one_point_keeps_the_point_steps_of_the_self_calibrating_direct_estimate() {
+    let (camera_count, point_count, track) = (8, 7_000, 5);
+    let observations: Vec<_> = (0..point_count)
+        .flat_map(|point| {
+            (0..track)
+                .map(move |step| PixelObservation::new((point + step) % camera_count, [0.0; 2]))
+        })
+        .collect();
+    let point_offsets: Vec<_> = (0..=point_count).map(|point| point * track).collect();
+    let camera_to_group: Vec<_> = (0..camera_count).map(|camera| camera % 4).collect();
+    let estimated_direct_bytes = |fixed_points: &[bool]| {
+        SparseWorkspace::try_new(
+            SparseTopology::grouped(
+                camera_count,
+                4,
+                &camera_to_group,
+                SelfCalibratingMeasurements::new(&observations, &point_offsets),
+                ScaleGauge::FixedBaseline { camera: 1 },
+            )
+            .with_fixed_blocks(FixedVariableBlocks {
+                points: fixed_points,
+                ..FixedVariableBlocks::NONE
+            }),
+            SparseWorkspaceOptions::auto_with_memory_budget(SparseWorkspaceMemoryBudget::Unbounded),
+        )
+        .expect("self-calibrating topology is valid")
+        .execution_decision()
+        .estimated_direct_bytes
+        .expect("Auto estimates the direct backend")
+    };
+    let mut one_fixed = vec![false; point_count];
+    one_fixed[0] = true;
+    let (free, fixed) = (
+        estimated_direct_bytes(&[]),
+        estimated_direct_bytes(&one_fixed),
+    );
+    // Each point caches a validity flag, an inverse gradient and a damping diagonal.
+    let point_step_bytes = std::mem::size_of::<bool>() + 2 * std::mem::size_of::<[f64; 3]>();
+    assert!(fixed < free);
+    assert!(free - fixed < point_count * point_step_bytes);
+}
+
 fn assert_scatter_matches_pattern(pattern: &SymmetricPattern, scatter: &SparseScatter) {
     let column_pointers = pattern.column_pointers();
     for column in 0..pattern.dimension() {
@@ -615,4 +773,108 @@ fn assert_scatter_matches_pattern(pattern: &SymmetricPattern, scatter: &SparseSc
             assert_eq!(scatter.position(row, column), Some(range.start + local));
         }
     }
+}
+
+/// Auto's speed frontier reads, at construction, the factor work of the analysis its backend
+/// reuses, one cross-row column per free pose or intrinsic coordinate of each free point, and
+/// whether an intrinsic coordinate is free. Six points seen by three cameras, camera 0 fixed:
+/// when every point sees all three, the two free cameras couple into one dense 12 x 12 block,
+/// whose factor columns hold 12, 11, ..., 1 entries (650 multiply-adds), and each point couples to
+/// 12 coordinates; when each sees camera 0 and one free camera, two uncoupled 6 x 6 blocks (2 x
+/// 91) and 6 coordinates. Fixed points couple nothing, and the direct solver stays.
+#[test]
+fn auto_reads_its_speed_workload_from_the_topology() {
+    use crate::PoseVariables;
+    use crate::kernel::multi_view::sparse::api::{
+        IterativeSchurOptions, SparseExecutionBackend, SparseWorkspaceMemoryBudget,
+    };
+    use crate::kernel::multi_view::sparse::execution_policy::SpeedWorkload;
+    let auto = || {
+        SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
+            SparseWorkspaceMemoryBudget::Auto,
+            IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE,
+        )
+    };
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 3];
+    let masks = [
+        PoseVariables::FIXED,
+        PoseVariables::FREE,
+        PoseVariables::FREE,
+    ];
+    let point_count = 6;
+    let all_three: Vec<_> = (0..point_count)
+        .flat_map(|_| (0..3).map(|camera| PixelObservation::new(camera, [0.0; 2])))
+        .collect();
+    let all_three_offsets: Vec<_> = (0..=point_count).map(|point| 3 * point).collect();
+    let one_free: Vec<_> = (0..point_count)
+        .flat_map(|point| {
+            [
+                PixelObservation::new(0, [0.0; 2]),
+                PixelObservation::new(1 + point % 2, [0.0; 2]),
+            ]
+        })
+        .collect();
+    let one_free_offsets: Vec<_> = (0..=point_count).map(|point| 2 * point).collect();
+    let fixed_points = vec![true; point_count];
+    let calibrated = |observations: &[PixelObservation], offsets: &[usize], points: &[bool]| {
+        let workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(
+                3,
+                MultiViewMeasurements::FixedPerspective {
+                    observations,
+                    point_offsets: offsets,
+                    cameras: &cameras,
+                },
+                ScaleGauge::Free,
+                &masks,
+            )
+            .with_fixed_blocks(FixedVariableBlocks {
+                points,
+                ..FixedVariableBlocks::NONE
+            }),
+            auto(),
+        )
+        .expect("valid topology");
+        assert_eq!(
+            workspace.execution_decision().selected_backend(),
+            SparseExecutionBackend::DirectLlt
+        );
+        workspace.core.speed_workload_for_test
+    };
+    let workload = |factor_work, cross_columns, self_calibrating| {
+        Some(SpeedWorkload {
+            factor_work,
+            cross_columns,
+            self_calibrating,
+        })
+    };
+    assert_eq!(
+        calibrated(&all_three, &all_three_offsets, &[]),
+        workload(650.0, 12 * point_count, false)
+    );
+    assert_eq!(
+        calibrated(&one_free, &one_free_offsets, &[]),
+        workload(2.0 * 91.0, 6 * point_count, false)
+    );
+    assert_eq!(
+        calibrated(&all_three, &all_three_offsets, &fixed_points),
+        workload(2.0 * 91.0, 0, false)
+    );
+    // One shared radial group, three coordinates, under a baseline that holds one coordinate of
+    // camera 1: 5 + 6 + 3 = 14 coupled coordinates per point, a dense 14 x 14 block (1,015).
+    let grouped = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            3,
+            1,
+            &[0, 0, 0],
+            SelfCalibratingMeasurements::new(&all_three, &all_three_offsets),
+            ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        auto(),
+    )
+    .expect("valid topology");
+    assert_eq!(
+        grouped.core.speed_workload_for_test,
+        workload(1_015.0, 14 * point_count, true)
+    );
 }

@@ -108,6 +108,7 @@ fn compact_index_preserves_point_order_and_skips_empty_cross_ranges() {
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("direct assembly index is valid");
 
@@ -136,6 +137,7 @@ fn materialization_matches_point_major_reference() {
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("direct assembly index is valid");
     let base = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -165,6 +167,7 @@ fn shared_group_runs_materialize_unique_shared_blocks() {
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("indexed direct assembly is valid");
     let base = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -190,6 +193,7 @@ fn materialization_is_bitwise_stable_across_thread_counts() {
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("one-thread index is valid");
     let mut one_values = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -205,6 +209,7 @@ fn materialization_is_bitwise_stable_across_thread_counts() {
             pattern.dimension(),
             pattern.value_count(),
             &scatter,
+            None,
         )
         .expect("multi-thread index is valid");
         let mut values = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -444,6 +449,7 @@ fn full_point_assembly_is_bitwise_stable_across_worker_counts() {
         fixture.pattern.dimension(),
         fixture.pattern.value_count(),
         &fixture.scatter,
+        None,
     )
     .expect("one-thread full assembler is valid");
     assert!(one.logical_point_ranges.len() > 2);
@@ -466,6 +472,7 @@ fn full_point_assembly_is_bitwise_stable_across_worker_counts() {
             fixture.pattern.dimension(),
             fixture.pattern.value_count(),
             &fixture.scatter,
+            None,
         )
         .expect("multi-thread full assembler is valid");
         let actual = run_full_point_assembly(&mut assembly, &fixture);

@@ -444,6 +444,11 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
     workspace
         .ensure_direct_storage()
         .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
+    // A single-use workspace defers its factor storage; the covariance factors at once.
+    workspace
+        .core
+        .ensure_factor_storage()
+        .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
     let assembly = assemble_sparse_with_prior_scale(
         model,
         poses,
@@ -688,6 +693,11 @@ pub(crate) fn intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
     }
     workspace
         .ensure_direct_storage()
+        .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
+    // A single-use workspace defers its factor storage; the covariance factors at once.
+    workspace
+        .core
+        .ensure_factor_storage()
         .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
     let assembly = assemble_sparse(
         model,

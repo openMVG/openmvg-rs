@@ -79,10 +79,13 @@ REQUIRED = (
 INTERNAL = (
     "openmvg-ba/src/kernel/fixed_rotation/mod.rs",
     "openmvg-ba/src/kernel/multi_view/mod.rs",
+    "openmvg-ba/src/kernel/multi_view/schur/similarity.rs",
     "openmvg-ba/src/kernel/multi_view/self_calibration/mod.rs",
+    "openmvg-ba/src/kernel/multi_view/sparse/retained/preconditioner.rs",
     "openmvg-ba/src/kernel/multi_view/triangulation.rs",
     "openmvg-ba/src/kernel/two_view/mod.rs",
     "openmvg-ba/src/numerics/sparse.rs",
+    "openmvg-ba/src/numerics/sparse/tiled.rs",
     "openmvg-geometry/src/robust/genransac/mod.rs",
     "openmvg-sfm/src/ops/averaging/rigid_core.rs",
     "openmvg-sfm/src/ops/radial_calibration.rs",

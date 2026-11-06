@@ -25,7 +25,8 @@
 //! - `OPENMVG_BA_BA_DIRECT_ASSEMBLY=serial|auto|parallel:N` sets the direct assembly policy for
 //!   cached back-substitution (default `serial`).
 //!
-//! Run with: pixi run cargo bench -p openmvg-ba --bench multi_view_ba --features unstable-internals
+//! Run with
+//! `pixi run cargo bench -p openmvg-ba --bench multi_view_ba --features unstable-internals`.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};

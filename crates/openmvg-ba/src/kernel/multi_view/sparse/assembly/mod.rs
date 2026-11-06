@@ -5,8 +5,10 @@
 //!
 //! A retained workspace assembles its operator blocks and point rows, on its pool when it has a
 //! parallel operator; every other call materializes the direct system, column-owned or by
-//! scatter. A call with `retain_schur` false at zero damping, the exact final information,
-//! materializes fresh `f64` terms.
+//! scatter. A call with `retain_schur` false on a retained workspace asks for exact information,
+//! the final diagnostics, the covariance or the intrinsic certification, and always materializes
+//! fresh `f64` terms: column-owned on the operator's pool only when its rows are `f64`, because
+//! that assembly passes the terms through the rows, and by scatter otherwise.
 
 mod direct;
 
@@ -15,8 +17,6 @@ pub(super) use direct::{assemble_column_owned, assemble_scatter};
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::schur::{self, GaugeState};
-#[cfg(feature = "parallel")]
-use crate::kernel::multi_view::sparse::quirks::RetainedDirect;
 use crate::kernel::multi_view::sparse::retained::RetainedSchurWorkspace;
 use crate::kernel::multi_view::sparse::workspace::{
     DirectAssemblyState, SparseBackend, SparseWorkspace, SparseWorkspaceCore,
@@ -101,19 +101,15 @@ pub(in crate::kernel::multi_view::sparse) fn assemble_sparse_with_prior_scale(
 
     #[cfg(feature = "parallel")]
     {
-        let column_owned = matches!(
-            workspace.quirks().retained_direct,
-            RetainedDirect::ColumnOwned
-        );
         let SparseWorkspace { core, backend, .. } = workspace;
+        // The parallel branch writes the fresh terms into the retained rows and materializes
+        // them. Recomputed workspaces retain no rows, and rounded rows would add curvature to a
+        // null direction; the serial branch below forms fresh f64 Schur terms for both, and for
+        // f64 rows whose materializer cannot be built.
         if let SparseBackend::Retained(retained) = backend
-            && column_owned
             && retained.parallel_threads().is_some()
-            // The parallel branch materializes the retained rows. Recomputed workspaces
-            // retain none, and rounded rows do not provide exact zero-damping information;
-            // the serial branch below forms fresh f64 Schur terms for both.
-            && !retained.uses_recomputed_cross_rows()
-            && (damping != 0.0 || core.point_inverse_cross_values.f64_rows().is_some())
+            && core.point_inverse_cross_values.f64_rows().is_some()
+            && retained.ensure_fallback_materializer(core).is_ok()
         {
             return retained
                 .assemble_direct_parallel(problem, policy, core)
@@ -141,19 +137,7 @@ fn assemble_retained(
     core: &mut SparseWorkspaceCore,
     retained: &mut RetainedSchurWorkspace,
 ) -> schur::Assembly {
-    // The shards read no fixed point, prior or prior scale, so calibrated calls with any of them
-    // assemble serially; fixed cameras live in the pose masks.
-    let calibrated = core.layout.intrinsic_offsets().is_empty();
-    let serial = calibrated
-        && !(problem.fixed.points.is_empty()
-            && problem.priors == BundleAdjustmentPriors::NONE
-            && policy.prior_sqrt_scale == 1.0);
-    let sharded = if serial {
-        None
-    } else {
-        retained.assemble_on_shards(problem, policy, core)
-    };
-    let assembly = match sharded {
+    let assembly = match retained.assemble_on_shards(problem, policy, core) {
         Some(assembly) => assembly,
         None => {
             let buffers = &mut *retained;

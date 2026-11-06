@@ -1982,6 +1982,54 @@ fn the_report_names_the_linear_solver_that_ran() {
 }
 
 #[test]
+fn an_exact_iterative_step_is_not_a_failed_solve() {
+    // A translation-only camera over four fixed points: the iterative step can reach an exactly
+    // zero Schur residual, which must be accepted like the direct step and not rejected.
+    let calibration = Calibration {
+        fy: 620.0,
+        ..Calibration::PINHOLE
+    };
+    let truth =
+        vec![
+            WorldToCameraPose::from_rotation_center(Rotation3::identity(), Point3::origin())
+                .unwrap();
+            2
+        ];
+    let points = vec![
+        Point3::new(-1.0, -1.0, 5.0),
+        Point3::new(-1.0, 1.0, 5.0),
+        Point3::new(1.0, -1.0, 5.0),
+        Point3::new(1.0, 1.0, 5.0),
+    ];
+    let initial = vec![
+        truth[0].clone(),
+        WorldToCameraPose::from_rotation_center(Rotation3::identity(), Point3::new(0.0, 0.0, -0.5))
+            .unwrap(),
+    ];
+    let problem = problem(
+        calibration,
+        false,
+        initial,
+        &[
+            PoseVariables::FIXED,
+            PoseVariables::FREE.with_rotation(false),
+        ],
+        points.clone(),
+        true,
+        observations(calibration, &truth, &points),
+        Gauge::Free,
+    );
+    for solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = solve_config(solver);
+        let output = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        let diagnostics = output.report().diagnostics();
+        assert_eq!(diagnostics.step_rejections().step_solve, 0, "{solver:?}");
+        assert!(output.report().final_objective() <= 1e-20, "{solver:?}");
+        output.audit_for_commit(&problem, &config).unwrap();
+    }
+}
+
+#[test]
 fn observation_residuals_need_the_problem_the_solution_answers() {
     let truth = truth_poses();
     let points = truth_points();
@@ -2253,10 +2301,11 @@ fn self_calibration_keeps_single_view_controls_and_unused_inventory() {
     }
 }
 
-/// The three-camera scene of [`truth_poses`] with 0.1 px of noise, solved in world units from
-/// 2⁻⁴⁵ to 2⁴⁵: the rank certificate scales each coordinate by its own curvature and floors it
-/// against the curvature of the same coordinate, so the verdict, the audit and the objective bits
-/// are those of unit scale.
+/// The three-camera scene of [`truth_poses`] with 0.1 px of noise, solved by each camera solver
+/// in world units from 2⁻⁴⁵ to 2⁴⁵. The rank certificate and the PCG block preconditioner floor
+/// each coordinate against the curvature of the same coordinate, so the route, the verdict, the
+/// audit and the objective bits are those of unit scale: no block of the preconditioner fails to
+/// factor and sends PCG back to a damped retry.
 #[test]
 fn the_rank_verdict_does_not_depend_on_world_units() {
     let truth = truth_poses();
@@ -2267,60 +2316,73 @@ fn the_rank_verdict_does_not_depend_on_world_units() {
         PoseVariables::FREE,
         PoseVariables::FREE,
     ];
-    let config = solve_config(LinearSolver::Direct);
-    let solve = |exponent: i32| {
-        let scale = 2f64.powi(exponent);
-        let poses = (truth.iter().zip(masks).enumerate())
-            .map(|(index, (pose, mask))| {
-                let start = perturb_pose(pose, mask, index);
-                let center = Point3::from(start.center().coords * scale);
-                WorldToCameraPose::from_rotation_center(*start.rotation(), center).unwrap()
-            })
-            .collect();
-        let initial = (perturb_points(&points).iter())
-            .map(|point| Point3::from(point.coords * scale))
-            .collect();
-        let problem = problem(
-            Calibration::PINHOLE,
-            false,
-            poses,
-            &masks,
-            initial,
-            false,
-            rows.clone(),
-            Gauge::Free,
-        );
-        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
-        let audit = solution.audit_for_commit(&problem, &config);
-        (solution, audit)
-    };
-    let (reference, audit) = solve(0);
-    let report = reference.report();
-    assert_eq!(
-        report.status(),
-        SolveStatus::Converged(ConvergenceReason::Objective)
-    );
-    assert_eq!(
-        report.diagnostics().observability(),
-        Observability::FullRank
-    );
-    assert_eq!(audit, Ok(()));
-    for exponent in [30, 40, 45, -30, -40, -45] {
-        let (solution, scaled_audit) = solve(exponent);
-        let scaled = solution.report();
-        assert_eq!(scaled.status(), report.status(), "2^{exponent}");
+    for solver in [LinearSolver::Direct, LinearSolver::Iterative] {
+        let config = solve_config(solver);
+        let solve = |exponent: i32| {
+            let scale = 2f64.powi(exponent);
+            let poses = (truth.iter().zip(masks).enumerate())
+                .map(|(index, (pose, mask))| {
+                    let start = perturb_pose(pose, mask, index);
+                    let center = Point3::from(start.center().coords * scale);
+                    WorldToCameraPose::from_rotation_center(*start.rotation(), center).unwrap()
+                })
+                .collect();
+            let initial = (perturb_points(&points).iter())
+                .map(|point| Point3::from(point.coords * scale))
+                .collect();
+            let problem = problem(
+                Calibration::PINHOLE,
+                false,
+                poses,
+                &masks,
+                initial,
+                false,
+                rows.clone(),
+                Gauge::Free,
+            );
+            let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+            let audit = solution.audit_for_commit(&problem, &config);
+            (solution, audit)
+        };
+        let (reference, audit) = solve(0);
+        let report = reference.report();
         assert_eq!(
-            scaled.diagnostics().observability(),
+            report.status(),
+            SolveStatus::Converged(ConvergenceReason::Objective),
+            "{solver:?}"
+        );
+        assert_eq!(report.diagnostics().linear_solver(), Some(solver));
+        assert_eq!(report.diagnostics().step_rejections().step_solve, 0);
+        assert_eq!(
+            report.diagnostics().observability(),
             Observability::FullRank,
-            "2^{exponent}"
+            "{solver:?}"
         );
-        assert_eq!(scaled_audit, audit, "2^{exponent}");
-        assert_eq!(scaled.iteration_count(), report.iteration_count());
-        assert_eq!(
-            scaled.final_objective().to_bits(),
-            report.final_objective().to_bits(),
-            "2^{exponent}"
-        );
+        assert_eq!(audit, Ok(()), "{solver:?}");
+        for exponent in [30, 40, 45, -30, -40, -45] {
+            let (solution, scaled_audit) = solve(exponent);
+            let scaled = solution.report();
+            let case = format!("{solver:?} at 2^{exponent}");
+            assert_eq!(scaled.status(), report.status(), "{case}");
+            assert_eq!(scaled.diagnostics().linear_solver(), Some(solver), "{case}");
+            assert_eq!(
+                scaled.diagnostics().step_rejections(),
+                report.diagnostics().step_rejections(),
+                "{case}"
+            );
+            assert_eq!(
+                scaled.diagnostics().observability(),
+                Observability::FullRank,
+                "{case}"
+            );
+            assert_eq!(scaled_audit, audit, "{case}");
+            assert_eq!(scaled.iteration_count(), report.iteration_count(), "{case}");
+            assert_eq!(
+                scaled.final_objective().to_bits(),
+                report.final_objective().to_bits(),
+                "{case}"
+            );
+        }
     }
 }
 

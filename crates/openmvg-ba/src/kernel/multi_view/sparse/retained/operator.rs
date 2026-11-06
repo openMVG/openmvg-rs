@@ -3,6 +3,7 @@
 
 //! Retained block algebra and fused point-coupling kernels.
 
+use super::parallel::join;
 use super::*;
 
 pub(super) fn rejected(terms: usize, relative_residual: Option<f64>) -> SchurAttempt {
@@ -27,19 +28,37 @@ pub(super) struct ReducedBlocks<'a> {
 impl ReducedBlocks<'_> {
     /// Write `B input` to `output`, with `B` the blocks and edges.
     pub(super) fn apply(self, input: &[f64], output: &mut [f64]) {
+        self.apply_range(0..self.blocks.len(), 0, input, output);
+    }
+
+    /// Write the rows of `B input` that belong to the blocks `range` to `output`, whose first
+    /// value is coordinate `parameter_start`: each block's product, then the edges that touch the
+    /// range, in edge order. Every coordinate sees the operations of the whole product in the
+    /// same order, so a split into ranges does not change a bit.
+    fn apply_range(
+        self,
+        range: std::ops::Range<usize>,
+        parameter_start: usize,
+        input: &[f64],
+        output: &mut [f64],
+    ) {
         output.fill(0.0);
-        for (block, (&offset, &dimension)) in self
-            .blocks
-            .iter()
-            .zip(self.offsets.iter().zip(self.dimensions))
-        {
-            block.multiply_add(
+        for block in range.clone() {
+            let offset = self.offsets[block];
+            let dimension = self.dimensions[block];
+            let local = offset - parameter_start;
+            self.blocks[block].multiply_add(
                 &input[offset..offset + dimension],
-                &mut output[offset..offset + dimension],
+                &mut output[local..local + dimension],
                 dimension,
             );
         }
         for edge in self.edges {
+            let pose_rows = range.contains(&edge.pose_block);
+            let intrinsic_rows = range.contains(&edge.intrinsic_block);
+            if !(pose_rows || intrinsic_rows) {
+                continue;
+            }
             let pose_offset = self.offsets[edge.pose_block];
             let intrinsic_offset = self.offsets[edge.intrinsic_block];
             let pose_dimension = self.dimensions[edge.pose_block];
@@ -47,30 +66,95 @@ impl ReducedBlocks<'_> {
             for pose_local in 0..pose_dimension {
                 for intrinsic_local in 0..intrinsic_dimension {
                     let value = edge.values[pose_local * 3 + intrinsic_local];
-                    output[pose_offset + pose_local] +=
-                        value * input[intrinsic_offset + intrinsic_local];
-                    output[intrinsic_offset + intrinsic_local] +=
-                        value * input[pose_offset + pose_local];
+                    if pose_rows {
+                        output[pose_offset - parameter_start + pose_local] +=
+                            value * input[intrinsic_offset + intrinsic_local];
+                    }
+                    if intrinsic_rows {
+                        output[intrinsic_offset - parameter_start + intrinsic_local] +=
+                            value * input[pose_offset + pose_local];
+                    }
                 }
             }
         }
     }
 }
 
-/// Solve every block of the block-Jacobi preconditioner.
+/// Solve every block of the block-Jacobi preconditioner, in ranges of at most `leaf_blocks`
+/// blocks run through [`join`]. Each block is solved alone on its own coordinates, so the split
+/// does not change a bit.
 pub(super) fn solve_blocks(
     factors: &[BlockFactor],
     offsets: &[usize],
     dimensions: &[usize],
     right: &[f64],
     solution: &mut [f64],
+    leaf_blocks: usize,
 ) {
+    solve_block_range(
+        factors,
+        offsets,
+        dimensions,
+        right,
+        0..dimensions.len(),
+        0,
+        solution,
+        leaf_blocks,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_block_range(
+    factors: &[BlockFactor],
+    offsets: &[usize],
+    dimensions: &[usize],
+    right: &[f64],
+    range: std::ops::Range<usize>,
+    parameter_start: usize,
+    solution: &mut [f64],
+    leaf_blocks: usize,
+) {
+    if range.len() > leaf_blocks.max(1) {
+        let middle = range.start + range.len() / 2;
+        let split = offsets[middle];
+        let (left, right_solution) = solution.split_at_mut(split - parameter_start);
+        join(
+            || {
+                solve_block_range(
+                    factors,
+                    offsets,
+                    dimensions,
+                    right,
+                    range.start..middle,
+                    parameter_start,
+                    left,
+                    leaf_blocks,
+                );
+            },
+            || {
+                solve_block_range(
+                    factors,
+                    offsets,
+                    dimensions,
+                    right,
+                    middle..range.end,
+                    split,
+                    right_solution,
+                    leaf_blocks,
+                );
+            },
+        );
+        return;
+    }
     solution.fill(0.0);
-    for (block, (&offset, &dimension)) in offsets.iter().zip(dimensions).enumerate() {
+    for block in range {
+        let dimension = dimensions[block];
         if dimension > 0 {
+            let offset = offsets[block];
+            let local = offset - parameter_start;
             factors[block].solve(
                 &right[offset..offset + dimension],
-                &mut solution[offset..offset + dimension],
+                &mut solution[local..local + dimension],
                 dimension,
             );
         }
@@ -515,21 +599,84 @@ pub(super) fn scatter_six_cross_products<C: PointCrossRows>(
     }
 }
 
-/// Write `blocks input + coupling_scale * sum of the partial couplings` to `output`: every
-/// parameter sums its shards' partial products in shard order.
+/// Write `B input + coupling_scale Σ partials` to `output`, each coordinate summing its shards'
+/// partial products in shard order.
+///
+/// The work splits into ranges of at most `leaf_blocks` blocks run through [`join`], each
+/// writing its own coordinates: the block rows first, then the partials. Every coordinate sees
+/// the same operations in the same order at any split, so the bits do not depend on the pool
+/// width.
 pub(super) fn reduce_point_major_outputs(
-    blocks: Option<ReducedBlocks<'_>>,
+    blocks: ReducedBlocks<'_>,
     partial_outputs: &[f64],
     dimension: usize,
     input: &[f64],
     output: &mut [f64],
     coupling_scale: f64,
+    leaf_blocks: usize,
 ) {
-    match blocks {
-        Some(blocks) => blocks.apply(input, output),
-        None => output.fill(0.0),
+    debug_assert_eq!(output.len(), dimension);
+    reduce_block_range(
+        blocks,
+        partial_outputs,
+        dimension,
+        input,
+        0..blocks.blocks.len(),
+        0,
+        output,
+        coupling_scale,
+        leaf_blocks,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce_block_range(
+    blocks: ReducedBlocks<'_>,
+    partial_outputs: &[f64],
+    dimension: usize,
+    input: &[f64],
+    range: std::ops::Range<usize>,
+    parameter_start: usize,
+    output: &mut [f64],
+    coupling_scale: f64,
+    leaf_blocks: usize,
+) {
+    if range.len() > leaf_blocks.max(1) {
+        let middle = range.start + range.len() / 2;
+        let split = blocks.offsets[middle];
+        let (left, right) = output.split_at_mut(split - parameter_start);
+        join(
+            || {
+                reduce_block_range(
+                    blocks,
+                    partial_outputs,
+                    dimension,
+                    input,
+                    range.start..middle,
+                    parameter_start,
+                    left,
+                    coupling_scale,
+                    leaf_blocks,
+                );
+            },
+            || {
+                reduce_block_range(
+                    blocks,
+                    partial_outputs,
+                    dimension,
+                    input,
+                    middle..range.end,
+                    split,
+                    right,
+                    coupling_scale,
+                    leaf_blocks,
+                );
+            },
+        );
+        return;
     }
-    for (parameter, target) in output.iter_mut().enumerate().take(dimension) {
+    blocks.apply_range(range, parameter_start, input, output);
+    for (parameter, target) in (parameter_start..).zip(output.iter_mut()) {
         let coupling: f64 = partial_outputs
             .chunks(dimension)
             .map(|partial| partial[parameter])

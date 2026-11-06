@@ -8,9 +8,9 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 
 ## [Unreleased]
 
-Bundle adjustment changes after 0.1.0: self-calibration accepts more problems, and the linear
-solver choice no longer depends on the thread count. A rank-deficient solve names the poses its
-deficiency lies on.
+Bundle adjustment changes after 0.1.0: self-calibration accepts more problems, the linear solver
+choice no longer depends on the thread count, and multi-view solves no longer depend on the units
+of the scene. A rank-deficient solve names the poses its deficiency lies on.
 
 ### Added
 
@@ -57,25 +57,26 @@ deficiency lies on.
   every sparse workspace.
 - A fixed camera center or control point closer to the anchor's center than 2⁻²⁰ times the scene
   depth no longer sets the scale, and a free camera that close no longer holds the baseline.
-- `LinearSolver::Auto` estimates each camera solver's workspace from the problem's topology, and
-  an explicit workspace budget counts every worker thread the problem admits, so the same budget
-  makes the same decision at every thread count. A budget that only just fit can now get another
-  solver or refuse the solve; raise `SolveConfig::with_workspace_budget_bytes` to keep an earlier
-  choice.
-- Large native solves take less time: with the iterative camera solver they assemble the reduced
-  camera system in parallel, which changes their results at rounding level, and with the exact
-  solver they evaluate candidate points in parallel. Results stay identical at every thread
-  count.
-- The iterative camera solver starts from the same damping as the exact solver and measures its
-  conjugate-gradient residual in a norm that does not depend on the units of the scene. Results
-  change.
+- `LinearSolver::Auto` chooses between the exact and the iterative camera solver from the
+  problem's topology and the workspace budget, and the budget counts every worker thread the
+  problem admits and the numeric storage a solve allocates after it starts, so the choice is the
+  same at every thread count. A budget that only just fit can now get another solver or refuse
+  the solve; raise `SolveConfig::with_workspace_budget_bytes` to keep an earlier choice.
+- Large solves take less time: more of them assemble the reduced camera system in parallel, a
+  nearly dense one is factored as dense tiles across the threads, and the iterative solver splits
+  its products across the pool. Results stay identical at every thread count and change at
+  rounding level.
+- The iterative camera solver starts from the same damping as the exact solver, measures its
+  conjugate-gradient residual in a norm that does not depend on the units of the scene, and adds
+  a coarse correction for calibrated problems; their results change.
 - The stop tests of a multi-view solve are relative to the cost, so problems whose cost is far
   below one, such as angular residuals, take more iterations and stop closer to their minimum.
   The `SolveConfig` tolerances and `ConvergenceReason` document what each test measures; the
   formulas can change in a later release.
 - Multi-view solves step in world units, bound each camera step by the angle it turns the camera
-  and floor the damping of rotation and translation apart, so their steps and stop tests do not
-  depend on the units of the scene. Results change.
+  and floor the damping of rotation and translation apart, so no decision of a solve depends on
+  the units of the scene: scaling a scene changes its result at the rounding level only, and a
+  power of two repeats it bit for bit unless the camera step bound is active. Results change.
 - A native solve with fixed intrinsics projects every camera through the `openmvg-core` camera
   model: solves with pinhole or undistorted Brown-Conrady cameras change at rounding level and
   accept any depth whose reciprocal is finite.
@@ -96,16 +97,19 @@ deficiency lies on.
   `SelfCalibratingMeasurements::new_signed_depth`, and the error variants
   `MultiViewBundleAdjustmentError::InitialDampingInvalid` and `InvalidGaugeTranslationComponent`.
   Use the sparse drivers and `SparseWorkspace` instead.
-- Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
-  observability probe never returned: a point it cannot project makes its track weak.
 - Breaking, with `unstable-internals`: `MultiViewMeasurements::Pixel` (give pinhole cameras as Core
   cameras in `FixedPerspective`) and the `normalization_scale` accessors of the multi-view
   covariances (covariances are in world units).
+- Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
+  observability probe never returned: a point it cannot project makes its track weak.
 
 ### Fixed
 
 #### `openmvg-ba`
 
+- Under an explicit workspace budget, `LinearSolver::Auto` prefers a solver that leaves room for
+  the final rank check, so a larger budget never loses the check (`Observability::NotAssessed`,
+  which `Solution::audit_for_commit` refuses) that a smaller one keeps.
 - Under `Gauge::Free`, a problem whose held camera centers all lie on one line, with no held
   rotation, returns `SolveError::Unsupported` instead of a `Degenerate` solve. Hold a rotation,
   or a center off the line.
@@ -125,9 +129,15 @@ deficiency lies on.
 - With the iterative operator that recomputes its point terms on several threads, a
   conjugate-gradient step that misses its tolerance falls back to an exact step instead of being
   rejected.
+- The iterative camera solver accepts a conjugate-gradient step whose residual is exactly zero,
+  which it rejected as a failed step, so a solve such as a translation-only one no longer counts
+  needless rejected steps.
 - With `unstable-internals`, the selected sparse covariance returns
   `SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite` when its information leaves
   a direction free, where it returned huge variances along it.
+- With `unstable-internals`, a sparse `Auto` workspace whose recomputed rows exceed its budget
+  still takes them and reports `SparseExecutionReason::LowestMemoryBackend` instead of
+  `CachedRetainedExceedsBudget`, which says they fit.
 
 ## [0.1.0] - 2026-10-24
 

@@ -41,10 +41,14 @@ fn a_solve_below_the_rounding_of_its_cost_stops_at_the_reduction_floor() {
         loss: Loss::L2,
         convergence: ConvergenceCriteria::new(1e-10, 1e-8, 1e-15),
     };
-    for workspace_options in [SparseWorkspaceOptions::direct_with_assembly(
-        SparsePointBackSubstitution::Cached,
-        DirectSchurAssembly::Serial,
-    )] {
+    let mut minima = Vec::new();
+    for workspace_options in [
+        SparseWorkspaceOptions::direct_with_assembly(
+            SparsePointBackSubstitution::Cached,
+            DirectSchurAssembly::Serial,
+        ),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
+    ] {
         let mut workspace = SparseWorkspace::try_new(
             SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
             workspace_options,
@@ -80,5 +84,11 @@ fn a_solve_below_the_rounding_of_its_cost_stops_at_the_reduction_floor() {
         );
         assert!(report.iteration_count <= 2, "{report:#?}");
         assert!(report.final_cost <= minimum, "{report:#?}");
+        minima.push(minimum);
     }
+    // Both solvers stop at the same minimum, to 1e-12 of it.
+    assert!(
+        (minima[0] - minima[1]).abs() <= 1e-12 * minima[0],
+        "{minima:?}"
+    );
 }

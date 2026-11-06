@@ -104,6 +104,68 @@ fn selected_sparse_camera_and_point_marginals_match_dense_covariance() {
 }
 
 #[test]
+fn tiled_and_sparse_factors_return_the_same_selected_marginals() {
+    // Large dense camera systems are factored as tiles; camera blocks come from the tiled inverse
+    // block and points from the tiled solves.
+    let fixture = fixture(5, 32, 4);
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let selected = |tiles| {
+        crate::numerics::sparse::TILES_FOR_TEST.set(tiles);
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::default(),
+        )
+        .expect("sparse fixture topology is valid");
+        let selected = selected_marginal_covariances_ba_multi_view_sparse(
+            &fixture.poses,
+            &fixture.points,
+            measurements,
+            gauge,
+            &[4, 3, 2],
+            &[9, 0, 31],
+            &mut workspace,
+            Loss::Cauchy { scale: 2.0 },
+            NoiseModel::Unit,
+        )
+        .expect("selected sparse covariance is full rank");
+        crate::numerics::sparse::TILES_FOR_TEST.set(false);
+        selected
+    };
+    // Compares entry (row, column) relative to the geometric mean of its two variances.
+    fn assert_same_block<const N: usize>(tiled: &[[f64; N]; N], sparse: &[[f64; N]; N]) {
+        for row in 0..N {
+            for column in 0..N {
+                let scale = (sparse[row][row] * sparse[column][column]).sqrt();
+                assert!(
+                    (tiled[row][column] - sparse[row][column]).abs() <= 1e-8 * scale,
+                    "({row}, {column}): {:e} vs {:e}",
+                    tiled[row][column],
+                    sparse[row][column]
+                );
+            }
+        }
+    }
+
+    let (sparse, tiled) = (selected(false), selected(true));
+
+    assert_eq!(tiled.cameras.len(), 3);
+    for (tiled, sparse) in tiled.cameras.iter().zip(&sparse.cameras) {
+        assert_eq!(tiled.camera, sparse.camera);
+        assert_same_block(&tiled.matrix, &sparse.matrix);
+    }
+    assert_eq!(tiled.points.len(), 3);
+    for (tiled, sparse) in tiled.points.iter().zip(&sparse.points) {
+        assert_eq!(tiled.point, sparse.point);
+        assert_same_block(&tiled.matrix, &sparse.matrix);
+    }
+}
+
+#[test]
 fn direct_and_iterative_workspaces_return_the_same_selected_marginals() {
     let fixture = fixture(5, 32, 4);
     let measurements = MultiViewMeasurements::FixedPerspective {

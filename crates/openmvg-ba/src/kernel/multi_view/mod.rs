@@ -112,11 +112,13 @@
 //!
 //! The retained solver applies `S x = U x − Σᵢ Wᵢ V̂ᵢ⁻¹ Wᵢᵀ x` point by point,
 //! from cached `V̂ᵢ⁻¹ Wᵢᵀ` rows (`f64` or `f32`) or rows recomputed per
-//! application, and preconditions with the block diagonal `M` of `S`. A solve
-//! is accepted when the recomputed residual `r = b−S x` is at most the
-//! tolerance (default 1e-2) relative to `b`: in the preconditioned norm,
-//! `√(rᵀM⁻¹r / bᵀM⁻¹b)`, for calibrated cameras, which does not depend on the
-//! camera units, and as `‖r‖/‖b‖` with intrinsic groups, each
+//! application, and preconditions with the block diagonal `B` of `S`. For
+//! calibrated cameras it adds a coarse correction `N (NᵀSN)⁻¹ Nᵀ` on the seven
+//! similarity motions `N` of the scene at the current poses, the slowest modes
+//! of block Jacobi. A solve is accepted when the recomputed residual
+//! `r = b−S x` is at most the tolerance (default 1e-2) relative to `b`: in the
+//! block-Jacobi norm, `√(rᵀB⁻¹r / bᵀB⁻¹b)`, for calibrated cameras, which does
+//! not depend on the camera units, and as `‖r‖/‖b‖` with intrinsic groups, each
 //! translation entry times its camera's depth so that world units drop out.
 //! Ordinary steps run at most `min(maximum_iterations, D)` iterations (default
 //! 600). A rejected solve falls back to LLT when `direct_fallback` is set
@@ -155,7 +157,8 @@
 //! variables. The native adjuster uses
 //! the sparse path, where `LinearSolver::Auto` picks LLT when its memory
 //! estimate fits four fifths of the budget (1 GiB default), cached retained PCG
-//! first for 250 000 or more observations with D ≥ 768 when it fits, and
+//! first when it fits too and one factorization would cost more than 2 000
+//! multiply-adds per cross-row column (8 000 with intrinsic groups), and
 //! retained PCG when LLT does not fit. `Direct` forces LLT; `Iterative` forces
 //! PCG with no LLT fallback, at tolerance 1e-2 for calibrated cameras and 1e-1
 //! with intrinsic groups.

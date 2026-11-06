@@ -52,10 +52,10 @@
 //!   ([`IterativeSchurOptions`]); a failed solve falls back to LLT at the same damping, or
 //!   rejects the step;
 //! - Auto ([`SparseWorkspaceOptions::Auto`]) picks once at construction: LLT when its estimate
-//!   fits four fifths of the budget, retained PCG when it does not, or when the problem has at
-//!   least 250,000 observations and 768 reduced coordinates (`execution_policy`).
-//!   [`SparseExecutionDecision`] records the choice, which reads the topology alone and so is the
-//!   same on every host.
+//!   fits four fifths of the budget, retained PCG when it does not, or when one factorization
+//!   costs more multiply-adds per cross-row column than a fixed frontier, measured on paired
+//!   timings of both solvers (`execution_policy`). [`SparseExecutionDecision`] records the
+//!   choice, which reads the topology alone and so is the same on every host.
 //!
 //! For a given configuration, parallel phases split the work by topology and reduce in a fixed
 //! order, so the result does not depend on the thread count.
@@ -86,7 +86,6 @@ mod execution_policy;
 mod parallel;
 mod pcg;
 mod prediction;
-mod quirks;
 mod retained;
 mod self_calibration;
 mod stop;

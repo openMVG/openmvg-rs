@@ -202,7 +202,11 @@ fn camera_block_factor_solves_dimensions_through_nine() {
             .map(|index| 0.5 + 0.125 * index as f64)
             .collect();
         let mut factor = TestCameraBlockFactor::default();
-        assert!(factor.factor(&packed, dimension), "dimension {dimension}");
+        let curvature: Vec<_> = (0..dimension).map(|index| dense[index][index]).collect();
+        assert!(
+            factor.factor(&packed, dimension, &curvature),
+            "dimension {dimension}"
+        );
         let mut solution = vec![0.0; dimension];
         factor.solve(&right, &mut solution, dimension);
         let residual_squared: f64 = dense
@@ -342,7 +346,7 @@ fn point_major_operator_matches_fused_operator() {
     #[cfg(feature = "parallel")]
     {
         assert!(retained.build_diagonal_point_coupling(context(&fixture, model), &workspace.core));
-        let serial_blocks = retained.diagonal_point_coupling.clone();
+        let serial_blocks = retained.preconditioner.smoother().coupling.clone();
         let mut parallel_blocks =
             vec![PackedBlock::default(); workspace.core.signature.camera_count()];
         assert!(point_major_workspace.build_diagonal_coupling(
@@ -603,7 +607,7 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
         1.0,
     );
     accumulate_camera_blocks(
-        &retained.diagonal_point_coupling,
+        &retained.preconditioner.smoother().coupling,
         &workspace.core,
         &input,
         &mut preconditioner,
@@ -616,7 +620,7 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
         &mut remainder,
     );
     accumulate_camera_blocks(
-        &retained.diagonal_point_coupling,
+        &retained.preconditioner.smoother().coupling,
         &workspace.core,
         &input,
         &mut remainder,
@@ -638,8 +642,8 @@ fn schur_jacobi_split_reconstructs_the_retained_operator() {
     );
 }
 
-/// The prediction reads `s^T S s` of an iterative step from the product its PCG solve leaves,
-/// scaled with the step when the step bound shrinks it.
+/// The step prediction reads `sᵀ S s` of an iterative step from the product its PCG solve
+/// leaves, scaled with the step when the step bound shrinks it.
 #[test]
 fn the_pcg_product_is_the_reduced_system_times_its_solution() {
     let fixture = fixture(12, 192, 7);
@@ -653,7 +657,7 @@ fn the_pcg_product_is_the_reduced_system_times_its_solution() {
     workspace
         .ensure_direct_storage()
         .expect("direct oracle storage is available");
-    assert!(retained.materialize_schur(context(&fixture, model), &mut workspace.core, true));
+    assert!(retained.materialize_schur(context(&fixture, model), &mut workspace.core));
     for scale in [1.0, 0.37] {
         let scaled: Vec<_> = step.iter().map(|value| scale * value).collect();
         let from_product = scale * dot(&scaled, retained.solve_product());
@@ -665,48 +669,130 @@ fn the_pcg_product_is_the_reduced_system_times_its_solution() {
     }
 }
 
+/// On a pool, the column-owned materialization of cached rows, calibrated or with shared lens
+/// groups, matches the serial one, and every call gives the same bits in the storage reserved
+/// once.
 #[cfg(feature = "parallel")]
 #[test]
 fn column_owned_fallback_materialization_matches_serial_for_f64_and_f32() {
-    let fixture = fixture(24, 768, 9);
+    use crate::kernel::multi_view::self_calibration::RadialCamera;
+    let calibrated = fixture(24, 768, 9);
+    let grouped = fixture(12, 768, 7);
+    let lenses = [
+        RadialCamera::new(500.0, 0.01, -0.001),
+        RadialCamera::new(510.0, -0.01, 0.001),
+        RadialCamera::new(495.0, 0.02, 0.0),
+        RadialCamera::new(505.0, 0.0, 0.002),
+    ];
     for precision in [RetainedCrossPrecision::F64, RetainedCrossPrecision::F32] {
-        let parallel_options = IterativeSchurOptions::new()
+        let options = IterativeSchurOptions::new()
             .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 4 })
             .with_cross_precision(precision);
-        let (model, mut parallel_workspace, mut parallel_retained) = retained_fixture_with_options(
-            &fixture,
+        let (model, workspace, retained) = retained_fixture_with_options(
+            &calibrated,
             1e-2,
             ScaleGauge::FixedBaseline { camera: 1 },
-            parallel_options,
+            options,
         );
-        parallel_workspace
-            .ensure_direct_storage()
-            .expect("parallel direct oracle storage is available");
-        parallel_retained
-            .ensure_fallback_materializer(&parallel_workspace.core)
-            .expect("column-owned fallback storage is reservable");
-        let reserved_bytes = parallel_retained.retained_bytes();
-        assert!(parallel_retained.materialize_schur_serial_for_test(&mut parallel_workspace.core));
-        let expected = parallel_workspace.core.values.clone();
-
-        assert!(parallel_retained.materialize_schur(
-            context(&fixture, model),
-            &mut parallel_workspace.core,
-            true
-        ));
-        assert_materialization_close(&parallel_workspace.core.values, &expected, precision);
-        let first_parallel = parallel_workspace.core.values.clone();
-
-        parallel_workspace.core.values.fill(f64::NAN);
-        assert!(parallel_retained.materialize_schur(
-            context(&fixture, model),
-            &mut parallel_workspace.core,
-            true
-        ));
-        assert_materialization_close(&parallel_workspace.core.values, &expected, precision);
-        assert_eq!(parallel_workspace.core.values, first_parallel);
-        assert_eq!(parallel_retained.retained_bytes(), reserved_bytes);
+        assert_column_owned_materialization_matches_serial(
+            context(&calibrated, model),
+            workspace,
+            retained,
+            precision,
+        );
+        let (context, workspace, retained) = grouped_fixture(&grouped, &lenses, options);
+        assert!(!retained.edges.is_empty());
+        assert_column_owned_materialization_matches_serial(context, workspace, retained, precision);
     }
+}
+
+/// When the column-owned materializer of `f64` rows cannot be built, as when its allocation
+/// fails, the exact information is assembled by scatter, with the serial workspace's bits, and
+/// not left invalid, which the final diagnostics would read as a rank deficiency.
+#[cfg(feature = "parallel")]
+#[test]
+fn exact_information_without_its_materializer_is_scattered() {
+    use crate::kernel::multi_view::sparse::workspace::SparseBackend;
+    let fixture = fixture(24, 768, 9);
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let pixel = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let assemble = |matvec, fail_materializer| {
+        // Without the rank certificate, construction leaves the materializer to the assembly.
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.poses.len(), pixel, gauge),
+            SparseWorkspaceOptions::iterative_schur(
+                IterativeSchurOptions::new()
+                    .with_matvec(matvec)
+                    .with_exact_camera_rank_diagnostics(false),
+            ),
+        )
+        .expect("retained workspace is valid");
+        if let SparseBackend::Retained(retained) = &mut workspace.backend {
+            retained.fail_next_materializer_for_test = fail_materializer;
+        }
+        let operator_bytes = workspace.retained_schur_bytes();
+        let assembly = super::super::assemble_sparse(
+            ObservationModel::from(pixel),
+            &fixture.poses,
+            &fixture.points,
+            GaugeState::new(gauge, &fixture.poses),
+            Loss::Cauchy { scale: 2.0 },
+            NoiseModel::Unit,
+            0.0,
+            false,
+            super::super::FixedVariableBlocks::NONE,
+            super::super::BundleAdjustmentPriors::NONE,
+            &mut workspace,
+        );
+        assert!(assembly.valid, "{matvec:?}");
+        assert_eq!(
+            workspace.retained_schur_bytes(),
+            operator_bytes,
+            "{matvec:?}"
+        );
+        (
+            assembly.cost.to_bits(),
+            workspace.core.values,
+            workspace.core.gradient,
+            workspace.core.diagonal,
+        )
+    };
+    assert_eq!(
+        assemble(RetainedSchurMatvec::PointMajorParallel { threads: 4 }, true),
+        assemble(RetainedSchurMatvec::Fused, false)
+    );
+}
+
+#[cfg(feature = "parallel")]
+fn assert_column_owned_materialization_matches_serial(
+    context: RecomputedSchurContext<'_>,
+    mut workspace: SparseWorkspace,
+    mut retained: RetainedSchurWorkspace,
+    precision: RetainedCrossPrecision,
+) {
+    workspace
+        .ensure_direct_storage()
+        .expect("parallel direct oracle storage is available");
+    retained
+        .ensure_fallback_materializer(&workspace.core)
+        .expect("column-owned fallback storage is reservable");
+    let reserved_bytes = retained.retained_bytes();
+    assert!(retained.materialize_schur_serial_for_test(&mut workspace.core));
+    let expected = workspace.core.values.clone();
+
+    assert!(retained.materialize_schur(context, &mut workspace.core));
+    assert_materialization_close(&workspace.core.values, &expected, precision);
+    let first_parallel = workspace.core.values.clone();
+
+    workspace.core.values.fill(f64::NAN);
+    assert!(retained.materialize_schur(context, &mut workspace.core));
+    assert_materialization_close(&workspace.core.values, &expected, precision);
+    assert_eq!(workspace.core.values, first_parallel);
+    assert_eq!(retained.retained_bytes(), reserved_bytes);
 }
 
 #[cfg(feature = "parallel")]
@@ -731,98 +817,128 @@ fn assert_materialization_close(
     );
 }
 
+/// Exact information is a fresh `f64` linearization, at zero damping and above, for calibrated
+/// cameras and shared lens groups alike: on a pool, column-owned when the cached rows are `f64`,
+/// and by scatter, bit for bit the serial workspace's, when they are `f32`.
 #[cfg(feature = "parallel")]
 #[test]
 fn retained_direct_relinearization_matches_serial_for_f64_and_f32() {
-    let fixture = fixture(24, 768, 9);
-    let measurements = MultiViewMeasurements::FixedPerspective {
-        observations: &fixture.observations,
-        point_offsets: &fixture.offsets,
-        cameras: &fixture.cameras,
+    use crate::kernel::multi_view::self_calibration::{
+        RadialCamera, SelfCalibratingMeasurements, radial_model,
     };
-    let model = ObservationModel::from(measurements);
+    let calibrated = fixture(24, 768, 9);
+    let grouped = fixture(12, 768, 7);
+    let lenses = [
+        RadialCamera::new(500.0, 0.01, -0.001),
+        RadialCamera::new(510.0, -0.01, 0.001),
+        RadialCamera::new(495.0, 0.02, 0.0),
+        RadialCamera::new(505.0, 0.0, 0.002),
+    ];
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let gauge_state = GaugeState::new(gauge, &fixture.poses);
-
-    for precision in [RetainedCrossPrecision::F64, RetainedCrossPrecision::F32] {
-        let mut serial = SparseWorkspace::try_new(
-            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
-            SparseWorkspaceOptions::iterative_schur(
-                IterativeSchurOptions::new()
-                    .with_matvec(RetainedSchurMatvec::Fused)
-                    .with_cross_precision(precision),
+    let pixel = MultiViewMeasurements::FixedPerspective {
+        observations: &calibrated.observations,
+        point_offsets: &calibrated.offsets,
+        cameras: &calibrated.cameras,
+    };
+    let radial = SelfCalibratingMeasurements::new(&grouped.observations, &grouped.offsets);
+    let kinds = [
+        (
+            &calibrated,
+            ObservationModel::from(pixel),
+            SparseTopology::calibrated(calibrated.poses.len(), pixel, gauge),
+        ),
+        (
+            &grouped,
+            radial_model(radial, &lenses, Some(&CAMERA_GROUPS)),
+            SparseTopology::grouped(
+                grouped.poses.len(),
+                lenses.len(),
+                &CAMERA_GROUPS,
+                radial,
+                gauge,
             ),
-        )
-        .expect("serial retained workspace is valid");
-        serial
-            .try_reserve_direct_storage()
-            .expect("serial direct fallback storage is reservable");
-        let serial_assembly = super::super::assemble_sparse(
-            model,
-            &fixture.poses,
-            &fixture.points,
-            gauge_state,
-            Loss::Cauchy { scale: 2.0 },
-            NoiseModel::Unit,
-            1e-3,
-            false,
-            super::super::FixedVariableBlocks::NONE,
-            super::super::BundleAdjustmentPriors::NONE,
-            &mut serial,
-        );
-        assert!(serial_assembly.valid);
-
-        let mut parallel = SparseWorkspace::try_new(
-            SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
-            SparseWorkspaceOptions::iterative_schur(
-                IterativeSchurOptions::new()
-                    .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 4 })
-                    .with_cross_precision(precision),
-            ),
-        )
-        .expect("parallel retained workspace is valid");
-        parallel
-            .try_reserve_direct_storage()
-            .expect("parallel direct fallback storage is reservable");
-        let parallel_assembly = super::super::assemble_sparse(
-            model,
-            &fixture.poses,
-            &fixture.points,
-            gauge_state,
-            Loss::Cauchy { scale: 2.0 },
-            NoiseModel::Unit,
-            1e-3,
-            false,
-            super::super::FixedVariableBlocks::NONE,
-            super::super::BundleAdjustmentPriors::NONE,
-            &mut parallel,
-        );
-        assert!(parallel_assembly.valid);
-
-        assert_materialization_close(&parallel.core.values, &serial.core.values, precision);
-        assert_materialization_close(&parallel.core.gradient, &serial.core.gradient, precision);
-        assert_materialization_close(
-            &parallel.core.full_gradient,
-            &serial.core.full_gradient,
-            precision,
-        );
-        assert_materialization_close(&parallel.core.diagonal, &serial.core.diagonal, precision);
-        let tolerance = match precision {
-            RetainedCrossPrecision::F64 => 512.0 * f64::EPSILON,
-            RetainedCrossPrecision::F32 => 2.0e-6,
+        ),
+    ];
+    for ((fixture, model, topology), precision, damping) in kinds.into_iter().flat_map(|kind| {
+        [RetainedCrossPrecision::F64, RetainedCrossPrecision::F32]
+            .into_iter()
+            .flat_map(move |precision| [0.0, 1e-3].map(|damping| (kind, precision, damping)))
+    }) {
+        // Without the rank certificate, construction leaves the materializer to the first
+        // assembly that needs it.
+        let assemble = |matvec| {
+            let mut workspace = SparseWorkspace::try_new(
+                topology,
+                SparseWorkspaceOptions::iterative_schur(
+                    IterativeSchurOptions::new()
+                        .with_matvec(matvec)
+                        .with_cross_precision(precision)
+                        .with_exact_camera_rank_diagnostics(false),
+                ),
+            )
+            .expect("retained workspace is valid");
+            let operator_bytes = workspace.retained_schur_bytes();
+            let assembly = super::super::assemble_sparse(
+                model,
+                &fixture.poses,
+                &fixture.points,
+                GaugeState::new(gauge, &fixture.poses),
+                Loss::Cauchy { scale: 2.0 },
+                NoiseModel::Unit,
+                damping,
+                false,
+                super::super::FixedVariableBlocks::NONE,
+                super::super::BundleAdjustmentPriors::NONE,
+                &mut workspace,
+            );
+            assert!(assembly.valid);
+            // Only the column-owned assembly builds the materializer.
+            let column_owned = workspace.retained_schur_bytes() > operator_bytes;
+            (assembly, workspace, column_owned)
         };
-        for (actual, expected) in [
-            (parallel_assembly.cost, serial_assembly.cost),
-            (
-                parallel_assembly.squared_residual,
-                serial_assembly.squared_residual,
-            ),
-            (
+        let (serial_assembly, serial, serial_column_owned) = assemble(RetainedSchurMatvec::Fused);
+        let (parallel_assembly, parallel, parallel_column_owned) =
+            assemble(RetainedSchurMatvec::PointMajorParallel { threads: 4 });
+        assert!(!serial_column_owned);
+        assert_eq!(
+            parallel_column_owned,
+            precision == RetainedCrossPrecision::F64
+        );
+
+        if precision == RetainedCrossPrecision::F32 {
+            assert_eq!(parallel.core.values, serial.core.values);
+            assert_eq!(parallel.core.gradient, serial.core.gradient);
+            assert_eq!(parallel.core.full_gradient, serial.core.full_gradient);
+            assert_eq!(parallel.core.diagonal, serial.core.diagonal);
+            assert_eq!(parallel_assembly.cost, serial_assembly.cost);
+            assert_eq!(
                 parallel_assembly.point_model_reduction,
-                serial_assembly.point_model_reduction,
-            ),
-        ] {
-            assert!((actual - expected).abs() <= tolerance * expected.abs().max(1.0));
+                serial_assembly.point_model_reduction
+            );
+        } else {
+            assert_materialization_close(&parallel.core.values, &serial.core.values, precision);
+            assert_materialization_close(&parallel.core.gradient, &serial.core.gradient, precision);
+            assert_materialization_close(
+                &parallel.core.full_gradient,
+                &serial.core.full_gradient,
+                precision,
+            );
+            assert_materialization_close(&parallel.core.diagonal, &serial.core.diagonal, precision);
+            for (actual, expected) in [
+                (parallel_assembly.cost, serial_assembly.cost),
+                (
+                    parallel_assembly.squared_residual,
+                    serial_assembly.squared_residual,
+                ),
+                (
+                    parallel_assembly.point_model_reduction,
+                    serial_assembly.point_model_reduction,
+                ),
+            ] {
+                assert!(
+                    (actual - expected).abs() <= 512.0 * f64::EPSILON * expected.abs().max(1.0)
+                );
+            }
         }
         assert_eq!(
             parallel_assembly.weak_point_count,
@@ -844,6 +960,69 @@ fn retained_pcg_meets_the_true_residual_guard() {
         assert!(evidence.terms <= IterativeSchurOptions::DEFAULT_MAXIMUM_ITERATIONS);
         assert!(oracle <= IterativeSchurOptions::DEFAULT_RELATIVE_TOLERANCE);
         assert!((oracle - evidence.relative_residual).abs() <= 1e-12 * oracle.max(1.0));
+    }
+}
+
+#[test]
+fn the_coarse_correction_solves_the_system_on_the_similarity_motions() {
+    use crate::kernel::multi_view::schur::{SIMILARITY_GENERATORS, camera_generators};
+    let fixture = fixture(32, 512, 8);
+    let (model, workspace, mut retained) = retained_fixture(&fixture, 1e-4);
+    let context = context(&fixture, model);
+    assert!(retained.factor_preconditioner(context, &workspace.core));
+    let CameraPreconditioner::TwoLevel { coarse, .. } = &mut retained.preconditioner else {
+        panic!("a calibrated retained solve has a coarse space");
+    };
+    let mut matvec_retained = retained_fixture(&fixture, 1e-4).2;
+    let core = &workspace.core;
+    coarse.prepare(
+        core.layout.variable_layout(&core.signature),
+        context.gauge,
+        context.poses,
+        |input, output| matvec_retained.apply_reduced_system(context, core, input, output),
+    );
+    let dimension = core.layout.dimension();
+    let right: Vec<_> = (0..dimension)
+        .map(|index| (0.29 * index as f64).sin())
+        .collect();
+    let (mut two_level, mut block_jacobi) = (vec![0.0; dimension], vec![0.0; dimension]);
+    let operator = retained.reduced_blocks();
+    let energy = retained
+        .preconditioner
+        .solve(operator, &right, &mut two_level, usize::MAX)
+        .expect("the two-level preconditioner reports the block-Jacobi energy");
+    retained
+        .preconditioner
+        .smoother()
+        .solve(operator, &right, &mut block_jacobi, usize::MAX);
+    assert_eq!(energy, dot(&right, &block_jacobi));
+    // The coarse term z_c = M⁻¹ r − B⁻¹ r solves Nᵀ S z_c = Nᵀ r: it alone is the Galerkin
+    // solution on N, which the complete M⁻¹ r, adding B⁻¹ r, is not.
+    let correction: Vec<_> = two_level
+        .iter()
+        .zip(&block_jacobi)
+        .map(|(two_level, block_jacobi)| two_level - block_jacobi)
+        .collect();
+    let mut product = vec![0.0; dimension];
+    retained.apply_reduced_system(context, core, &correction, &mut product);
+    let mut generators = vec![0.0; SIMILARITY_GENERATORS * dimension];
+    camera_generators(
+        core.layout.variable_layout(&core.signature),
+        context.gauge,
+        context.poses,
+        &mut generators,
+    );
+    for generator in generators.chunks_exact(dimension) {
+        let (projected, expected) = (dot(generator, &product), dot(generator, &right));
+        let scale = generator
+            .iter()
+            .zip(&right)
+            .map(|(generator, right)| (generator * right).abs())
+            .sum::<f64>();
+        assert!(
+            (projected - expected).abs() <= 1e-9 * scale,
+            "{projected:e} != {expected:e}"
+        );
     }
 }
 
@@ -1070,10 +1249,11 @@ fn calibrated_auto_solve_is_bitwise_stable_across_executor_widths() {
             )
             .expect("calibrated fixture solves");
             assert!(report.execution_decision.retained_threads().is_some());
-            // Executor width and its working-set cost are expected receipt
-            // differences, not numerical results. Normalize only those fields
-            // before comparing every remaining report value exactly.
+            // The executor width and the bytes reserved for it, including the column-owned
+            // materializer sized for the pool's workers, may differ; the budgeted bytes and every
+            // numerical result must not. Clear only those fields, then compare the rest exactly.
             report.execution_decision.retained_threads = None;
+            report.execution_decision.selected_workspace_bytes = 0;
             report.solver_working_set_bytes = 0;
             (poses, points, report)
         })
@@ -1098,12 +1278,182 @@ fn the_point_major_estimate_counts_one_candidate_metric_per_point() {
         .num_threads(4)
         .build()
         .expect("test pool is constructible");
-    let estimate = |points| pool.install(|| auto_point_major_bytes(32, 16, points, 138, 65_536));
+    let estimate =
+        |points| pool.install(|| auto_point_major_bytes(32, 16, points, 138, 65_536, |_| 0));
     assert!(estimate(POINT_COUNT) > POINT_COUNT * std::mem::size_of::<PointMetrics>());
     assert_eq!(
         estimate(POINT_COUNT + 1),
         estimate(POINT_COUNT) + std::mem::size_of::<PointMetrics>()
     );
+}
+
+/// Return the blocks, edges, offsets and dimensions of a self-calibrating reduced system: pose
+/// blocks of zero, gauge (5) and full dimension, then intrinsic groups of three, zero and two
+/// coordinates; pose `p` sees group `p mod 3`, with an edge when both are free. Each block is
+/// positive definite.
+fn split_test_blocks() -> (
+    Vec<PackedBlock>,
+    Vec<PoseIntrinsicEdge>,
+    Vec<usize>,
+    Vec<usize>,
+) {
+    let pose_dimensions = [0, 6, 5, 6, 6, 0, 6, 6, 6];
+    let group_dimensions = [3, 0, 2];
+    let dimensions: Vec<usize> = pose_dimensions
+        .into_iter()
+        .chain(group_dimensions)
+        .collect();
+    let offsets: Vec<usize> = dimensions
+        .iter()
+        .scan(0, |offset, &dimension| {
+            let start = *offset;
+            *offset += dimension;
+            Some(start)
+        })
+        .collect();
+    let value = |seed: usize| (0.37 * seed as f64).sin();
+    let blocks = dimensions
+        .iter()
+        .enumerate()
+        .map(|(block, &dimension)| {
+            let mut packed = PackedBlock::default();
+            for row in 0..dimension {
+                for column in 0..row {
+                    packed.add(row, column, 0.1 * value(31 * block + 7 * row + column));
+                }
+                packed.add(row, row, 2.0 + value(block + row).abs());
+            }
+            packed
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for (pose, &pose_dimension) in pose_dimensions.iter().enumerate() {
+        let group = pose % group_dimensions.len();
+        if pose_dimension > 0 && group_dimensions[group] > 0 {
+            let mut edge = PoseIntrinsicEdge::new(pose, pose_dimensions.len() + group);
+            for (index, value_slot) in edge.values.iter_mut().enumerate() {
+                *value_slot = value(101 * pose + index);
+            }
+            edges.push(edge);
+        }
+    }
+    (blocks, edges, offsets, dimensions)
+}
+
+#[test]
+fn split_reduction_and_block_solves_reproduce_the_whole_product_bitwise() {
+    let (blocks, edges, offsets, dimensions) = split_test_blocks();
+    let reduced = ReducedBlocks {
+        blocks: &blocks,
+        edges: &edges,
+        offsets: &offsets,
+        dimensions: &dimensions,
+    };
+    let dimension = offsets.last().unwrap() + dimensions.last().unwrap();
+    let input: Vec<_> = (0..dimension)
+        .map(|index| (0.11 * index as f64).cos())
+        .collect();
+    const SHARDS: usize = 5;
+    let partials: Vec<_> = (0..SHARDS * dimension)
+        .map(|index| (0.07 * index as f64).sin() * 1e3)
+        .collect();
+    // The serial reduction: the blocks, then the edges in order, then the partials of every
+    // coordinate in shard order.
+    let mut expected = vec![0.0; dimension];
+    for (block, (&offset, &block_dimension)) in blocks.iter().zip(offsets.iter().zip(&dimensions)) {
+        block.multiply_add(
+            &input[offset..offset + block_dimension],
+            &mut expected[offset..offset + block_dimension],
+            block_dimension,
+        );
+    }
+    for edge in &edges {
+        let pose_offset = offsets[edge.pose_block];
+        let intrinsic_offset = offsets[edge.intrinsic_block];
+        for pose_local in 0..dimensions[edge.pose_block] {
+            for intrinsic_local in 0..dimensions[edge.intrinsic_block] {
+                let value = edge.values[pose_local * 3 + intrinsic_local];
+                expected[pose_offset + pose_local] +=
+                    value * input[intrinsic_offset + intrinsic_local];
+                expected[intrinsic_offset + intrinsic_local] +=
+                    value * input[pose_offset + pose_local];
+            }
+        }
+    }
+    let coupling_scale = -1.0;
+    for (parameter, target) in expected.iter_mut().enumerate() {
+        let coupling: f64 = partials
+            .chunks(dimension)
+            .map(|partial| partial[parameter])
+            .sum();
+        *target += coupling_scale * coupling;
+    }
+    let expected: Vec<_> = expected.into_iter().map(f64::to_bits).collect();
+
+    let factors: Vec<BlockFactor> = blocks
+        .iter()
+        .zip(&dimensions)
+        .map(|(block, &block_dimension)| {
+            let mut factor = BlockFactor::default();
+            let curvature: Vec<_> = (0..block_dimension)
+                .map(|index| block.get(index, index))
+                .collect();
+            assert!(block_dimension == 0 || factor.factor(block, block_dimension, &curvature));
+            factor
+        })
+        .collect();
+    let mut whole_solution = vec![f64::NAN; dimension];
+    solve_blocks(
+        &factors,
+        &offsets,
+        &dimensions,
+        &input,
+        &mut whole_solution,
+        usize::MAX,
+    );
+    let whole_solution: Vec<_> = whole_solution.into_iter().map(f64::to_bits).collect();
+
+    let check = || {
+        for leaf_blocks in [1, 2, 3, 5, 8, usize::MAX] {
+            let mut output = vec![f64::NAN; dimension];
+            reduce_point_major_outputs(
+                reduced,
+                &partials,
+                dimension,
+                &input,
+                &mut output,
+                coupling_scale,
+                leaf_blocks,
+            );
+            let output: Vec<_> = output.into_iter().map(f64::to_bits).collect();
+            assert_eq!(
+                output, expected,
+                "reduction, leaves of {leaf_blocks} blocks"
+            );
+            let mut solution = vec![f64::NAN; dimension];
+            solve_blocks(
+                &factors,
+                &offsets,
+                &dimensions,
+                &input,
+                &mut solution,
+                leaf_blocks,
+            );
+            let solution: Vec<_> = solution.into_iter().map(f64::to_bits).collect();
+            assert_eq!(
+                solution, whole_solution,
+                "block Jacobi, leaves of {leaf_blocks} blocks"
+            );
+        }
+    };
+    #[cfg(feature = "parallel")]
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .expect("test pool is constructible")
+        .install(check);
+    #[cfg(not(feature = "parallel"))]
+    check();
 }
 
 #[test]

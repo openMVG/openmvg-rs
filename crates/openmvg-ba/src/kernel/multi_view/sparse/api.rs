@@ -13,22 +13,19 @@ use crate::numerics::refine::{Loss, RefinementStatus, StepRejections};
 
 use super::super::{CameraPoseVariables, MultiViewBundleAdjustmentError, ScaleGauge};
 
-/// Soft budget used when selecting a sparse BA execution strategy.
+/// Soft memory budget that Auto selects a sparse camera solver under.
 ///
-/// The budget covers solver-specific workspace owned and reported by OpenMVG BA.
-/// It is not a hard process-memory limit: allocator metadata, thread stacks,
-/// symbolic-factor internals, and caller-owned problem storage are excluded.
-/// When the selected iterative strategy was chosen because the direct estimate
-/// does not fit an explicit [`Self::Bytes`] budget, the workspace also refuses to
-/// build that direct storage later for an exact fallback, rank certificate, or
-/// covariance, and reports
-/// [`SparseBundleAdjustmentError::DirectStorageExceedsMemoryBudget`]. [`Self::Auto`]
-/// only guides the choice of strategy: it keeps the rank certificate and refuses
-/// no later storage.
+/// The budget covers the solver-specific workspace this crate allocates and reports. It is not
+/// a process-memory limit: allocator metadata, thread stacks, faer's symbolic-factor internals
+/// and the caller's problem storage are left out. When Auto selects an iterative solver because
+/// the direct estimate does not fit an explicit [`Self::Bytes`] budget, the workspace also
+/// refuses to build that direct storage later, for an exact fallback, a rank certificate or a
+/// covariance, and returns [`SparseBundleAdjustmentError::DirectStorageExceedsMemoryBudget`].
+/// [`Self::Auto`] only guides the choice: it keeps the rank certificate and refuses nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SparseWorkspaceMemoryBudget {
-    /// Use OpenMVG BA's conservative, platform-independent default budget.
+    /// The default budget, [`Self::AUTO_BYTES`] on every platform.
     #[default]
     Auto,
     /// Prefer strategies whose estimated solver-specific workspace fits this
@@ -39,10 +36,10 @@ pub enum SparseWorkspaceMemoryBudget {
 }
 
 impl SparseWorkspaceMemoryBudget {
-    /// Conservative solver-specific workspace budget used by [`Self::Auto`].
+    /// The budget of [`Self::Auto`]: 1 GiB.
     pub const AUTO_BYTES: usize = 1024 * 1024 * 1024;
 
-    /// Effective byte limit, or `None` for [`Self::Unbounded`].
+    /// Return the byte limit, or `None` for [`Self::Unbounded`].
     pub const fn effective_bytes(self) -> Option<usize> {
         match self {
             Self::Auto => Some(Self::AUTO_BYTES),
@@ -52,7 +49,7 @@ impl SparseWorkspaceMemoryBudget {
     }
 }
 
-/// Concrete sparse camera-system strategy selected at workspace construction.
+/// Camera solver of a sparse workspace, selected at construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SparseExecutionBackend {
@@ -64,7 +61,11 @@ pub enum SparseExecutionBackend {
     RecomputedIterativeSchur,
 }
 
-/// Stable explanation for a construction-time sparse execution choice.
+/// Why a sparse workspace runs its camera solver.
+///
+/// Under an explicit byte budget, Auto prefers a retained backend that fits with the storage of
+/// the final rank certificate beside it, and the reasons below read "fits" in that sense; a
+/// backend that fits only without that storage is taken only when none keeps the certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SparseExecutionReason {
@@ -73,19 +74,19 @@ pub enum SparseExecutionReason {
     /// Exact LLT was preferred and its estimate fits within four fifths of
     /// the effective budget.
     DirectFitsBudget,
-    /// The caller explicitly removed the Auto memory constraint, so exact LLT
-    /// remains the preferred primary backend.
+    /// The budget is [`SparseWorkspaceMemoryBudget::Unbounded`], so Auto keeps exact LLT.
     UnboundedPrefersDirect,
     /// Direct storage exceeded the budget, while cached retained Schur fit.
     DirectExceedsBudget,
     /// Full-precision cached rows exceeded the budget, while compact `f32`
     /// rows fit and avoid analytic recomputation during every PCG iteration.
     CompressedCachedRetainedFitsBudget,
-    /// The calibrated workload crossed the measured retained-Schur speed
-    /// frontier and its cached workspace still fits the soft budget.
+    /// One factorization of the reduced camera system costs more multiply-adds per cross-row
+    /// column than Auto's speed frontier, measured on paired timings of both solvers, so PCG is
+    /// the faster one; its cached workspace fits the budget.
     WorkloadPrefersCachedRetained,
     /// Cached retained storage also exceeded the budget, so calibrated BA
-    /// selected analytic recomputation.
+    /// selected analytic recomputation, which fits it.
     CachedRetainedExceedsBudget,
     /// The lowest-memory backend supported by this problem was selected even
     /// though its estimate exceeds the soft budget.
@@ -93,7 +94,7 @@ pub enum SparseExecutionReason {
 }
 
 impl SparseExecutionReason {
-    /// Short human-readable explanation suitable for reports and logs.
+    /// Return a short explanation for reports and logs.
     #[cfg(feature = "unstable-internals")]
     pub const fn description(self) -> &'static str {
         match self {
@@ -109,10 +110,11 @@ impl SparseExecutionReason {
                 "compact cached retained Schur fits the budget and avoids cross-row recomputation"
             }
             Self::WorkloadPrefersCachedRetained => {
-                "the calibrated workload crosses the measured retained-Schur speed frontier"
+                "the workload crosses the measured retained-Schur speed frontier"
             }
             Self::CachedRetainedExceedsBudget => {
-                "cached retained Schur also exceeds the budget, so cross rows are recomputed"
+                "cached retained Schur also exceeds the budget or leaves no room for the rank \
+                 certificate, so cross rows are recomputed within it"
             }
             Self::LowestMemoryBackend => {
                 "the lowest-memory supported backend was selected despite exceeding the soft budget"
@@ -121,12 +123,11 @@ impl SparseExecutionReason {
     }
 }
 
-/// Immutable receipt describing how one sparse workspace will execute.
+/// How a sparse workspace solves its camera systems, decided once at construction.
 ///
-/// Automatic selection is resolved exactly once during workspace construction.
-/// Nonlinear iterations never oscillate between the listed primary backends;
-/// the exact LLT fallback, taken when a PCG step fails its residual or curvature
-/// check, remains a correctness mechanism of iterative Schur.
+/// Every iteration of every solve uses the selected backend. The exact LLT fallback of an
+/// iterative backend, taken when a PCG solve fails its residual or curvature check, does not
+/// change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparseExecutionDecision {
     pub(super) automatic: bool,
@@ -149,7 +150,8 @@ impl SparseExecutionDecision {
         self.automatic
     }
 
-    /// Requested soft workspace-memory policy.
+    /// Requested memory budget; [`SparseWorkspaceMemoryBudget::Unbounded`] for an explicit
+    /// backend.
     #[cfg(feature = "unstable-internals")]
     pub const fn memory_budget(self) -> SparseWorkspaceMemoryBudget {
         self.memory_budget
@@ -160,78 +162,84 @@ impl SparseExecutionDecision {
         self.selected_backend
     }
 
-    /// Stable reason for the selection.
+    /// Reason for the selection.
     #[cfg(feature = "unstable-internals")]
     pub const fn reason(self) -> SparseExecutionReason {
         self.reason
     }
 
-    /// Conservative direct-workspace estimate used by Auto, when available.
+    /// Direct-workspace estimate used by Auto, when available: the fill of the reduced pattern
+    /// alone, which the exact factor can exceed.
     #[cfg(feature = "unstable-internals")]
     pub const fn estimated_direct_bytes(self) -> Option<usize> {
         self.estimated_direct_bytes
     }
 
-    /// Cached retained-Schur estimate used by Auto, when available.
+    /// Cached retained-Schur estimate used by Auto, when available, with the direct storage of its
+    /// exact systems unless the budget refuses that storage to the exact fallback steps.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn estimated_cached_retained_bytes(self) -> Option<usize> {
         self.estimated_cached_retained_bytes
     }
 
-    /// Recomputed retained-Schur estimate used by calibrated Auto, when
-    /// available. Grouped radial self-calibration does not currently support
-    /// this backend.
+    /// Recomputed retained-Schur estimate used by Auto, with the direct storage of its exact
+    /// systems as for [`Self::estimated_cached_retained_bytes`]; `None` for self-calibration,
+    /// which has no recomputed backend.
     #[cfg(feature = "unstable-internals")]
     pub const fn estimated_recomputed_retained_bytes(self) -> Option<usize> {
         self.estimated_recomputed_retained_bytes
     }
 
-    /// Solver-specific workspace bytes actually reserved after construction.
+    /// Solver-specific workspace bytes reserved by construction.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn selected_workspace_bytes(self) -> usize {
         self.selected_workspace_bytes
     }
 
-    /// [`Self::selected_workspace_bytes`] with every Auto worker the topology admits: equal on
-    /// a pool at least that wide, larger on a narrower one, which allocates fewer workers.
-    /// Budget checks compare this figure, so they decide alike on every host.
+    /// Bytes the budget checks compare, so that they decide alike on every host.
+    ///
+    /// This is [`Self::selected_workspace_bytes`] plus what construction counts without
+    /// allocating it: the scratch of every Auto worker the topology admits, which a narrower
+    /// pool leaves out, and what a retained operator allocates later, the column-owned
+    /// materializer of its cached rows on a pool and the direct storage of its exact systems
+    /// (the reduced values, the factor and its scratch), unless an explicit budget excluded that
+    /// storage. It leaves out the index structures of the exact system (the reduced pattern, its
+    /// assembly scatter and faer's symbolic factor), so a solve's working set can exceed it.
     pub const fn budgeted_workspace_bytes(self) -> usize {
         self.budgeted_workspace_bytes
     }
 
-    /// Resolved deterministic direct-assembly worker count.
+    /// Column-owned direct-assembly worker count, or `None` for serial assembly.
     #[cfg(feature = "unstable-internals")]
     pub const fn direct_assembly_threads(self) -> Option<usize> {
         self.direct_assembly_threads
     }
 
-    /// Resolved retained-Schur worker count.
+    /// Parallel retained-Schur worker count, or `None` for a serial operator.
     #[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
     pub const fn retained_threads(self) -> Option<usize> {
         self.retained_threads
     }
 }
 
-/// Memory/speed policy for recovering eliminated point steps.
+/// How the eliminated point steps are recovered after the camera solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SparsePointBackSubstitution {
-    /// Cache `V^-1 g` and `V^-1 W'` during Schur assembly. This avoids a
-    /// second point linearization and is the default speed-oriented policy.
+    /// Cache `V̂⁻¹ g` and the rows of `V̂⁻¹ Wᵀ` during assembly, which saves a second point
+    /// linearization; the default.
     #[default]
     Cached,
-    /// Recompute point Jacobians after the camera solve. This uses less
-    /// workspace memory at the cost of an additional linearization pass.
+    /// Re-linearize each track after the camera solve, which uses less memory.
     Recompute,
 }
 
-/// Execution policy for forming an explicit direct Schur complement.
+/// How the direct solver assembles the reduced camera system.
 ///
-/// This policy affects numeric assembly only. The reduced camera matrix is
-/// always factorized and solved by faer on the calling thread, because faer's
-/// parallel factorization can change its bits with the worker count and
-/// allocates during warm solves. A parallel assembly pool also runs the
-/// Householder passes of the exact dense camera-rank certificate, whose result
-/// is bitwise the same on any pool.
+/// This policy affects the assembly only. The reduced system is factored by faer's sparse
+/// Cholesky on the calling thread or, from 512 rows when its factor is nearly dense, as dense
+/// tiles on the current Rayon pool (`SparseCholesky::analyze_tiled`). Both give the same bits at
+/// every thread count, which faer's own parallel factorization does not; the solves run on the
+/// calling thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectSchurAssembly {
     /// Assemble serially in point-major order.
@@ -253,23 +261,18 @@ pub enum DirectSchurAssembly {
         /// Fixed positive worker count.
         threads: usize,
     },
-    /// Resolve serial versus parallel assembly once from topology, available
-    /// parallelism, and a bounded auxiliary-memory policy.
+    /// Choose serial or column-owned assembly once, from the topology and a memory cap.
     ///
-    /// The recommended cap is 16 workers for ordinary problems and 32 for
-    /// large coupling or observation workloads. The active Rayon pool is a
-    /// hard upper bound, and Auto will reduce the worker count or select the
-    /// serial path rather than exceed 256 MiB of accounted direct-assembly
-    /// buffers. Thread stacks and Rayon runtime state are excluded.
-    ///
-    /// Column-owned assembly is faster than serial even on one worker, so
-    /// builds without the `parallel` feature apply the same size and memory
-    /// rules with a single worker. Column-owned results do not depend on the
-    /// worker count.
+    /// Auto runs at most 16 workers, or 32 for large coupling or observation counts, and never
+    /// more than the active Rayon pool has. It reduces the worker count, or assembles serially,
+    /// rather than exceed 256 MiB of assembly buffers; thread stacks and Rayon's own state are
+    /// not counted. Column-owned assembly beats serial assembly even on one worker, so builds
+    /// without the `parallel` feature apply the same rules with one worker. The result does not
+    /// depend on the worker count.
     Auto,
 }
 
-/// Camera-system solver used by the sparse bundle-adjustment workspace.
+/// Camera solver of a sparse workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SparseCameraSolver {
     /// Exact sparse Cholesky through faer; the default.
@@ -277,23 +280,18 @@ pub enum SparseCameraSolver {
     DirectLlt,
     /// Retained Schur-PCG to a relative residual, with an exact LLT fallback.
     ///
-    /// The solver retains compact point and camera blocks and avoids forming
-    /// the Schur matrix on successful attempts. Schur-Jacobi-preconditioned
-    /// PCG evaluates at most 600 iterations by default and accepts a
-    /// recomputed residual of at most 1% by default, relative in the
-    /// preconditioned norm for calibrated cameras and in `‖r‖/‖b‖` with
-    /// intrinsic groups. Both controls are
-    /// configurable through [`IterativeSchurOptions`]. A nonlinear rejection
-    /// is retried by LM at higher damping; only a failed linear
-    /// residual/curvature guard uses exact LLT. Direct numerical storage is
-    /// allocated lazily for that fallback and final rank diagnostics, then reused. Call
-    /// `SparseWorkspace::try_reserve_direct_storage` before
-    /// solving when allocation-free fallback and diagnostics are required. If
-    /// unreserved lazy fallback storage cannot be prepared after an earlier
-    /// accepted step, that linear attempt is rejected instead of returning a
-    /// non-atomic error after caller state has changed, and
-    /// [`SparseBundleAdjustmentReport::unavailable_direct_fallback_steps`]
-    /// records it.
+    /// The solver keeps the point and camera blocks and does not form `S` when PCG succeeds.
+    /// By default it runs at most 600 iterations and accepts a recomputed residual of at most
+    /// 1e-2, relative in the preconditioned norm for calibrated cameras and as `‖r‖/‖b‖` with
+    /// intrinsic groups ([`IterativeSchurOptions`]). A step the gain test rejects is retried at
+    /// higher damping; only a PCG solve that fails its residual or curvature check falls back
+    /// to LLT. The direct storage of that fallback and of the final rank certificate is
+    /// allocated at first use and then reused; the budget counts it from construction. Call
+    /// `SparseWorkspace::try_reserve_direct_storage` before solving to keep the solve
+    /// allocation-free. When that storage cannot be allocated after an accepted step, the
+    /// attempt is rejected rather than returning an error with the caller's state already
+    /// changed, and [`SparseBundleAdjustmentReport::unavailable_direct_fallback_steps`] counts
+    /// it.
     IterativeSchur,
 }
 
@@ -312,35 +310,29 @@ impl SparseCameraSolver {
     }
 }
 
-/// Retained Schur-operator policy used by
-/// [`SparseCameraSolver::IterativeSchur`].
+/// How the retained operator of [`SparseCameraSolver::IterativeSchur`] applies `S`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RetainedSchurMatvec {
-    /// Fused point-major operator. This is the compatibility default and is
-    /// fastest for small visibility graphs.
+    /// Serial fused point-major operator; the default.
     #[default]
     Fused,
-    /// Recompute weighted analytic point/camera cross rows on every operator
-    /// application instead of retaining `V^-1 W'` rows.
+    /// Recompute the point-camera cross rows from the tracks on every product instead of
+    /// caching the rows of `V̂⁻¹ Wᵀ`.
     ///
-    /// This serial policy minimizes point-cache memory at the cost of repeated
-    /// projection and Jacobian evaluation. Retained-cross precision is ignored,
-    /// and self-calibration supports it through the same analytic radial
-    /// linearization. [`Self::Auto`] never resolves to it, but the automatic
-    /// calibrated execution plan selects it (or [`Self::RecomputedParallel`])
-    /// when cached iterative storage exceeds the workspace memory budget.
+    /// This serial operator needs the least point storage and re-evaluates projections and
+    /// Jacobians on every product. It ignores [`RetainedCrossPrecision`], and self-calibration
+    /// supports it through the same analytic radial linearization. [`Self::Auto`] never
+    /// resolves to it; Auto's calibrated plan selects it, or [`Self::RecomputedParallel`], when
+    /// the cached rows exceed the memory budget.
     Recomputed,
-    /// Parallel recomputation with one preallocated camera accumulator and
-    /// analytic-Jacobian scratch arena per shard.
+    /// Parallel recomputation, with a preallocated camera accumulator and Jacobian scratch per
+    /// shard; calibrated cameras only.
     ///
-    /// The shards are observation-balanced point ranges that the topology
-    /// alone defines, reduced in shard order, so the result does not depend on
-    /// `threads`. With the `parallel` feature, a persistent fixed-size Rayon
-    /// pool executes the operator; without it the same shards run in order.
-    /// [`Self::Auto`]
-    /// never resolves to it; the automatic calibrated execution plan selects it
-    /// under the memory budget when parallel workers fit. `threads` must be
-    /// positive. Parallel recomputation is currently calibrated-BA only.
+    /// The shards are observation-balanced point ranges that the topology alone defines,
+    /// reduced in shard order, so the result does not depend on `threads`. With the `parallel`
+    /// feature a persistent pool of `threads` workers runs them; without it they run in order.
+    /// [`Self::Auto`] never resolves to it; Auto's calibrated plan selects it under the memory
+    /// budget when parallel workers fit. `threads` must be positive.
     RecomputedParallel {
         /// Fixed positive worker count.
         threads: usize,
@@ -361,34 +353,30 @@ pub enum RetainedSchurMatvec {
         /// Fixed positive worker count.
         threads: usize,
     },
-    /// Resolve once from topology and available parallelism at workspace
-    /// construction. The gate keeps the fused path below 32,768
-    /// observations and otherwise selects point-major execution. Eligible
-    /// problems retain the same numerical shards at one thread so their
-    /// arithmetic is stable across executor widths. With the `parallel`
-    /// feature, the active Rayon pool size and a conservative parallel-scratch
-    /// budget bound the executor to at most 32 workers and 128 MiB. Without
-    /// that feature, Auto remains fused; explicit parallel policies run their
-    /// shards in order.
+    /// Choose once at construction: fused below 32 768 observations, point-major from there.
+    ///
+    /// A point-major problem keeps the same shards at one thread, so its arithmetic does not
+    /// depend on the executor width. With the `parallel` feature the executor runs at most 32
+    /// workers, no more than the active Rayon pool, within 128 MiB of scratch. Without that
+    /// feature Auto stays fused, and explicit parallel policies run their shards in order.
     Auto,
 }
 
-/// Storage precision for retained `V^-1 W'` point-to-camera rows.
+/// Storage precision of the cached rows of `V̂⁻¹ Wᵀ`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RetainedCrossPrecision {
-    /// Preserve the full `f64` linearization. This is the default.
+    /// Full `f64` rows; the default.
     #[default]
     F64,
-    /// Store transformed cross rows as `f32` and widen them in operator use.
+    /// Rows stored as `f32` and widened to `f64` in each product.
     ///
-    /// Gradients, point/camera Hessians, Krylov vectors, reductions, damping,
-    /// and nonlinear state remain `f64`. This option reduces the dominant
-    /// retained-row cache but can change PCG convergence and the nonlinear
-    /// trajectory slightly.
+    /// Gradients, point and camera blocks, Krylov vectors, reductions, damping and the state
+    /// stay `f64`. The rows take half the memory; PCG convergence and the LM trajectory can
+    /// change slightly. The final rank certificate reassembles in `f64`.
     F32,
 }
 
-/// Construction-time controls for residual-bounded iterative Schur-PCG.
+/// Construction-time controls of retained Schur-PCG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IterativeSchurOptions {
     maximum_iterations: usize,
@@ -400,13 +388,13 @@ pub struct IterativeSchurOptions {
 }
 
 impl IterativeSchurOptions {
-    /// Default finite guard used by the iterative camera solve.
+    /// Default PCG iteration budget.
     pub const DEFAULT_MAXIMUM_ITERATIONS: usize = 600;
-    /// Default accepted relative residual for the PCG camera solve.
+    /// Default accepted relative PCG residual.
     pub const DEFAULT_RELATIVE_TOLERANCE: f64 = 1e-2;
 
-    /// Default options: 600 PCG iterations, the fused retained operator,
-    /// full-precision cross rows, and exact final camera-rank diagnostics.
+    /// Return the default options: 600 PCG iterations, a relative residual of 1e-2, the LLT
+    /// fallback, the fused operator, `f64` rows, and the final camera-rank certificate.
     pub const fn new() -> Self {
         Self {
             maximum_iterations: Self::DEFAULT_MAXIMUM_ITERATIONS,
@@ -418,7 +406,7 @@ impl IterativeSchurOptions {
         }
     }
 
-    /// Set the finite PCG iteration guard. Zero is rejected at construction.
+    /// Set the PCG iteration budget; zero is rejected at workspace construction.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn with_maximum_iterations(mut self, maximum_iterations: usize) -> Self {
         self.maximum_iterations = maximum_iterations;
@@ -431,57 +419,52 @@ impl IterativeSchurOptions {
     /// measured as `√(rᵀM⁻¹r / bᵀM⁻¹b)`, with `M` the block-diagonal
     /// preconditioner; with intrinsic groups as `‖r‖/‖b‖`.
     ///
-    /// Values must be finite and strictly between zero and one. Invalid
-    /// values are reported when the workspace is constructed. If a step first
-    /// meets the outer step or cost tolerance with a looser residual, the
-    /// solver confirms convergence with a true residual of at most `1e-6`,
-    /// tightened to the square root of the outer relative-cost tolerance (or
-    /// this configured tolerance when it is stricter).
+    /// Values must be finite and strictly between zero and one; workspace construction rejects
+    /// others. A step that meets the outer step or cost test with a looser residual is confirmed
+    /// by a solve to `min(1e-6, √relative_cost)`, or to this tolerance when it is smaller.
     pub const fn with_relative_tolerance(mut self, relative_tolerance: f64) -> Self {
         self.relative_tolerance_bits = relative_tolerance.to_bits();
         self
     }
 
-    /// Select whether a failed PCG guard materializes and solves the exact
-    /// reduced system at the same damping.
+    /// Set whether a PCG solve that fails its residual or curvature check falls back to the
+    /// exact system at the same damping.
     ///
-    /// Disabling fallback turns that event into a rejected LM attempt, which
-    /// increases damping before retrying PCG. This avoids unexpectedly large
-    /// sparse-matrix allocations and factorizations on memory-constrained
-    /// problems while preserving the last accepted nonlinear state.
+    /// Without the fallback, that solve rejects the LM step, which raises the damping before
+    /// PCG runs again, so a memory-constrained problem never materializes or factors `S` for a
+    /// step.
     pub const fn with_direct_fallback(mut self, enabled: bool) -> Self {
         self.direct_fallback = enabled;
         self
     }
 
-    /// Set the retained matrix-vector execution policy.
+    /// Set the retained operator.
     #[cfg(any(test, feature = "unstable-internals", feature = "parallel"))]
     pub const fn with_matvec(mut self, matvec: RetainedSchurMatvec) -> Self {
         self.matvec = matvec;
         self
     }
 
-    /// Select storage precision for retained transformed cross rows.
+    /// Set the storage precision of the cached rows.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn with_cross_precision(mut self, cross_precision: RetainedCrossPrecision) -> Self {
         self.cross_precision = cross_precision;
         self
     }
 
-    /// Select exact final camera-rank diagnostics.
+    /// Set whether the solve ends with the camera-rank certificate
+    /// ([`SparseCameraRankAssessment`]), one sparse LLT of the undamped reduced system.
     ///
-    /// Small reduced systems use a dense, diagonally equilibrated Jacobi
-    /// eigenspectrum; larger systems use sparse LLT probes. Disabling this
-    /// avoids the associated diagnostic storage and work when every PCG
-    /// attempt succeeds. Exact LLT is still prepared lazily if fallback is
-    /// required, and point-block diagnostics remain available.
+    /// Without it, a solve whose PCG attempts all succeed needs no direct storage, and reports
+    /// [`SparseCameraRankAssessment::NotAssessed`]. The LLT fallback still allocates that
+    /// storage when it runs, and the point-block diagnostics stay.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn with_exact_camera_rank_diagnostics(mut self, enabled: bool) -> Self {
         self.exact_camera_rank_diagnostics = enabled;
         self
     }
 
-    /// Configured finite PCG iteration guard.
+    /// Configured PCG iteration budget.
     pub const fn maximum_iterations(self) -> usize {
         self.maximum_iterations
     }
@@ -491,22 +474,22 @@ impl IterativeSchurOptions {
         f64::from_bits(self.relative_tolerance_bits)
     }
 
-    /// Whether failed PCG guards use exact direct fallback.
+    /// Whether a failed PCG solve falls back to exact LLT.
     pub const fn direct_fallback(self) -> bool {
         self.direct_fallback
     }
 
-    /// Configured retained matrix-vector execution policy.
+    /// Configured retained operator.
     pub const fn matvec(self) -> RetainedSchurMatvec {
         self.matvec
     }
 
-    /// Configured retained transformed-cross storage precision.
+    /// Configured storage precision of the cached rows.
     pub const fn cross_precision(self) -> RetainedCrossPrecision {
         self.cross_precision
     }
 
-    /// Whether the final reduced camera system receives an exact rank assessment.
+    /// Whether the solve ends with the camera-rank certificate.
     pub const fn exact_camera_rank_diagnostics(self) -> bool {
         self.exact_camera_rank_diagnostics
     }
@@ -518,40 +501,38 @@ impl Default for IterativeSchurOptions {
     }
 }
 
-/// Valid construction policies for a sparse workspace.
+/// Camera solver and its controls for a sparse workspace.
 ///
-/// This is the compact alternative to backend-specific constructors. Each
-/// variant contains only controls that the selected camera solver uses.
+/// Each variant holds only the controls its solver uses.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseWorkspaceOptions {
-    /// Select exact LLT, cached retained Schur, or calibrated cross-row
-    /// recomputation once from topology and a soft workspace-memory budget.
+    /// Exact LLT, cached retained Schur, or recomputed rows (calibrated cameras only), chosen
+    /// once from the topology and a memory budget.
     Auto {
-        /// Solver-specific workspace-memory policy.
+        /// Memory budget of the choice.
         memory_budget: SparseWorkspaceMemoryBudget,
-        /// Relative PCG residual used when automatic planning selects Schur-PCG.
+        /// Bits of the relative PCG residual used when Auto selects retained Schur.
         iterative_relative_tolerance_bits: u64,
     },
     /// Exact sparse Cholesky with an explicit point recovery policy.
     Direct {
-        /// Memory/speed policy used after the camera solve.
+        /// Recovery of the point steps.
         point_back_substitution: SparsePointBackSubstitution,
     },
     /// Exact sparse Cholesky with an explicit direct-assembly policy.
     DirectWithAssembly {
-        /// Memory/speed policy used after the camera solve.
+        /// Recovery of the point steps.
         point_back_substitution: SparsePointBackSubstitution,
-        /// Serial, fixed-worker, or topology-selected Schur assembly.
+        /// Serial, fixed-worker, or topology-selected assembly.
         assembly: DirectSchurAssembly,
     },
-    /// Residual-bounded retained Schur-PCG.
+    /// Retained Schur-PCG.
     IterativeSchur(IterativeSchurOptions),
 }
 
 impl SparseWorkspaceOptions {
-    /// Automatically select a primary backend with the conservative default
-    /// workspace-memory policy.
+    /// Return Auto under the default memory budget.
     #[cfg(feature = "unstable-internals")]
     pub const fn auto() -> Self {
         Self::Auto {
@@ -561,8 +542,7 @@ impl SparseWorkspaceOptions {
         }
     }
 
-    /// Automatically select a primary backend with an explicit soft
-    /// workspace-memory policy.
+    /// Return Auto under `memory_budget`.
     #[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
     pub const fn auto_with_memory_budget(memory_budget: SparseWorkspaceMemoryBudget) -> Self {
         Self::Auto {
@@ -572,7 +552,7 @@ impl SparseWorkspaceOptions {
         }
     }
 
-    /// Automatically select a backend with an explicit Schur-PCG residual bound.
+    /// Return Auto under `memory_budget`, with `relative_tolerance` for retained Schur.
     pub const fn auto_with_iterative_relative_tolerance(
         memory_budget: SparseWorkspaceMemoryBudget,
         relative_tolerance: f64,
@@ -583,14 +563,14 @@ impl SparseWorkspaceOptions {
         }
     }
 
-    /// Exact LLT with the speed-oriented cached point recovery policy.
+    /// Return exact LLT with cached point steps.
     pub const fn direct() -> Self {
         Self::Direct {
             point_back_substitution: SparsePointBackSubstitution::Cached,
         }
     }
 
-    /// Exact LLT with an explicit point recovery policy.
+    /// Return exact LLT with `point_back_substitution`.
     #[cfg(feature = "unstable-internals")]
     pub const fn direct_with_point_back_substitution(
         point_back_substitution: SparsePointBackSubstitution,
@@ -600,7 +580,7 @@ impl SparseWorkspaceOptions {
         }
     }
 
-    /// Exact LLT with an explicit direct-Schur assembly policy.
+    /// Return exact LLT with `point_back_substitution` and `assembly`.
     pub const fn direct_with_assembly(
         point_back_substitution: SparsePointBackSubstitution,
         assembly: DirectSchurAssembly,
@@ -611,7 +591,7 @@ impl SparseWorkspaceOptions {
         }
     }
 
-    /// Exact LLT with cached point recovery and a fixed parallel assembler.
+    /// Return exact LLT with cached point steps and `threads` assembly workers.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn direct_parallel(threads: usize) -> Self {
         Self::direct_with_assembly(
@@ -620,7 +600,7 @@ impl SparseWorkspaceOptions {
         )
     }
 
-    /// Exact LLT with cached point recovery and topology-selected assembly.
+    /// Return exact LLT with cached point steps and [`DirectSchurAssembly::Auto`].
     #[cfg(any(feature = "unstable-internals", feature = "parallel"))]
     pub const fn direct_auto() -> Self {
         Self::direct_with_assembly(
@@ -629,28 +609,20 @@ impl SparseWorkspaceOptions {
         )
     }
 
-    /// Residual-bounded retained Schur-PCG with explicit controls.
+    /// Return retained Schur-PCG with `options`.
     pub const fn iterative_schur(options: IterativeSchurOptions) -> Self {
         Self::IterativeSchur(options)
     }
 
-    /// Low-memory calibrated Schur-PCG with explicit parallelism.
+    /// Return low-memory retained Schur-PCG for calibrated cameras on `threads` workers.
     ///
-    /// Analytic point/camera cross rows and point back-substitution are
-    /// recomputed instead of cached, and exact final camera-rank diagnostics
-    /// are disabled. Exact LLT storage may still be allocated lazily if a PCG
-    /// residual or curvature guard requires fallback. Each topology shard
-    /// preallocates its own camera-side scratch; `threads` sets only the
-    /// executor width and must be positive.
-    /// Successful purely iterative solves report
-    /// [`SparseCameraRankAssessment::NotAssessed`]; commit-gated SfM workflows
-    /// requiring affirmative rank evidence should configure
-    /// [`IterativeSchurOptions`] explicitly with exact diagnostics enabled.
-    ///
-    /// This is equivalent to [`Self::iterative_schur`] with
-    /// [`RetainedSchurMatvec::RecomputedParallel`] and exact camera-rank
-    /// diagnostics disabled. Construct [`IterativeSchurOptions`] directly
-    /// when the PCG iteration or residual controls also need tuning.
+    /// This is [`Self::iterative_schur`] with [`RetainedSchurMatvec::RecomputedParallel`] and
+    /// without the camera-rank certificate: the cross rows and the point steps are recomputed
+    /// rather than cached, and a solve whose PCG attempts all succeed reports
+    /// [`SparseCameraRankAssessment::NotAssessed`]. The LLT fallback can still allocate the
+    /// direct storage. `threads` sets the executor width only and must be positive. A caller
+    /// that needs the rank certificate, or other PCG controls, builds
+    /// [`IterativeSchurOptions`] itself.
     #[cfg(feature = "unstable-internals")]
     pub const fn low_memory(threads: usize) -> Self {
         Self::IterativeSchur(
@@ -660,11 +632,8 @@ impl SparseWorkspaceOptions {
         )
     }
 
-    /// Explicit camera-system solver requested by this construction policy.
-    ///
-    /// Returns `None` for [`Self::Auto`] because its concrete backend is
-    /// topology-dependent; inspect the constructed workspace's execution
-    /// decision instead.
+    /// Return the requested camera solver, or `None` for [`Self::Auto`], whose choice depends
+    /// on the topology: read it from the workspace's [`SparseExecutionDecision`].
     #[cfg(feature = "unstable-internals")]
     pub const fn camera_solver(self) -> Option<SparseCameraSolver> {
         match self {
@@ -683,7 +652,7 @@ impl Default for SparseWorkspaceOptions {
     }
 }
 
-/// Linear camera-step evidence accumulated by one sparse BA solve.
+/// How the camera steps of one sparse solve were computed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseCameraSolveQuality {
     /// Every camera step passed to nonlinear acceptance used exact LLT, or no
@@ -765,9 +734,8 @@ impl SparseBundleAdjustmentDiagnostics {
 
     /// Whether no camera or point degeneracy was detected.
     ///
-    /// This returns true for [`SparseCameraRankAssessment::NotAssessed`] when
-    /// all eliminated point blocks are valid; inspect `camera_rank` when an
-    /// affirmative exact camera-rank result is required.
+    /// This returns true for [`SparseCameraRankAssessment::NotAssessed`] when every point block
+    /// is valid; read [`Self::pose_rank`] when the camera rank must be certified.
     pub const fn is_well_constrained(self) -> bool {
         !matches!(
             self.pose_rank,
@@ -1042,7 +1010,7 @@ pub enum SparseBundleAdjustmentError {
         allow(dead_code, reason = "reachable only through a parallel policy")
     )]
     RetainedSchurThreadPoolBuild,
-    /// Parallel recomputed cross rows are not implemented for self-calibration.
+    /// Parallel recomputed cross rows require fixed intrinsics.
     RecomputedSchurUnsupportedForSelfCalibration,
     /// A zero PCG iteration guard was requested.
     IterativeSchurIterationsMustBePositive,
@@ -1111,7 +1079,7 @@ impl fmt::Display for SparseBundleAdjustmentError {
                 formatter.write_str("the retained Schur worker pool could not be constructed")
             }
             Self::RecomputedSchurUnsupportedForSelfCalibration => formatter.write_str(
-                "parallel recomputed Schur cross rows are not implemented for self-calibration",
+                "parallel recomputed Schur cross rows require fixed intrinsics",
             ),
             Self::IterativeSchurIterationsMustBePositive => {
                 formatter.write_str("iterative Schur requires at least one PCG iteration")

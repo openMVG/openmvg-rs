@@ -15,6 +15,8 @@ use crate::{
     SolveError, SolveReport, SolveStatus, StationarityAudit,
 };
 
+/// The solve error of a failed [`crate::Solution`] construction: a gauge that rounding keeps from
+/// its requested precision is numerical, anything else internal.
 pub(super) fn map_solution_error(error: crate::SolutionError) -> SolveError {
     match error {
         crate::SolutionError::GaugePrecisionLimited => SolveError::Numerical(error.to_string()),
@@ -22,6 +24,8 @@ pub(super) fn map_solution_error(error: crate::SolutionError) -> SolveError {
     }
 }
 
+/// The checked report of a kernel solve, with the observability details of the post-solve
+/// `preflight` when one ran, else of the kernel's exact rank assessment.
 pub(super) fn solve_report(
     report: &SparseBundleAdjustmentReport,
     preflight: Option<NativePreflight>,
@@ -65,6 +69,8 @@ pub(super) fn solve_report(
     } else if let Some(details) = assessed_observability_details(report, observability) {
         diagnostics = diagnostics.with_observability_details(details);
     }
+    // The kernel's RMSE averages over residual components, two per observation; the report's
+    // averages over observations.
     SolveReport::try_new(
         status,
         report.iteration_count,
@@ -186,6 +192,7 @@ fn linear_solver(backend: SparseExecutionBackend) -> LinearSolver {
     }
 }
 
+/// The solve error of a kernel error: resource exhaustion, or a numerical failure.
 pub(super) fn map_native_error(
     error: crate::kernel::multi_view::sparse::SparseBundleAdjustmentError,
 ) -> SolveError {

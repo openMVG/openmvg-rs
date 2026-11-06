@@ -132,7 +132,7 @@ fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
     );
     assert_eq!(
         recomputed.execution_decision().reason(),
-        SparseExecutionReason::CachedRetainedExceedsBudget
+        SparseExecutionReason::LowestMemoryBackend
     );
     assert_eq!(
         recomputed.initial_damping(),

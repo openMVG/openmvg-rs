@@ -317,7 +317,7 @@ pub(super) struct DirectReducedAssemblyMut<'a> {
 
 /// Reusable direct-Schur executor and reduced-block incidence index.
 ///
-/// Construction is allowed to allocate. [`Self::materialize`] reads this
+/// Construction allocates. [`Self::materialize`] reads this
 /// topology, point factors, and transformed cross rows, writes only its
 /// preallocated edge slots, and gives every CSC block column to exactly one
 /// deterministic partition.

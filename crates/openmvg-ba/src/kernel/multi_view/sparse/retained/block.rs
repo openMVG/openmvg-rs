@@ -201,7 +201,8 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
 }
 
 /// The Cholesky factor of a [`PackedSymmetricCameraBlock`] after Jacobi scaling:
-/// `A = D L Lᵀ D`, with `D` the square roots of the diagonal and `L` packed like the block.
+/// `A = D L Lᵀ D`, with `D` the square roots of the floored diagonal and `L` packed like the
+/// block.
 #[derive(Clone)]
 pub(crate) struct PackedCameraBlockFactor<const MAX_DIMENSION: usize, const STORAGE: usize> {
     lower: [f64; STORAGE],
@@ -227,28 +228,31 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     PackedCameraBlockFactor<MAX_DIMENSION, STORAGE>
 {
     /// Factor the leading `dimension` coordinates of `matrix`; false when the dimension is out of
-    /// range, a value is not finite, or a scaled pivot is not above `64 ε`.
+    /// range, `curvature` is shorter, a value is not finite, a curvature is not positive, or a
+    /// scaled pivot is not above `64 ε`.
     ///
-    /// The scaling makes the pivot test relative to each coordinate's own scale; a diagonal
-    /// entry below `64 ε` times the largest is scaled by that floor instead.
+    /// `curvature` holds each coordinate's unreduced curvature, the damping diagonal. Coordinate
+    /// `i` is scaled by `sqrt(max(a_ii, 64 ε curvature[i]))`, so the pivot test is relative to the
+    /// coordinate's own scale; floor and diagonal share its units, so the test does not depend
+    /// on the units of the scene, as a floor relative to the block's largest diagonal, which
+    /// mixes rotation with translation curvature, would. A diagonal entry that is zero or negative
+    /// leaves a scaled pivot that the test rejects.
     pub(crate) fn factor(
         &mut self,
         matrix: &PackedSymmetricCameraBlock<MAX_DIMENSION, STORAGE>,
         dimension: usize,
+        curvature: &[f64],
     ) -> bool {
-        if dimension == 0 || dimension > MAX_DIMENSION {
+        if dimension == 0 || dimension > MAX_DIMENSION || curvature.len() < dimension {
             return false;
         }
         self.lower.fill(0.0);
-        let diagonal_scale = (0..dimension)
-            .map(|index| matrix.get(index, index))
-            .fold(0.0, f64::max);
-        if !(diagonal_scale.is_finite() && diagonal_scale > 0.0) {
-            return false;
-        }
-        let floor = 64.0 * f64::EPSILON * diagonal_scale;
-        for index in 0..dimension {
-            self.scale[index] = matrix.get(index, index).max(floor).sqrt();
+        for (index, &curvature) in curvature[..dimension].iter().enumerate() {
+            let diagonal = matrix.get(index, index);
+            if !(diagonal.is_finite() && curvature.is_finite() && curvature > 0.0) {
+                return false;
+            }
+            self.scale[index] = diagonal.max(64.0 * f64::EPSILON * curvature).sqrt();
         }
         for row in 0..dimension {
             for column in 0..=row {

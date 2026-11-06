@@ -1,11 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Retained Schur camera solve by block-Jacobi preconditioned conjugate gradients, for both
-//! kinds of solve: one block per camera pose and, for self-calibration, one per intrinsic group
-//! with the pose-to-intrinsic edges. The step is rejected when a block fails to factor or the
-//! recomputed relative residual (preconditioned for calibrated cameras, Euclidean with intrinsic
-//! groups) is non-finite or above the tolerance.
+//! Retained Schur camera solve by preconditioned conjugate gradients (PCG).
+//!
+//! The reduced camera system `S = U − W V̂⁻¹ Wᵀ`, with `V̂` the damped point blocks, is never
+//! formed. The workspace retains `U` as one block per camera pose, then one per intrinsic
+//! group, with the pose-to-intrinsic edges between them.
+//! Each product `S x` adds the point coupling `W V̂⁻¹ Wᵀ x` point by point, from cross rows cached
+//! at assembly or recomputed at the linearization state ([`RetainedSchurMatvec`] picks the
+//! operator). The parallel operators split the points into shards that the topology alone
+//! defines and merge them in shard order, so the bits do not depend on the pool width.
+//!
+//! PCG is preconditioned with block Jacobi on the diagonal blocks of `S`; calibrated solves add a
+//! coarse correction on the seven similarity motions (see `preconditioner`). Calibrated solves
+//! stop on the preconditioned residual and self-calibrating ones on a depth-weighted Euclidean
+//! residual (see `super::pcg`). The step is rejected when a block fails to factor, or when the
+//! recomputed relative residual is non-finite or above the tolerance.
 
 mod block;
 mod common;
@@ -14,6 +24,7 @@ mod operator;
 mod parallel;
 mod plan;
 mod point_major;
+mod preconditioner;
 mod recomputed;
 mod runs;
 
@@ -31,15 +42,13 @@ pub(super) use parallel::{
 pub(super) use plan::RetainedMatvecPlan;
 pub(super) use runs::{BlockRun, BlockRuns, GroupRuns};
 
-#[cfg(test)]
-use common::dot;
-use common::dot3;
+use common::{dot, dot3};
 use matvec::SchurMatvecWorkspace;
 use operator::{
     BlockFactor, ReducedBlocks, accumulate_diagonal_coupling_range, blocks_are_finite, rejected,
-    solve_blocks,
 };
 use point_major::{ShardRows, shard_bytes};
+use preconditioner::{BlockJacobi, CameraPreconditioner, SimilarityCoarse};
 
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::CameraPoseVariables;
@@ -143,7 +152,10 @@ fn pcg_iteration_limit(camera_dimension: usize, configured_maximum: usize) -> us
     configured_maximum.min(camera_dimension)
 }
 
-/// Bytes of a calibrated retained workspace that Auto estimates.
+/// Bytes of a calibrated retained workspace that Auto estimates. Its shard term is a formula of
+/// its own, separate from [`estimated_self_calibrating_retained_bytes`]. Cached rows on a pool
+/// add `materializer_bytes` at the shard count: their column-owned materializer, which the exact
+/// steps and the exact final system build.
 pub(super) fn estimated_calibrated_retained_bytes(
     camera_count: usize,
     point_count: usize,
@@ -151,11 +163,13 @@ pub(super) fn estimated_calibrated_retained_bytes(
     observation_count: usize,
     point_cache_bytes: usize,
     recomputed: bool,
+    materializer_bytes: impl Fn(usize) -> usize,
 ) -> usize {
     let base = camera_count
         .saturating_mul(2 * std::mem::size_of::<PackedBlock>() + std::mem::size_of::<BlockFactor>())
         .saturating_add(point_count.saturating_mul(std::mem::size_of::<PackedPointBlock>()))
         .saturating_add(dimension.saturating_mul(6 * std::mem::size_of::<f64>()))
+        .saturating_add(SimilarityCoarse::bytes(dimension))
         .saturating_add(point_cache_bytes);
     let worker_bytes = shard_bytes(camera_count, 0, dimension);
     let parallel_threads = auto_parallel_threads(observation_count, worker_bytes);
@@ -175,7 +189,13 @@ pub(super) fn estimated_calibrated_retained_bytes(
                 + std::mem::size_of::<bool>(),
         ))
     } else {
-        base.saturating_add(parallel)
+        // Recomputed rows materialize serially, with no materializer.
+        let materializer = if recomputed {
+            0
+        } else {
+            parallel_shards.map_or(0, materializer_bytes)
+        };
+        base.saturating_add(parallel).saturating_add(materializer)
     }
 }
 
@@ -192,7 +212,9 @@ pub(super) fn automatic_recomputed_matvec(
         })
 }
 
-/// Bytes of a self-calibrating retained workspace that Auto estimates.
+/// Estimate the bytes of a self-calibrating retained workspace for Auto, with
+/// `materializer_bytes` at the shard count of a pool, as for
+/// [`estimated_calibrated_retained_bytes`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn estimated_self_calibrating_retained_bytes(
     block_count: usize,
@@ -202,6 +224,7 @@ pub(super) fn estimated_self_calibrating_retained_bytes(
     dimension: usize,
     observation_count: usize,
     point_cache_bytes: usize,
+    materializer_bytes: impl Fn(usize) -> usize,
 ) -> usize {
     let base = block_count
         .saturating_mul(2 * std::mem::size_of::<PackedBlock>() + std::mem::size_of::<BlockFactor>())
@@ -219,18 +242,20 @@ pub(super) fn estimated_self_calibrating_retained_bytes(
         point_count,
         dimension,
         observation_count,
+        materializer_bytes,
     ))
 }
 
 /// Estimate the bytes of the point-major operator Auto selects for self-calibration: one partial
-/// product and one linearization scratch per shard, and the candidate metrics its pool sums in
-/// point order; 0 when Auto keeps the fused operator.
+/// product and one linearization scratch per shard, the candidate metrics its pool sums in point
+/// order, and `materializer_bytes` at the shard count; 0 when Auto keeps the fused operator.
 fn auto_point_major_bytes(
     block_count: usize,
     active_edge_count: usize,
     point_count: usize,
     dimension: usize,
     observation_count: usize,
+    materializer_bytes: impl Fn(usize) -> usize,
 ) -> usize {
     let worker_bytes = dimension.saturating_mul(std::mem::size_of::<f64>());
     auto_parallel_threads(observation_count, worker_bytes)
@@ -265,6 +290,7 @@ fn auto_point_major_bytes(
             matvec
                 .saturating_add(linearization)
                 .saturating_add(candidate_point_metrics)
+                .saturating_add(materializer_bytes(shards))
         })
 }
 
@@ -404,8 +430,7 @@ impl HessianAccumulator for RetainedHessian<'_> {
 pub(super) struct RetainedSchurWorkspace {
     /// One block per camera pose, then one per intrinsic group.
     blocks: Vec<PackedBlock>,
-    diagonal_point_coupling: Vec<PackedBlock>,
-    factors: Vec<BlockFactor>,
+    preconditioner: CameraPreconditioner,
     /// The pose-to-intrinsic coupling of every camera whose pose and group both have free
     /// coordinates; none for calibrated cameras.
     edges: Vec<PoseIntrinsicEdge>,
@@ -426,6 +451,9 @@ pub(super) struct RetainedSchurWorkspace {
     matvec: SchurMatvecWorkspace,
     #[cfg(feature = "parallel")]
     fallback_materializer: Option<Box<DirectSchurAssemblyWorkspace>>,
+    /// Make the next materializer build fail, as an allocation failure would.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(super) fail_next_materializer_for_test: bool,
     maximum_iterations: usize,
     relative_tolerance_bits: u64,
     /// The residual measure PCG stops on: preconditioned for calibrated cameras, Euclidean with
@@ -489,8 +517,19 @@ impl RetainedSchurWorkspace {
         )?;
         Ok(Self {
             blocks: vec![PackedBlock::default(); block_offsets.len()],
-            diagonal_point_coupling: vec![PackedBlock::default(); block_offsets.len()],
-            factors: vec![BlockFactor::default(); block_offsets.len()],
+            preconditioner: {
+                let smoother = BlockJacobi::new(block_offsets.len());
+                // Calibrated solves stop on the block-Jacobi norm, which the coarse correction
+                // leaves unchanged; self-calibrating ones keep block Jacobi alone.
+                if camera_to_group.is_empty() {
+                    CameraPreconditioner::TwoLevel {
+                        smoother,
+                        coarse: Box::new(SimilarityCoarse::new(dimension)),
+                    }
+                } else {
+                    CameraPreconditioner::BlockJacobi(smoother)
+                }
+            },
             edges,
             pose_edges,
             point_hessians: vec![PackedPointBlock::default(); point_count],
@@ -507,6 +546,8 @@ impl RetainedSchurWorkspace {
             matvec,
             #[cfg(feature = "parallel")]
             fallback_materializer: None,
+            #[cfg(all(test, feature = "parallel"))]
+            fail_next_materializer_for_test: false,
             maximum_iterations,
             relative_tolerance_bits: relative_tolerance.to_bits(),
             pcg_stop: if camera_to_group.is_empty() {
@@ -581,9 +622,8 @@ impl RetainedSchurWorkspace {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        let bytes = (self.blocks.capacity() + self.diagonal_point_coupling.capacity())
-            * std::mem::size_of::<PackedBlock>()
-            + self.factors.capacity() * std::mem::size_of::<BlockFactor>()
+        let bytes = self.blocks.capacity() * std::mem::size_of::<PackedBlock>()
+            + self.preconditioner.retained_bytes()
             + self.edges.capacity() * std::mem::size_of::<PoseIntrinsicEdge>()
             + self.pose_edges.capacity() * std::mem::size_of::<usize>()
             + self.point_hessians.capacity() * std::mem::size_of::<PackedPointBlock>()
@@ -640,7 +680,21 @@ impl RetainedSchurWorkspace {
         self.matvec.parallel_threads()
     }
 
-    /// Build the column-owned executor that materializes a pool's cached rows, once.
+    /// Return the workers of the column-owned materializer of cached rows on a pool, and the
+    /// workers its budget counts: every shard the topology admits, or the explicit worker count
+    /// if larger, so the budget is the same at every pool width. `None` for recomputed rows or
+    /// without a pool, which materialize serially.
+    #[cfg(feature = "parallel")]
+    pub(super) fn materializer_threads(&self) -> Option<(usize, usize)> {
+        if self.uses_recomputed_cross_rows() {
+            return None;
+        }
+        let shards = self.matvec.shards()?;
+        Some((shards.threads, shards.threads.max(shards.logical_shards)))
+    }
+
+    /// Build, once, the column-owned executor that materializes a pool's cached rows. It runs on
+    /// the operator's pool, so a workspace owns a single pool.
     #[cfg(feature = "parallel")]
     pub(super) fn ensure_fallback_materializer(
         &mut self,
@@ -650,6 +704,10 @@ impl RetainedSchurWorkspace {
             return Ok(());
         };
         if self.fallback_materializer.is_none() {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_materializer_for_test) {
+                return Err(SparseBundleAdjustmentError::NumericalWorkspaceAllocation);
+            }
             let (reduced_dimension, reduced_value_count) =
                 super::workspace::reduced_pattern_size(sparse.cholesky.as_ref());
             let base_block_edges: Vec<_> = self
@@ -667,21 +725,14 @@ impl RetainedSchurWorkspace {
                 reduced_dimension,
                 reduced_value_count,
                 &sparse.scatter,
+                self.thread_pool().cloned(),
             )?));
         }
         Ok(())
     }
 
-    #[cfg(not(feature = "parallel"))]
-    #[cfg(feature = "unstable-internals")]
-    pub(super) const fn ensure_fallback_materializer(
-        &mut self,
-        _sparse: &SparseWorkspaceCore,
-    ) -> Result<(), SparseBundleAdjustmentError> {
-        Ok(())
-    }
-
-    /// Assemble the direct system column-owned on the fallback materializer's pool.
+    /// Assemble the direct system column-owned on the operator's pool, through the materializer
+    /// the caller built; `None` without it.
     #[cfg(feature = "parallel")]
     pub(super) fn assemble_direct_parallel(
         &mut self,
@@ -689,7 +740,6 @@ impl RetainedSchurWorkspace {
         policy: schur::LinearizationPolicy<'_>,
         sparse: &mut SparseWorkspaceCore,
     ) -> Option<schur::Assembly> {
-        self.ensure_fallback_materializer(sparse).ok()?;
         let Self {
             point_hessians,
             fallback_materializer,
@@ -762,11 +812,33 @@ impl RetainedSchurWorkspace {
 
     /// Solve the system assembled at `context` by PCG, to `relative_tolerance` when it confirms
     /// a convergence candidate or to the configured tolerance.
+    ///
+    /// A parallel operator runs the whole solve on its pool and splits the block-Jacobi step into
+    /// about two block ranges per worker, of at least 16 blocks each.
     pub fn solve(
         &mut self,
         context: RecomputedSchurContext<'_>,
         sparse: &SparseWorkspaceCore,
         relative_tolerance: Option<f64>,
+    ) -> SchurAttempt {
+        #[cfg(feature = "parallel")]
+        if let Some(shards) = self.matvec.shards() {
+            let pool = std::sync::Arc::clone(&shards.pool);
+            let leaf_blocks = self.blocks.len().div_ceil(2 * shards.threads).max(16);
+            return pool
+                .install(|| self.solve_in_place(context, sparse, relative_tolerance, leaf_blocks));
+        }
+        self.solve_in_place(context, sparse, relative_tolerance, usize::MAX)
+    }
+
+    /// [`Self::solve`] on the calling thread, the block-Jacobi step in ranges of at most
+    /// `leaf_blocks` blocks.
+    fn solve_in_place(
+        &mut self,
+        context: RecomputedSchurContext<'_>,
+        sparse: &SparseWorkspaceCore,
+        relative_tolerance: Option<f64>,
+        leaf_blocks: usize,
     ) -> SchurAttempt {
         let is_confirmation = relative_tolerance.is_some();
         let relative_tolerance =
@@ -787,7 +859,7 @@ impl RetainedSchurWorkspace {
             edges,
             block_offsets,
             block_dimensions,
-            factors,
+            preconditioner,
             point_hessians,
             matvec,
             solution,
@@ -804,6 +876,23 @@ impl RetainedSchurWorkspace {
             offsets: block_offsets,
             dimensions: block_dimensions,
         };
+        if let CameraPreconditioner::TwoLevel { coarse, .. } = preconditioner {
+            coarse.prepare(
+                sparse.layout.variable_layout(&sparse.signature),
+                context.gauge,
+                context.poses,
+                |input, output| {
+                    matvec.apply_reduced_system(
+                        context,
+                        sparse,
+                        blocks,
+                        point_hessians,
+                        input,
+                        output,
+                    );
+                },
+            );
+        }
         super::pcg::solve(
             &sparse.gradient,
             super::pcg::PcgBuffers {
@@ -823,13 +912,7 @@ impl RetainedSchurWorkspace {
                 matvec.apply_reduced_system(context, sparse, blocks, point_hessians, input, output);
             },
             |residual, preconditioned| {
-                solve_blocks(
-                    factors,
-                    blocks.offsets,
-                    blocks.dimensions,
-                    residual,
-                    preconditioned,
-                );
+                preconditioner.solve(blocks, residual, preconditioned, leaf_blocks)
             },
             |residual| match pcg_stop {
                 super::pcg::PcgStop::PreconditionedResidual => super::pcg::norm(residual),
@@ -850,14 +933,16 @@ impl RetainedSchurWorkspace {
         &self.product
     }
 
-    /// Form the exact retained Schur matrix in the direct storage, for an exact fallback step:
-    /// the blocks and edges, then every free point's coupling, recomputed at `context` or from
-    /// the cached rows, column-owned on the pool when `column_owned` allows it.
+    /// Form the exact reduced system in the direct storage, for a direct step; false when an
+    /// entry falls outside the pattern, a value is not finite, or a pool has no materializer.
+    ///
+    /// The blocks and edges come first, then every free point's coupling: from rows recomputed
+    /// at `context`, or from the cached rows, column-owned on the operator's pool through the
+    /// materializer reserved with the direct storage, or serially without a pool.
     pub fn materialize_schur(
         &mut self,
         context: RecomputedSchurContext<'_>,
         sparse: &mut SparseWorkspaceCore,
-        column_owned: bool,
     ) -> bool {
         if !self.seed_materialized_blocks(sparse) {
             return false;
@@ -875,10 +960,7 @@ impl RetainedSchurWorkspace {
         }
 
         #[cfg(feature = "parallel")]
-        if column_owned && self.parallel_threads().is_some() {
-            if self.ensure_fallback_materializer(sparse).is_err() {
-                return false;
-            }
+        if self.parallel_threads().is_some() {
             let Some(materializer) = self.fallback_materializer.as_deref_mut() else {
                 return false;
             };
@@ -889,9 +971,6 @@ impl RetainedSchurWorkspace {
                 &sparse.point_inverse_cross_values,
             );
         }
-        #[cfg(not(feature = "parallel"))]
-        let _ = column_owned;
-
         self.materialize_point_coupling_serial(sparse)
     }
 
@@ -997,7 +1076,7 @@ impl RetainedSchurWorkspace {
     }
 
     /// Factor every block of the block-Jacobi preconditioner: the retained block less its point
-    /// coupling.
+    /// coupling, floored against the damping diagonal of `sparse`.
     fn factor_preconditioner(
         &mut self,
         context: RecomputedSchurContext<'_>,
@@ -1006,24 +1085,15 @@ impl RetainedSchurWorkspace {
         if !self.build_diagonal_point_coupling(context, sparse) {
             return false;
         }
-        for (block, factor) in self.factors.iter_mut().enumerate() {
-            let dimension = self.block_dimensions[block];
-            if dimension == 0 {
-                continue;
-            }
-            let mut preconditioner = self.blocks[block];
-            for (value, coupling) in preconditioner
-                .values
-                .iter_mut()
-                .zip(&self.diagonal_point_coupling[block].values)
-            {
-                *value -= coupling;
-            }
-            if !factor.factor(&preconditioner, dimension) {
-                return false;
-            }
-        }
-        true
+        let operator = ReducedBlocks {
+            blocks: &self.blocks,
+            edges: &self.edges,
+            offsets: &self.block_offsets,
+            dimensions: &self.block_dimensions,
+        };
+        self.preconditioner
+            .smoother_mut()
+            .factor(operator, &sparse.diagonal)
     }
 
     /// Build the point coupling within every block, from the cached rows or, for a recomputed
@@ -1036,9 +1106,10 @@ impl RetainedSchurWorkspace {
         let Self {
             matvec,
             point_hessians,
-            diagonal_point_coupling,
+            preconditioner,
             ..
         } = self;
+        let diagonal_point_coupling = &mut preconditioner.smoother_mut().coupling;
         match (&sparse.point_inverse_cross_values, matvec) {
             (_, SchurMatvecWorkspace::RecomputedParallel(shards)) => shards
                 .build_diagonal_coupling::<[[f64; 3]]>(
@@ -1091,7 +1162,7 @@ impl RetainedSchurWorkspace {
             edges,
             block_offsets,
             block_dimensions,
-            factors,
+            preconditioner,
             point_hessians,
             matvec,
             solution,
@@ -1110,30 +1181,27 @@ impl RetainedSchurWorkspace {
         for (value, gradient) in direction.iter_mut().zip(&sparse.gradient) {
             *value = -*gradient - *value;
         }
-        solve_blocks(
-            factors,
-            blocks.offsets,
-            blocks.dimensions,
-            direction,
-            preconditioned,
-        );
+        let smoother = preconditioner.smoother();
+        smoother.solve(blocks, direction, preconditioned, usize::MAX);
         let residual_energy = dot(direction, preconditioned);
         for (initial, gradient) in residual.iter_mut().zip(&sparse.gradient) {
             *initial = -*gradient;
         }
-        solve_blocks(
-            factors,
-            blocks.offsets,
-            blocks.dimensions,
-            residual,
-            preconditioned,
-        );
+        smoother.solve(blocks, residual, preconditioned, usize::MAX);
         (residual_energy / dot(residual, preconditioned)).sqrt()
     }
 }
 
 #[cfg(test)]
 impl RetainedSchurWorkspace {
+    /// Return the first point of each shard of a parallel operator, then the point count.
+    #[cfg(feature = "parallel")]
+    pub(in crate::kernel::multi_view::sparse) fn shard_point_ranges(&self) -> Option<&[usize]> {
+        self.matvec
+            .shards()
+            .map(|shards| shards.point_ranges.as_slice())
+    }
+
     fn reduced_blocks(&self) -> ReducedBlocks<'_> {
         ReducedBlocks {
             blocks: &self.blocks,

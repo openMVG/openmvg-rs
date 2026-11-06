@@ -4,10 +4,23 @@
 //! The Levenberg-Marquardt driver of sparse multi-view bundle adjustment, shared by calibrated
 //! and self-calibrating solves.
 //!
-//! Calibrated and self-calibrating solves run the loop the multi-view module docs draw: a
-//! calibrated solve is a self-calibrating one with no intrinsic block. [`ModelSource`] gives the
-//! observation model at the current lens values, and the workspace's `DriverQuirks` the numerical
-//! differences between the two kinds.
+//! The loop is the one the sparse module docs draw. A calibrated solve is a self-calibrating one
+//! with no intrinsic block: [`ModelSource`] gives the observation model at the current lens
+//! values, and the differences that remain come from the workspace:
+//!
+//! - each kind's execution estimates and Auto speed frontier;
+//! - the point work the shards balance: calibrated retained shards the observations and direct
+//!   ones the distinct cameras of each point, self-calibrating retained shards the cross rows and
+//!   direct ones the observations;
+//! - the retained operator preconditions calibrated cameras with block Jacobi and a coarse
+//!   correction on the similarity motions, and stops PCG on the preconditioned residual norm;
+//!   with intrinsic groups it keeps block Jacobi alone and stops on the Euclidean norm, each
+//!   translation residual weighted by its camera's depth;
+//! - both certify their rank by one shifted sparse LLT; a self-calibrating workspace reserves the
+//!   reduced values for it at construction, a calibrated one at its first solve.
+//!
+//! Both kinds solve every direct step of a retained workspace from its retained state, and
+//! assemble the exact information of the final diagnostics afresh in `f64`.
 //!
 //! Every entry point checks its input in this order, and an error leaves the caller's state
 //! unchanged:
@@ -139,8 +152,22 @@ pub(super) struct SparseProblem<'a> {
 /// Refine `state` with the workspace's sparse Schur solver.
 ///
 /// The workspace must have been built for the problem's topology, gauge, fixed blocks and, for
-/// self-calibration, intrinsic grouping. An error leaves `state` unchanged.
+/// self-calibration, intrinsic grouping. An error leaves `state` unchanged, except the storage
+/// error of a single-use workspace ([`SparseWorkspace::single_use`]) after an accepted step.
+///
+/// The solve runs on the workspace's worker pool when it has one, so its parallel phases run in
+/// place: a call queues one job on the pool, not one per phase.
 pub(super) fn refine(
+    state: BundleState<'_>,
+    problem: SparseProblem<'_>,
+    workspace: &mut SparseWorkspace,
+    options: Options,
+) -> Result<SparseBundleAdjustmentReport, SparseBundleAdjustmentError> {
+    workspace.install(|workspace| refine_in_place(state, problem, workspace, options))
+}
+
+/// [`refine`] on the calling thread.
+fn refine_in_place(
     state: BundleState<'_>,
     problem: SparseProblem<'_>,
     workspace: &mut SparseWorkspace,
@@ -205,6 +232,11 @@ pub(super) fn refine(
     if workspace.core.exact_camera_rank_diagnostics {
         workspace.ensure_direct_storage()?;
     }
+    if workspace.core.single_use {
+        let core = &mut workspace.core;
+        let rows = core.point_cross_offsets.last().copied().unwrap_or(0);
+        core.point_inverse_cross_values.restore(rows)?;
+    }
     let dimension = workspace.core.layout.dimension();
     let scene_length = model.scene_length(poses, points);
     let core = &mut workspace.core;
@@ -265,8 +297,12 @@ pub(super) fn refine(
                 loss: stage.loss,
                 noise,
             };
-            let attempt_retained = workspace.camera_solver() == SparseCameraSolver::IterativeSchur
-                && failed_retained_lambda.is_none_or(|failed| run.damping() > failed);
+            let retain_schur = workspace.camera_solver() == SparseCameraSolver::IterativeSchur;
+            // At or below the damping of a retained attempt that failed since the last
+            // accepted step, a retained workspace retries with a direct step from its retained
+            // state.
+            let attempt_retained =
+                retain_schur && failed_retained_lambda.is_none_or(|failed| run.damping() > failed);
             let assembly = assemble_sparse(
                 model,
                 poses,
@@ -275,7 +311,7 @@ pub(super) fn refine(
                 stage.loss,
                 noise,
                 run.damping(),
-                attempt_retained,
+                retain_schur,
                 fixed,
                 priors,
                 workspace,
@@ -316,10 +352,7 @@ pub(super) fn refine(
                 });
             let camera_step = match solve_camera_step(
                 context,
-                fixed,
-                priors,
                 workspace,
-                run.damping(),
                 attempt_retained,
                 confirmation_tolerance,
             ) {
@@ -337,6 +370,9 @@ pub(super) fn refine(
                     camera_solve_statistics.unavailable_fallback(evidence);
                     run.reject_failure(StepRejection::StepSolve);
                     continue;
+                }
+                CameraStepOutcome::StorageUnavailable(error) => {
+                    return Err(error);
                 }
             };
             match camera_step {
@@ -430,12 +466,11 @@ pub(super) fn refine(
                 if let Some(candidates) = &workspace.lenses {
                     lenses.copy_from_slice(&candidates.candidates);
                 }
-                if matches!(camera_step, CameraStep::DirectFallback(_)) {
-                    // The failed retained solve described the previous state. Once its exact
-                    // fallback step is accepted, retry retained Schur on the newly linearized
-                    // state instead of pinning all later iterations to the expensive direct path.
-                    failed_retained_lambda = None;
-                }
+                // A failed retained attempt described the previous state. Once any step is
+                // accepted, the next iteration attempts retained Schur on the new state,
+                // whatever its damping, instead of pinning every later iteration of the stage
+                // to a direct step.
+                failed_retained_lambda = None;
                 run.record_accepted(relative_step(step, cost_floor), is_target);
                 let candidate_convergence = is_target
                     .then(|| tolerances.accepted_step_converged(step, cost_floor))
@@ -507,6 +542,11 @@ pub(super) fn refine(
         priors,
         workspace,
     );
+    // The final assembly is the last to read the retained rows: a single-use workspace frees them
+    // before the rank certificate reserves its factor.
+    if workspace.core.single_use {
+        workspace.core.point_inverse_cross_values.release();
+    }
     let expected_gauge_nullity = if explicit_pose_masks {
         // Explicit masks are the chart: they hold what the caller's gauge plan fixes, so the
         // expected nullity is zero and any remaining null direction belongs to requested
@@ -518,6 +558,13 @@ pub(super) fn refine(
     let camera_rank = if !workspace.core.exact_camera_rank_diagnostics {
         SparseCameraRankAssessment::NotAssessed
     } else if final_assembly.valid {
+        // A single-use workspace reserves its factor storage here, once the retained rows are
+        // freed.
+        if workspace.core.single_use
+            && let Err(error) = workspace.core.ensure_factor_storage()
+        {
+            return Err(error);
+        }
         certify_camera_rank(&mut workspace.core, poses, expected_gauge_nullity)
     } else {
         SparseCameraRankAssessment::RankDeficientOrIndefinite

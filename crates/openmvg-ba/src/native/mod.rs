@@ -415,16 +415,6 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
         intrinsics: &[],
         intrinsic_dimensions: &[],
     };
-    // A translation-only solve serves as the metric-core rank check, and its reduced system
-    // has only three unknowns per camera: resolve Auto to the direct solver so the audit gets
-    // the exact camera rank that the diagnostic-free iterative speed path never computes.
-    let workspace_options = if lowered.pose_variables() == CameraPoseVariables::TranslationOnly
-        && matches!(config.linear_solver(), LinearSolver::Auto)
-    {
-        direct_workspace_options()
-    } else {
-        workspace_options(config)
-    };
     let mut workspace = SparseWorkspace::try_new(
         SparseTopology::calibrated_with_pose_masks(
             lowered.poses.len(),
@@ -433,9 +423,10 @@ fn solve_calibrated(problem: &BundleProblem, config: &SolveConfig) -> Result<Sol
             &lowered.pose_masks,
         )
         .with_fixed_blocks(fixed),
-        workspace_options,
+        workspace_options(config),
     )
-    .map_err(map_native_error)?;
+    .map_err(map_native_error)?
+    .single_use();
     check_workspace_budget(
         "native BA",
         workspace.execution_decision().budgeted_workspace_bytes(),
@@ -645,6 +636,7 @@ fn solver_options(problem: &BundleProblem, config: &SolveConfig) -> Result<Optio
     })
 }
 
+/// The kernel loss of the fixed-rotation probe, which supports pixel losses only.
 fn native_loss(problem: &BundleProblem) -> Result<crate::numerics::refine::Loss, SolveError> {
     let loss = problem.robust_loss();
     if matches!(loss.scale(), Some(ResidualScale::Angular(_))) {

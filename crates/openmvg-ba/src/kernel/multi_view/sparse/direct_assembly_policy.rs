@@ -30,11 +30,11 @@ pub(super) const MAXIMUM_LOGICAL_POINT_SHARDS: usize = 16;
 
 /// Column-owned worker count for `Auto`, or `None` for serial assembly.
 ///
-/// Column-owned assembly is faster than serial even on one worker, so it is
-/// selected for all but tiny problems whenever its buffers fit the memory cap.
-/// The count depends on the problem alone, so the workspace estimates built on
-/// it, and the budget decisions built on those, agree on every host; a
-/// workspace allocates only [`cap_to_pool_width`] of these workers.
+/// Column-owned assembly runs, on one worker if need be, for every problem above the tiny
+/// thresholds whose buffers fit [`AUTO_MAXIMUM_AUXILIARY_BYTES`]. The count depends on the
+/// problem alone, so the workspace estimates built on it, and the budget decisions built on
+/// those, agree on every host; a workspace allocates only [`cap_to_pool_width`] of these
+/// workers.
 pub(super) fn auto_direct_assembly_threads(
     coupling_terms: usize,
     point_observations: usize,
@@ -56,7 +56,7 @@ fn auto_maximum_threads(_coupling_terms: usize, _point_observations: usize) -> u
     1
 }
 
-/// The workers a workspace allocates for `threads` Auto workers: no more than the
+/// Return the workers a workspace allocates for `threads` Auto workers: no more than the
 /// current pool runs at once, so a narrow pool gets no larger scratch.
 #[cfg(feature = "parallel")]
 pub(super) fn cap_to_pool_width(threads: usize) -> usize {

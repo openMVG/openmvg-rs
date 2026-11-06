@@ -8,6 +8,8 @@ mod diagnostics;
 mod layout;
 mod point;
 mod priors;
+#[cfg(feature = "faer")]
+mod similarity;
 
 #[cfg(feature = "faer")]
 pub(super) use assembly::Assembly;
@@ -50,6 +52,8 @@ pub(super) use priors::accumulate_point_prior;
 pub(super) use priors::prior_cost;
 #[cfg(feature = "faer")]
 pub(super) use priors::{accumulate_camera_priors, accumulate_camera_priors_translation_only};
+#[cfg(feature = "faer")]
+pub(super) use similarity::{SIMILARITY_GENERATORS, camera_generators};
 
 const POINT_DIMENSION: usize = 3;
 

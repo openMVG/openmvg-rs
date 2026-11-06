@@ -1954,6 +1954,62 @@ fn certification_gives_the_same_bits_at_any_thread_count() {
     }
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn tiled_factorization_holds_the_same_groups_with_the_same_bits_at_any_thread_count() {
+    // The fixture of the test above with its camera systems factored as dense tiles, which large
+    // dense systems take: the same group is held, the solution agrees with the sparse factor's
+    // to rounding, and its bits do not depend on the thread count.
+    let truth = [
+        Camera::try_pinhole(600.0, 600.0, 320.0, 240.0).unwrap(),
+        brown_conrady(720.0, RadialDistortion::K1(-0.12)),
+        brown_conrady(650.0, RadialDistortion::K1K2(0.08, -0.03)),
+    ];
+    let initial = [
+        Camera::try_pinhole(624.0, 624.0, 320.0, 240.0).unwrap(),
+        brown_conrady(749.0, RadialDistortion::K1(0.0)),
+        truth[2].clone(),
+    ];
+    let problem =
+        mixed_model_fixture_observing(&truth, &initial, [SELF_CALIBRATE; 3], |camera, pixel| {
+            camera < 6 || (pixel - Point2::new(320.0, 240.0)).norm() < 100.0
+        });
+    let solve = |threads, tiles| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test pool is constructible")
+            .install(|| {
+                crate::numerics::sparse::TILES_FOR_TEST.set(tiles);
+                let solution = solve_stress_fixture(&problem);
+                crate::numerics::sparse::TILES_FOR_TEST.set(false);
+                solution
+            })
+    };
+
+    let sparse = solve(1, false);
+    let reference = solve(1, true);
+    assert_eq!(reference.report().unconstrained_intrinsics(), [2]);
+    assert_eq!(sparse.report().unconstrained_intrinsics(), [2]);
+    for (tiled, sparse) in reference.intrinsics().iter().zip(sparse.intrinsics()) {
+        assert_relative(
+            tiled.camera().focal_lengths().unwrap().0,
+            sparse.camera().focal_lengths().unwrap().0,
+            1e-9,
+        );
+    }
+    for (tiled, sparse) in reference.points().iter().zip(sparse.points()) {
+        assert!((tiled - sparse).norm() <= 1e-9 * sparse.coords.norm());
+    }
+    for threads in [2, 7] {
+        let solution = solve(threads, true);
+        assert_eq!(solution.report().unconstrained_intrinsics(), [2]);
+        assert_eq!(solution.intrinsics(), reference.intrinsics());
+        assert_eq!(solution.poses(), reference.poses());
+        assert_eq!(solution.points(), reference.points());
+    }
+}
+
 #[test]
 fn a_group_without_information_is_held_alone() {
     // A tenth camera, fixed, with its own required group, sees one point near its principal point:

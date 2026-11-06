@@ -25,7 +25,11 @@
 //! ```
 //!
 //! `an_explicit_budget_decides_alike_at_every_thread_count` checks that an explicit workspace
-//! budget refuses alike at every thread count from 1 to 64.
+//! budget refuses alike at every thread count from 1 to 64, and
+//! `an_explicit_budget_keeps_the_rank_certificate_that_a_smaller_one_keeps` that `Auto` keeps the
+//! rank certificate under budgets where the 64-bit rows fit only without it, and
+//! `a_rank_confirmed_on_a_subset_of_the_tracks_reads_through_the_held_baseline` how a budget too
+//! small for it reports the rank.
 
 use nalgebra::{Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
@@ -403,10 +407,12 @@ fn fixed_fisheye() -> Setup {
 }
 
 /// Every policy the native adjuster accepts. Under 8 MiB, `Auto` keeps the direct solver for the
-/// masked and translation-only problems, takes the iterative one without a rank assessment for
-/// the other calibrated and waived problems, and cannot fit the certification of the required
-/// groups, which are all held. Under 2 MiB it takes the low-memory recomputed operator, and the
-/// translation-only and self-calibration problems are refused.
+/// masked and translation-only problems, takes the iterative one for the other calibrated
+/// problems, with rows small enough to keep the rank certificate beside them, and takes it
+/// without a rank assessment for the self-calibration problems, which only the 64-bit rows can
+/// solve and which cannot fit the certification of the required groups, all held. Under 2 MiB
+/// it takes the low-memory iterative operators for the calibrated problems, with their rank
+/// certificate, and the self-calibration problems are refused.
 fn linear_solvers() -> [(&'static str, SolveConfig); 5] {
     let config = SolveConfig::default();
     [
@@ -564,14 +570,17 @@ fn digests_are_thread_identical() {
 
 #[test]
 fn an_explicit_budget_decides_alike_at_every_thread_count() {
-    // The translation-only workspace reserves 4 529 252, 4 545 928 and 4 629 308 bytes at 1, 2
-    // and 7 threads, and this budget falls between them. Native compares it with the budgeted
-    // bytes, which count all 16 direct-assembly workers the problem admits, 4 680 536 on every
-    // pool, so every pool refuses. A refusal is compared by its message, which carries that
-    // count, so equal outcomes mean equal decisions on equal counts; and a refusal comes before
-    // the first iteration, so 64 pools stay cheap.
+    // The exact solver's translation-only workspace reserves 4 450 212, 4 466 888 and 4 550 268
+    // bytes at 1, 2 and 7 threads, and 4 601 496 with all 16 direct-assembly workers the problem
+    // admits, and this budget falls between the last two. Native compares it with the budgeted
+    // bytes, which count all 16 workers, 4 601 496 on every pool, so every pool refuses. `Auto`
+    // would take smaller storage that fits, so the test asks for the exact solver. A refusal is
+    // compared by its message, which carries that count, so equal outcomes mean equal decisions
+    // on equal counts; and a refusal comes before the first iteration, so 64 pools stay cheap.
     let problem = translation_only().problem();
-    let config = SolveConfig::default().with_workspace_budget_bytes(4_560_000);
+    let config = SolveConfig::default()
+        .with_linear_solver(LinearSolver::Direct)
+        .with_workspace_budget_bytes(4_560_000);
     let outcomes: Vec<_> = (1..=64)
         .map(|threads| match solve(&problem, config, threads) {
             Ok(solution) => Ok(digest(&Ok(solution))),
@@ -583,4 +592,58 @@ fn an_explicit_budget_decides_alike_at_every_thread_count() {
         outcomes.iter().all(|outcome| *outcome == outcomes[0]),
         "{outcomes:?}"
     );
+}
+
+#[test]
+fn an_explicit_budget_keeps_the_rank_certificate_that_a_smaller_one_keeps() {
+    // Through a fixed fisheye camera no observability probe backs up the solve's own rank
+    // certificate. Under these budgets the translation-only workspace's 64-bit rows fit only
+    // without the certificate's storage, and its 32-bit or recomputed rows fit with it, as the
+    // recomputed rows already do under 3 MB: Auto takes the rows that keep the certificate.
+    let problem = Setup {
+        masks: anchored(PoseVariables::FIXED.with_translation(true)),
+        ..fixed_fisheye()
+    }
+    .problem();
+    for bytes in [3_500_000, 4_700_000] {
+        let config = SolveConfig::default().with_workspace_budget_bytes(bytes);
+        let solution = NativeBundleAdjuster::new()
+            .solve(&problem, config)
+            .expect("the budget fits a strategy");
+        let report = solution.report();
+        assert_eq!(
+            report.diagnostics().linear_solver(),
+            Some(LinearSolver::Iterative)
+        );
+        assert_eq!(
+            report.diagnostics().observability(),
+            Observability::FullRank,
+            "{bytes} bytes"
+        );
+        assert_eq!(
+            solution.audit_for_commit(&problem, &config),
+            Ok(()),
+            "{bytes} bytes"
+        );
+    }
+}
+
+#[test]
+fn a_rank_confirmed_on_a_subset_of_the_tracks_reads_through_the_held_baseline() {
+    // Under 600 000 bytes no storage of the translation-only workspace leaves room for the rank
+    // certificate, so the observability probe confirms the rank on a subset of the tracks. The
+    // solve held a baseline under `Gauge::Free`, as on every other route, so the confirmed system
+    // has full rank, as the certificate reports it on those routes.
+    let problem = translation_only().problem();
+    let config = SolveConfig::default().with_workspace_budget_bytes(600_000);
+    let solution = NativeBundleAdjuster::new()
+        .solve(&problem, config)
+        .expect("the budget fits the recomputed rows");
+    let diagnostics = solution.report().diagnostics();
+    assert_eq!(diagnostics.observability(), Observability::FullRank);
+    let details = diagnostics
+        .observability_details()
+        .expect("the probe measured the rank");
+    assert_eq!(details.pose_rank(), details.pose_dimension());
+    assert_eq!(solution.audit_for_commit(&problem, &config), Ok(()));
 }

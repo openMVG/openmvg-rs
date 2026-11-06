@@ -30,7 +30,6 @@ pub(super) fn dot3(left: &[f64; 3], right: &[f64; 3]) -> f64 {
         .sum()
 }
 
-#[cfg(test)]
 pub(super) fn dot(left: &[f64], right: &[f64]) -> f64 {
     left.iter()
         .zip(right)

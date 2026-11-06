@@ -23,10 +23,7 @@ use super::api::{
 };
 use super::candidate::PointMetrics;
 use super::direct_assembly::DirectSchurAssemblyWorkspace;
-use super::execution_policy::{AutomaticExecutionPlan, direct_fits_budget};
-use super::quirks::DriverQuirks;
-#[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
-use super::quirks::RetainedDirect;
+use super::execution_policy::{AutomaticExecutionPlan, lazy_direct_storage_excluded};
 use super::retained::{BlockRuns, GroupRuns, RetainedSchurWorkspace};
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::self_calibration::SelfCalibratingMeasurements;
@@ -35,6 +32,8 @@ use crate::kernel::multi_view::{
 };
 use crate::numerics::sparse::SparseCholesky;
 
+/// How a direct workspace assembles its reduced system: serially, or column-owned with the point
+/// blocks the executor reads.
 pub(super) enum DirectAssemblyState {
     Serial,
     ColumnOwned {
@@ -86,6 +85,7 @@ impl DirectAssemblyState {
     }
 }
 
+/// The camera solver of a workspace and its storage.
 pub(super) enum SparseBackend {
     /// Exact LLT of the materialized reduced system.
     Direct(DirectAssemblyState),
@@ -210,12 +210,12 @@ impl WorkspacePolicy {
 
     /// The policy of the backend Auto selected in `plan`, if any.
     ///
-    /// A retained backend keeps the exact rank certificate only when its `certificate_bytes` fit
-    /// beside it; a recomputed one runs `recomputed_matvec`, which only calibrated cameras have.
+    /// A retained backend keeps the exact rank certificate only when its estimate fits with it
+    /// ([`AutomaticExecutionPlan::rank_certificate_fits`]); a recomputed one runs
+    /// `recomputed_matvec`, which only calibrated cameras have.
     fn select(
         mut self,
         plan: Option<AutomaticExecutionPlan>,
-        certificate_bytes: usize,
         recomputed_matvec: Option<RetainedSchurMatvec>,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         let Some(plan) = plan else {
@@ -237,7 +237,7 @@ impl WorkspacePolicy {
                 self.retained_matvec = RetainedSchurMatvec::Auto;
                 // Speed selects the iterative steps; a commit gate still needs the rank
                 // certificate, so keep its one final factorization whenever it fits.
-                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits(certificate_bytes);
+                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits();
             }
             SparseExecutionBackend::RecomputedIterativeSchur => {
                 self.point_back_substitution = SparsePointBackSubstitution::Recompute;
@@ -246,7 +246,7 @@ impl WorkspacePolicy {
                 self.retained_matvec = recomputed_matvec.ok_or(
                     SparseBundleAdjustmentError::RecomputedSchurUnsupportedForSelfCalibration,
                 )?;
-                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits(certificate_bytes);
+                self.exact_camera_rank_diagnostics &= plan.rank_certificate_fits();
             }
         }
         Ok(self)
@@ -452,6 +452,8 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) exact_camera_rank_diagnostics: bool,
     pub(super) iterative_direct_fallback: bool,
     pub(super) initial_damping: f64,
+    /// Whether the owner solves once and drops the workspace ([`SparseWorkspace::single_use`]).
+    pub(super) single_use: bool,
     /// Scratch of the final rank certificate, reserved at construction when it runs.
     pub(super) rank_certificate: Vec<f64>,
     /// The cameras that span the near-null direction of the last failed rank certificate, in
@@ -459,6 +461,9 @@ pub(super) struct SparseWorkspaceCore {
     pub(super) rank_deficient_cameras: Vec<usize>,
     #[cfg(test)]
     pub(super) fail_next_direct_storage_for_test: bool,
+    /// What Auto's speed frontier read at construction; `None` where it did not apply.
+    #[cfg(test)]
+    pub(super) speed_workload_for_test: Option<super::execution_policy::SpeedWorkload>,
     pub(super) gradient: Vec<f64>,
     pub(super) full_gradient: Vec<f64>,
     pub(super) step: Vec<f64>,
@@ -566,24 +571,33 @@ impl SparseWorkspaceCore {
     /// of strategy, so it refuses nothing here.
     pub(super) fn check_lazy_direct_storage(&self) -> Result<(), SparseBundleAdjustmentError> {
         let decision = &self.execution_decision;
-        let excluded = decision.automatic
-            && decision.selected_backend != SparseExecutionBackend::DirectLlt
-            && match (decision.memory_budget, decision.estimated_direct_bytes) {
-                (SparseWorkspaceMemoryBudget::Bytes(limit), Some(estimate)) => {
-                    !direct_fits_budget(estimate, limit)
-                }
-                _ => false,
-            };
-        if excluded {
+        if lazy_direct_storage_excluded(
+            decision.automatic,
+            decision.selected_backend,
+            decision.memory_budget,
+            decision.estimated_direct_bytes,
+        ) {
             return Err(SparseBundleAdjustmentError::DirectStorageExceedsMemoryBudget);
         }
         Ok(())
     }
 
+    /// Reserve the factor and its scratch on the analyzed pattern; nothing to do once they are. A
+    /// single-use workspace calls it right before its first factorization, with the errors of
+    /// [`Self::ensure_numeric_storage`].
+    pub(super) fn ensure_factor_storage(&mut self) -> Result<(), SparseBundleAdjustmentError> {
+        reserve_direct_numeric(&mut self.cholesky).map(|_| ())
+    }
+
     /// Reserve the factor, its scratch, and the reduced values of the analyzed pattern. The
-    /// factor storage comes first, so a failed allocation leaves the values untouched.
+    /// factor storage comes first, so a failed allocation leaves the values untouched. A
+    /// single-use workspace reserves the values only, and its factor storage with
+    /// [`Self::ensure_factor_storage`] right before its first factorization.
     pub(super) fn ensure_numeric_storage(&mut self) -> Result<(), SparseBundleAdjustmentError> {
-        let value_count = reserve_direct_numeric(&mut self.cholesky)?;
+        let value_count = match &self.cholesky {
+            Some(cholesky) if self.single_use => cholesky.pattern().value_count(),
+            _ => reserve_direct_numeric(&mut self.cholesky)?,
+        };
         if self.values.len() != value_count {
             self.values = vec![0.0; value_count];
         }
@@ -631,6 +645,8 @@ pub(super) fn reserve_direct_numeric(
     Ok(cholesky.pattern().value_count())
 }
 
+/// The cached rows of `V̂⁻¹ Wᵀ` in `f64` or `f32`, or only their count when the operator
+/// recomputes them.
 pub(super) enum PointCrossCache {
     F64(Vec<[f64; 3]>),
     F32(Vec<[f32; 3]>),
@@ -658,6 +674,37 @@ impl PointCrossCache {
             Self::Recomputed { .. } => {
                 unreachable!("recomputed Schur does not retain transformed cross rows")
             }
+        }
+    }
+
+    /// Free the retained rows; [`Self::restore`] allocates them again.
+    pub(super) fn release(&mut self) {
+        match self {
+            Self::F64(values) => *values = Vec::new(),
+            Self::F32(values) => *values = Vec::new(),
+            Self::Recomputed { .. } => {}
+        }
+    }
+
+    /// The `count` retained rows again after [`Self::release`]; nothing to do otherwise.
+    pub(super) fn restore(&mut self, count: usize) -> Result<(), SparseBundleAdjustmentError> {
+        fn rows<T: Copy + Default>(
+            values: &mut Vec<T>,
+            count: usize,
+        ) -> Result<(), SparseBundleAdjustmentError> {
+            if values.len() != count {
+                values.clear();
+                values
+                    .try_reserve_exact(count)
+                    .map_err(|_| SparseBundleAdjustmentError::NumericalWorkspaceAllocation)?;
+                values.resize(count, T::default());
+            }
+            Ok(())
+        }
+        match self {
+            Self::F64(values) => rows(values, count),
+            Self::F32(values) => rows(values, count),
+            Self::Recomputed { .. } => Ok(()),
         }
     }
 
@@ -727,13 +774,19 @@ impl PointCrossCache {
 /// camera ordering, point offsets, gauge, fixed-block masks, and intrinsic
 /// grouping supplied at construction. Measurement coordinates, parameter
 /// values, and prior values may change between solves. Point/operator scratch
-/// is allocated eagerly. Exact LLT storage is eager for direct or exact-rank
-/// workspaces and otherwise lazy; call `try_reserve_direct_storage` when the
-/// direct fallback must remain allocation-free. A warm solve then allocates
-/// nothing itself; called from outside the workspace's worker pool, each of
-/// its parallel phases queues one job on that pool, whose job queue allocates
-/// a block every 63 jobs, outside this guarantee. Running the solve on the
-/// pool (`install`, under `unstable-internals`) queues one job per solve.
+/// is allocated eagerly. Exact LLT storage is eager for direct workspaces and
+/// self-calibrating ones with exact rank diagnostics; a calibrated retained
+/// workspace with them reserves it at its first solve, and one without them at
+/// its first exact step. A retained operator with cached rows on a pool reaches
+/// the direct system through a column-owned materializer, eager when exact rank
+/// diagnostics read `f64` rows through it and otherwise built by the first
+/// exact step. The memory budget counts all of them either way. Call
+/// `try_reserve_direct_storage` when a lazy direct fallback must remain
+/// allocation-free. A warm solve then allocates
+/// nothing: it runs as one job on the workspace's worker pool, where its
+/// parallel phases run in place, and construction gives every worker of that
+/// pool the packing buffer of faer's dense kernels. The pool's job queue
+/// allocates a block every 63 jobs, so one solve in 63 can allocate once.
 pub struct SparseWorkspace {
     pub(super) core: SparseWorkspaceCore,
     pub(super) backend: SparseBackend,
@@ -753,8 +806,9 @@ impl SparseWorkspace {
     /// Analyze `topology` and allocate the storage `options` selects.
     ///
     /// Direct workspaces and retained ones with exact rank diagnostics build the reduced pattern
-    /// and its symbolic factorization here; retained-only workspaces defer them, with the direct
-    /// numerical storage, to the first exact fallback.
+    /// and its symbolic factorization here, and the latter, with `f64` rows on a pool, their
+    /// column-owned materializer; retained-only workspaces defer them, with the direct numerical
+    /// storage, to the first exact fallback.
     pub fn try_new(
         topology: SparseTopology<'_>,
         options: SparseWorkspaceOptions,
@@ -786,8 +840,11 @@ impl SparseWorkspace {
     /// Run `op` with this workspace on its worker pool, where the parallel phases of the solve it
     /// runs execute in place: the call queues one job on the pool instead of one per phase.
     /// Without a pool, `op` runs on the calling thread.
-    #[cfg(feature = "unstable-internals")]
-    pub fn install<R: Send>(&mut self, op: impl FnOnce(&mut Self) -> R + Send) -> R {
+    ///
+    /// The call may land on any worker, and faer's dense kernels allocate a packing buffer on a
+    /// thread's first large product, so construction fills that buffer on every worker of the
+    /// pool: a solve allocates nothing on whichever worker runs it.
+    pub(super) fn install<R: Send>(&mut self, op: impl FnOnce(&mut Self) -> R + Send) -> R {
         #[cfg(feature = "parallel")]
         if let Some(pool) = self.backend.thread_pool().cloned() {
             return pool.install(|| op(self));
@@ -807,6 +864,20 @@ impl SparseWorkspace {
     #[cfg(feature = "unstable-internals")]
     pub const fn initial_damping(&self) -> f64 {
         self.core.initial_damping
+    }
+
+    /// Declare that the owner solves once with this workspace and then drops it, so the solve
+    /// holds each storage only while it can use it: the retained rows until the final assembly,
+    /// the last to read them, and the factor storage from the first factorization, which for a
+    /// retained solve without exact steps is the rank certificate's. The two are never held
+    /// together; a later solve allocates the rows again.
+    ///
+    /// A reservation that fails during the solve fails it, with the error a reservation before
+    /// the solve would return, and the state keeps the steps accepted before it: the owner solves
+    /// a copy of its state and discards it on error, as the native adjuster does.
+    pub(crate) fn single_use(mut self) -> Self {
+        self.core.single_use = true;
+        self
     }
 
     /// The cameras, in workspace order and ascending, on which the last solve's camera-rank
@@ -896,15 +967,6 @@ impl SparseWorkspace {
             .matches(intrinsic_group_count, camera_to_group, fixed)
     }
 
-    /// The numerical differences of this workspace's kind of solve.
-    pub(in crate::kernel::multi_view::sparse) const fn quirks(&self) -> DriverQuirks {
-        if self.lenses.is_some() {
-            DriverQuirks::SELF_CALIBRATING
-        } else {
-            DriverQuirks::CALIBRATED
-        }
-    }
-
     /// Exact camera count accepted by this topology-specific workspace.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn camera_count(&self) -> usize {
@@ -917,8 +979,7 @@ impl SparseWorkspace {
         self.core.signature.point_count()
     }
 
-    /// Total number of intrinsic groups, exactly fixed ones included; zero for calibrated
-    /// cameras.
+    /// Number of intrinsic groups, held ones included; zero for calibrated cameras.
     #[cfg(feature = "unstable-internals")]
     pub fn intrinsic_group_count(&self) -> usize {
         self.lenses
@@ -926,21 +987,20 @@ impl SparseWorkspace {
             .map_or(0, |lenses| lenses.signature.intrinsic_group_count())
     }
 
-    /// Dimension of the reduced system: the free pose coordinates and, for self-calibration, the
-    /// free intrinsic coordinates.
+    /// Dimension of the reduced system: the free pose coordinates, then the free intrinsic
+    /// coordinates.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn reduced_dimension(&self) -> usize {
         self.core.layout.dimension()
     }
 
-    /// Uniform Jacobian dispatch used by this workspace. Per-camera masks may
-    /// remove coordinates from this chart; the `camera_pose_masks` getter under
-    /// `unstable-internals` exposes the exact masks.
+    /// Pose variables of the workspace's uniform chart; per-camera masks can hold more
+    /// coordinates (`camera_pose_masks`, under `unstable-internals`).
     pub const fn camera_pose_variables(&self) -> CameraPoseVariables {
         self.core.signature.pose_variables()
     }
 
-    /// Exact rotation/center masks, including explicit quotient anchors.
+    /// The rotation and center mask of each camera, held cameras included.
     #[cfg(any(feature = "unstable-internals", all(test, feature = "parallel")))]
     pub fn camera_pose_masks(&self) -> &[crate::PoseVariables] {
         self.core.signature.pose_masks()
@@ -964,12 +1024,12 @@ impl SparseWorkspace {
         self.core.point_back_substitution
     }
 
-    /// Camera-system solver selected at construction.
+    /// Camera solver selected at construction.
     pub const fn camera_solver(&self) -> SparseCameraSolver {
         self.backend.camera_solver()
     }
 
-    /// Immutable construction-time backend and memory-planning receipt.
+    /// Backend, memory and worker decision of the workspace.
     pub const fn execution_decision(
         &self,
     ) -> crate::kernel::multi_view::sparse::SparseExecutionDecision {
@@ -1016,7 +1076,7 @@ impl SparseWorkspace {
         self.core.point_inverse_cross_values.precision()
     }
 
-    /// Allocated bytes used only by cached retained `V^-1 W'` cross rows.
+    /// Bytes of the cached rows of `V̂⁻¹ Wᵀ` alone.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub fn retained_cross_row_bytes(&self) -> usize {
         self.core.point_inverse_cross_values.capacity_bytes()
@@ -1064,8 +1124,8 @@ impl SparseWorkspace {
         self.core.exact_camera_rank_diagnostics
     }
 
-    /// Additional explicit bytes reserved by the retained Schur accelerator.
-    /// Executor-internal allocations are not included.
+    /// Bytes the retained operator reserves beyond the point caches, its executor's internal
+    /// allocations left out.
     pub fn retained_schur_bytes(&self) -> usize {
         match &self.backend {
             SparseBackend::Direct(_) => 0,
@@ -1115,21 +1175,34 @@ impl SparseWorkspace {
         self.core.direct_pattern_bytes()
     }
 
-    /// Reserve exact-LLT and final-rank diagnostic storage before entering an
-    /// allocation-free solve region.
+    /// Reserve exact-LLT and final-rank diagnostic storage, and the column-owned
+    /// materializer of a retained operator's cached rows on its pool, before
+    /// entering an allocation-free solve region.
     ///
-    /// This is only necessary for allocation-free fallback when iterative
-    /// options disable exact final rank diagnostics. The default exact-rank
-    /// policy allocates this storage at construction.
-    #[cfg(any(all(test, feature = "parallel"), feature = "unstable-internals"))]
+    /// A direct workspace, and a self-calibrating one with the default
+    /// exact-rank policy, allocate the direct storage at construction; with
+    /// that policy and `f64` rows on a pool, construction builds the
+    /// materializer too. Otherwise the first solve (a calibrated retained
+    /// workspace with the exact-rank policy), or the first direct step or exact
+    /// assembly that needs them, allocates them, unless this reserves them.
+    #[cfg(feature = "unstable-internals")]
     pub fn try_reserve_direct_storage(&mut self) -> Result<(), SparseBundleAdjustmentError> {
+        self.ensure_direct_step_storage()
+    }
+
+    /// The storage a direct step of this workspace reads: the direct storage and, for a retained
+    /// operator's cached rows on its pool, the column-owned materializer. Recomputed rows reach
+    /// the direct system serially, which needs no materializer.
+    pub(in crate::kernel::multi_view::sparse) fn ensure_direct_step_storage(
+        &mut self,
+    ) -> Result<(), SparseBundleAdjustmentError> {
         self.ensure_direct_storage()?;
-        let column_owned = matches!(self.quirks().retained_direct, RetainedDirect::ColumnOwned);
-        let Self { core, backend, .. } = self;
-        // Recomputed rows reach the direct system through the serial assembly, which needs no
-        // materializer.
-        if let SparseBackend::Retained(retained) = backend
-            && column_owned
+        #[cfg(feature = "parallel")]
+        if let Self {
+            core,
+            backend: SparseBackend::Retained(retained),
+            ..
+        } = self
             && !retained.uses_recomputed_cross_rows()
         {
             retained.ensure_fallback_materializer(core)?;

@@ -3,6 +3,7 @@
 
 //! Direct-Schur topology validation and compact incidence-index construction.
 
+use super::super::parallel::SharedPool;
 use super::super::retained::{BlockRun, BlockRuns};
 use super::*;
 impl DirectSchurAssemblyWorkspace {
@@ -10,6 +11,7 @@ impl DirectSchurAssemblyWorkspace {
     /// deterministic work ranges, the point shards balanced on `point_work_offsets`.
     ///
     /// `base_block_edges` lists the pose-to-intrinsic edges every camera adds, observed or not.
+    /// The executor runs on `pool`, which must have `threads` workers, or on a pool of its own.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::kernel::multi_view::sparse) fn try_new(
         threads: usize,
@@ -21,6 +23,7 @@ impl DirectSchurAssemblyWorkspace {
         reduced_dimension: usize,
         reduced_value_count: usize,
         scatter: &SparseScatter,
+        pool: Option<SharedPool>,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         if threads == 0 {
             return Err(SparseBundleAdjustmentError::DirectSchurThreadsMustBePositive);
@@ -105,6 +108,7 @@ impl DirectSchurAssemblyWorkspace {
             reduced_dimension,
             reduced_value_count,
             scatter,
+            pool,
         )
     }
 }
@@ -121,9 +125,10 @@ impl DirectSchurAssemblyWorkspace {
         reduced_dimension: usize,
         reduced_value_count: usize,
         scatter: &SparseScatter,
+        pool: Option<SharedPool>,
     ) -> Result<Self, SparseBundleAdjustmentError> {
         #[cfg(not(feature = "parallel"))]
-        let _ = (threads, point_work_offsets, reduced_dimension);
+        let _ = (threads, point_work_offsets, reduced_dimension, pool);
         let point_count = point_cross_offsets.len().saturating_sub(1);
         let block_count = block_dimensions.len();
         if point_block_offsets.len() != point_count + 1
@@ -284,7 +289,10 @@ impl DirectSchurAssemblyWorkspace {
             })
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(feature = "parallel")]
-        let pool = std::sync::Arc::new(try_build_direct_schur_pool(threads)?);
+        let pool = match pool {
+            Some(pool) => pool,
+            None => std::sync::Arc::new(try_build_direct_schur_pool(threads)?),
+        };
 
         Ok(Self {
             block_point_offsets,

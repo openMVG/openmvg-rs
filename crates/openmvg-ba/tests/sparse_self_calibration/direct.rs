@@ -165,8 +165,8 @@ fn grouped_parallel_direct_solve_with_fixed_blocks_and_priors_is_thread_count_id
     }
 
     let (truth_poses, truth_points) = scene();
-    // Both pairs share one intrinsic block. Consequently every point track
-    // references each group twice, exercising unique grouped back-substitution.
+    // Each camera pair shares one intrinsic block, so every point track references each group
+    // twice, which exercises the grouped back-substitution.
     let camera_to_group = [0, 0, 1, 1];
     let truth_groups = [
         RadialCamera::new(685.0, 0.052, -0.021),

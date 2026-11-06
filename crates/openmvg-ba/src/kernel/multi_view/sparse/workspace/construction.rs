@@ -9,17 +9,27 @@
 //!   |  signature with every camera's chart, one layout from it
 //!   v
 //! cross-row offsets and group runs, block columns, nonzero count
-//!   |  per kind: execution estimates and Auto's selection
+//!   |  per kind: execution estimates; Auto: symbolic factor when the direct estimate fits,
+//!   |  one selection for both kinds (memory, then factor work per cross-row column)
 //!   v
 //! policy applied  ->  pattern and symbolic factor, direct executor, retained operator,
 //!                     point-step caches, core, backend, decision receipt
 //! ```
 //!
 //! A calibrated topology is a self-calibrating one with no intrinsic group, and both kinds take
-//! the uniform charts, camera 0 fixed, or explicit per-camera masks. The kinds still differ in
-//! their checks, in their execution estimates and Auto selection, and in the point work their
-//! shards balance; a self-calibrating workspace with the rank certificate also
-//! reserves the reduced values at construction.
+//! the uniform charts, camera 0 fixed, or explicit per-camera masks; they still differ in their
+//! checks and in what the driver docs list.
+//!
+//! The budget counts the numeric storage allocated after construction as if it were already
+//! there, to the byte; the index structures of the exact system stay out (see
+//! `budgeted_workspace_bytes`). A retained operator with cached rows on a pool materializes its
+//! exact systems
+//! column-owned: with the rank certificate and `f64` rows, construction builds that
+//! materializer; otherwise an exact step builds it later. The direct storage of a retained
+//! workspace's exact systems is counted the same way. Auto's retained estimates include the
+//! topology estimate of that direct storage wherever it would exist: always, except under an
+//! explicit budget that refuses it to the exact fallback steps, where it exists only with a rank
+//! certificate that fits beside it.
 
 use super::pattern::{
     analyze_reduced_pattern, point_cross_offsets, reduced_block_columns, reduced_nonzero_count,
@@ -42,9 +52,9 @@ use crate::kernel::multi_view::sparse::direct_assembly::{
     estimated_direct_assembly_bytes,
 };
 use crate::kernel::multi_view::sparse::execution_policy::{
-    AutomaticExecutionPlan, ExecutionEstimates, estimated_direct_bytes,
-    estimated_point_cache_bytes, explicit_decision, finish_automatic_decision, select_calibrated,
-    select_self_calibrating,
+    AutomaticExecutionPlan, ExecutionEstimates, SpeedWorkload, estimated_direct_bytes,
+    estimated_point_cache_bytes, explicit_decision, finish_automatic_decision, select,
+    speed_frontier_applies,
 };
 use crate::kernel::multi_view::sparse::retained::{
     GroupRuns, RetainedSchurWorkspace, automatic_recomputed_matvec,
@@ -54,6 +64,8 @@ use crate::kernel::multi_view::{
     BundleAdjustmentBlock, CameraPoseVariables, FixedVariableBlocks,
     MultiViewBundleAdjustmentError, ScaleGauge, validation,
 };
+use crate::kernel::point_block::PackedPointBlock;
+use crate::numerics::sparse::SparseCholesky;
 
 impl SparseWorkspace {
     /// Analyze the topology of `kind` under a validated policy and allocate its storage.
@@ -203,13 +215,15 @@ impl SparseWorkspace {
             GroupRuns::try_new(model, camera_to_group, intrinsic_dimensions, fixed.points)?
         };
         let point_cross_count = point_cross_offsets.last().copied().unwrap_or(0);
-        // A retained-only self-calibrating solve does not consume the explicit reduced graph.
-        // Defer its potentially quadratic-in-track-length construction until a direct fallback
-        // is actually requested.
+        // A retained-only self-calibrating solve without a direct fallback never consumes the
+        // explicit reduced graph: skip its potentially quadratic-in-track-length construction.
+        // With a fallback, the budget counts its entries here, and the first exact step builds
+        // it again.
         let block_columns = (grouping.is_none()
             || policy.auto_memory_budget.is_some()
             || policy.camera_solver == SparseCameraSolver::DirectLlt
-            || policy.exact_camera_rank_diagnostics)
+            || policy.exact_camera_rank_diagnostics
+            || policy.iterative_direct_fallback)
             .then(|| {
                 reduced_block_columns(
                     signature.point_pose_offsets(),
@@ -234,6 +248,11 @@ impl SparseWorkspace {
         let reduced_nonzero_count = block_columns.as_ref().map_or(0, |block_columns| {
             reduced_nonzero_count(block_columns, &block_dimensions)
         });
+        // The direct storage of a retained operator's exact systems, the final rank certificate
+        // and the fallback steps, estimated from the reduced pattern alone: no symbolic factor is
+        // analyzed before the budget admits the direct storage. Auto counts it only where it
+        // would exist, and the budget then counts the exact storage.
+        let exact_system_bytes = estimated_direct_bytes(reduced_nonzero_count, 0, 0);
         // A calibrated direct assembly counts the unique point-pose incidence: a repeated
         // observation adds no cross block, so it adds no work.
         let direct_point_observations = match grouping {
@@ -253,7 +272,6 @@ impl SparseWorkspace {
                     base_edge_count: base_block_edges.len(),
                     dimension,
                 },
-                grouping.is_none(),
             )
         };
         let estimated_direct_assembly = direct_assembly_plan(
@@ -261,6 +279,26 @@ impl SparseWorkspace {
             SparsePointBackSubstitution::Cached,
             SparseCameraSolver::DirectLlt,
         );
+        // The column-owned materializer of a retained operator's cached rows on its pool: the
+        // direct executor over the unique point-pose incidence, which reads the point blocks from
+        // the operator.
+        let materializer_bytes = {
+            let point_count = point_cross_offsets.len().saturating_sub(1);
+            let point_observations = signature.point_pose_offsets().last().copied().unwrap_or(0);
+            let (block_count, base_edge_count) = (block_dimensions.len(), base_block_edges.len());
+            move |threads| {
+                estimated_direct_assembly_bytes(
+                    threads,
+                    point_count,
+                    point_observations,
+                    active_block_references,
+                    block_count,
+                    base_edge_count,
+                    dimension,
+                )
+                .saturating_sub(point_count.saturating_mul(std::mem::size_of::<PackedPointBlock>()))
+            }
+        };
         let execution_estimates = match &grouping {
             None => {
                 let cached_point_bytes = estimated_point_cache_bytes(
@@ -285,6 +323,7 @@ impl SparseWorkspace {
                         model.observation_count(),
                         point_cache_bytes,
                         recomputed,
+                        materializer_bytes,
                     )
                 };
                 ExecutionEstimates {
@@ -296,6 +335,7 @@ impl SparseWorkspace {
                     cached_retained: retained(cached_point_bytes, false),
                     cached_retained_f32: Some(retained(cached_point_bytes_f32, false)),
                     recomputed_retained: Some(retained(recomputed_point_bytes, true)),
+                    exact_systems: exact_system_bytes,
                 }
             }
             Some(_) => ExecutionEstimates {
@@ -304,7 +344,7 @@ impl SparseWorkspace {
                     estimated_point_cache_bytes(
                         point_count,
                         point_cross_count,
-                        true && fixed.points.is_empty(),
+                        true,
                         Some(RetainedCrossPrecision::F64),
                     ),
                     estimated_direct_assembly.estimated_bytes,
@@ -322,32 +362,45 @@ impl SparseWorkspace {
                         true,
                         Some(RetainedCrossPrecision::F64),
                     ),
+                    materializer_bytes,
                 ),
                 cached_retained_f32: None,
                 recomputed_retained: None,
+                exact_systems: exact_system_bytes,
             },
         };
+        // Auto's speed frontier reads the work of one factorization from the symbolic analysis
+        // of the reduced pattern, which the selected backend then reuses for its direct steps,
+        // its rank certificate or the count of its lazy direct storage. Where the direct estimate
+        // does not fit the budget, memory alone decides and nothing is analyzed here.
+        let mut auto_analysis = match policy.auto_memory_budget {
+            Some(budget) if speed_frontier_applies(budget, execution_estimates.direct) => {
+                let block_columns = block_columns
+                    .as_ref()
+                    .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
+                Some(analyze_reduced_pattern(
+                    dimension,
+                    block_columns,
+                    &block_offsets,
+                    &block_dimensions,
+                )?)
+            }
+            _ => None,
+        };
+        let speed_workload = auto_analysis.as_ref().map(|(cholesky, _)| SpeedWorkload {
+            factor_work: cholesky.factorization_work(),
+            cross_columns: point_cross_count,
+            self_calibrating: intrinsic_dimensions.iter().any(|&dimension| dimension > 0),
+        });
         let automatic_plan: Option<AutomaticExecutionPlan> = policy
             .auto_memory_budget
-            .map(|budget| match grouping {
-                None => select_calibrated(
-                    budget,
-                    execution_estimates,
-                    model.observation_count(),
-                    dimension,
-                ),
-                Some(_) => select_self_calibrating(budget, execution_estimates),
-            })
+            .map(|budget| select(budget, execution_estimates, speed_workload))
             .transpose()?;
         // Auto estimates no recomputed operator for intrinsic groups, so it never selects one.
         let recomputed_matvec = grouping.is_none().then(|| {
             automatic_recomputed_matvec(camera_count, dimension, model.observation_count())
         });
-        let policy = policy.select(
-            automatic_plan,
-            estimated_direct_bytes(reduced_nonzero_count, 0, 0),
-            recomputed_matvec,
-        )?;
+        let policy = policy.select(automatic_plan, recomputed_matvec)?;
         let WorkspacePolicy {
             point_back_substitution,
             camera_solver,
@@ -376,16 +429,17 @@ impl SparseWorkspace {
 
         let direct_pattern_ready =
             camera_solver == SparseCameraSolver::DirectLlt || exact_camera_rank_diagnostics;
-        let (mut cholesky, scatter) = if direct_pattern_ready {
+        let analyze = || {
             let block_columns = block_columns
                 .as_ref()
                 .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
-            let (cholesky, scatter) = analyze_reduced_pattern(
-                dimension,
-                block_columns,
-                &block_offsets,
-                &block_dimensions,
-            )?;
+            analyze_reduced_pattern(dimension, block_columns, &block_offsets, &block_dimensions)
+        };
+        let (mut cholesky, scatter) = if direct_pattern_ready {
+            let (cholesky, scatter) = match auto_analysis.take() {
+                Some(analysis) => analysis,
+                None => analyze()?,
+            };
             (Some(cholesky), scatter)
         } else {
             (None, SparseScatter::empty())
@@ -413,6 +467,7 @@ impl SparseWorkspace {
                     reduced_dimension,
                     reduced_value_count,
                     &scatter,
+                    None,
                 )
             })
             .transpose()?;
@@ -427,6 +482,36 @@ impl SparseWorkspace {
             vec![0.0; reserve_direct_numeric(&mut cholesky)?]
         } else {
             Vec::new()
+        };
+        // The direct storage the budget counts before a solve allocates it, to the byte: the
+        // reduced values, the factor and its scratch. With the rank certificate, the first solve
+        // reserves them on the pattern analyzed above. Without it, the first exact step analyzes
+        // the pattern and reserves them, unless an explicit budget excluded them, which makes
+        // that step refuse them; construction analyzes the pattern too, only to count them, and
+        // drops it, so the storage stays lazy.
+        let direct_numeric_bytes = |cholesky: &SparseCholesky| {
+            cholesky
+                .pattern()
+                .value_count()
+                .saturating_mul(std::mem::size_of::<f64>())
+                .saturating_add(cholesky.bytes_to_reserve(1))
+        };
+        let unallocated_direct_bytes = match &cholesky {
+            _ if reserve_values => 0,
+            Some(cholesky) => direct_numeric_bytes(cholesky),
+            None if camera_solver == SparseCameraSolver::IterativeSchur
+                && iterative_direct_fallback
+                && !automatic_plan
+                    .as_ref()
+                    .is_some_and(AutomaticExecutionPlan::excludes_lazy_direct_storage) =>
+            {
+                let (cholesky, _) = match auto_analysis.take() {
+                    Some(analysis) => analysis,
+                    None => analyze()?,
+                };
+                direct_numeric_bytes(&cholesky)
+            }
+            None => 0,
         };
         let retained = if camera_solver == SparseCameraSolver::IterativeSchur {
             // Calibrated shards balance their observations, self-calibrating ones their rows.
@@ -525,10 +610,13 @@ impl SparseWorkspace {
             exact_camera_rank_diagnostics,
             iterative_direct_fallback,
             initial_damping: camera_solver.default_initial_damping(),
+            single_use: false,
             rank_certificate,
             rank_deficient_cameras: Vec::new(),
             #[cfg(test)]
             fail_next_direct_storage_for_test: false,
+            #[cfg(test)]
+            speed_workload_for_test: speed_workload,
             gradient: vec![0.0; dimension],
             full_gradient: vec![0.0; dimension],
             step: vec![0.0; dimension],
@@ -554,9 +642,9 @@ impl SparseWorkspace {
                 direct_point_hessians,
             )),
         };
-        // `install` may run a solve, and its factorizations, on any worker of the backend's pool,
-        // so every worker gets faer's packing buffer now rather than in a later solve.
-        #[cfg(all(feature = "parallel", feature = "unstable-internals"))]
+        // A solve, and its factorizations, run on any worker of the backend's pool, so every
+        // worker gets faer's packing buffer now rather than in a later solve.
+        #[cfg(feature = "parallel")]
         if let Some(pool) = backend.thread_pool() {
             pool.install(crate::numerics::sparse::warm_up_workers);
         }
@@ -568,23 +656,66 @@ impl SparseWorkspace {
                 candidates: candidate_lenses,
             }),
         };
+        // Bytes the budget counts that construction does not allocate: Auto's direct workers
+        // beyond the pool width, those of the materializer, and the direct storage.
+        let unallocated_bytes = unallocated_worker_bytes
+            .saturating_add(workspace.reserve_materializer(materializer_bytes)?)
+            .saturating_add(unallocated_direct_bytes);
         workspace.core.execution_decision = match automatic_plan {
             Some(plan) => finish_automatic_decision(
                 plan,
                 workspace.solver_specific_working_set_bytes(),
-                unallocated_worker_bytes,
+                unallocated_bytes,
                 workspace.direct_schur_parallel_threads(),
                 workspace.retained_schur_parallel_threads(),
             ),
             None => explicit_decision(
                 placeholder_decision.selected_backend(),
                 workspace.solver_specific_working_set_bytes(),
-                unallocated_worker_bytes,
+                unallocated_bytes,
                 workspace.direct_schur_parallel_threads(),
                 workspace.retained_schur_parallel_threads(),
             ),
         };
         Ok(workspace)
+    }
+
+    /// Build the column-owned materializer of a retained operator's cached rows on its pool when
+    /// the exact rank certificate reads `f64` rows through it: the final exact system builds it
+    /// anyway, and construction may allocate. Returns the materializer bytes the budget counts
+    /// beyond what this allocated, `materializer_bytes` at the budgeted workers: the workers a
+    /// narrower pool leaves out, or every one when only an exact step can build it, later.
+    #[cfg(feature = "parallel")]
+    fn reserve_materializer(
+        &mut self,
+        materializer_bytes: impl Fn(usize) -> usize,
+    ) -> Result<usize, SparseBundleAdjustmentError> {
+        let Self { core, backend, .. } = self;
+        let SparseBackend::Retained(retained) = backend else {
+            return Ok(0);
+        };
+        let Some((threads, budgeted_threads)) = retained.materializer_threads() else {
+            return Ok(0);
+        };
+        let f64_rows = core.point_inverse_cross_values.f64_rows().is_some();
+        if core.exact_camera_rank_diagnostics && f64_rows {
+            retained.ensure_fallback_materializer(core)?;
+            Ok(materializer_bytes(budgeted_threads).saturating_sub(materializer_bytes(threads)))
+        } else if core.iterative_direct_fallback || f64_rows {
+            // An exact step, or the exact system of a covariance or certification, builds it.
+            Ok(materializer_bytes(budgeted_threads))
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Without the `parallel` feature no operator has a pool, so none has a materializer.
+    #[cfg(not(feature = "parallel"))]
+    fn reserve_materializer(
+        &mut self,
+        _materializer_bytes: impl Fn(usize) -> usize,
+    ) -> Result<usize, SparseBundleAdjustmentError> {
+        Ok(0)
     }
 }
 
@@ -608,15 +739,14 @@ struct DirectAssemblyPlan {
 }
 
 /// The column-owned direct-assembly workers of `policy` and their scratch; none for a retained
-/// solver. A calibrated `Auto` assembly also needs cached point steps, as its executor serves
-/// them.
+/// solver, and none under `Auto` for point steps recomputed rather than cached from the rows the
+/// executor writes.
 fn resolve_direct_assembly_plan(
     policy: DirectSchurAssembly,
     point_back_substitution: SparsePointBackSubstitution,
     camera_solver: SparseCameraSolver,
     point_cross_offsets: &[usize],
     topology: DirectAssemblyTopologySize,
-    calibrated: bool,
 ) -> DirectAssemblyPlan {
     const SERIAL: DirectAssemblyPlan = DirectAssemblyPlan {
         threads: None,
@@ -645,7 +775,7 @@ fn resolve_direct_assembly_plan(
             unallocated_bytes: 0,
         },
         DirectSchurAssembly::Auto => {
-            if calibrated && point_back_substitution != SparsePointBackSubstitution::Cached {
+            if point_back_substitution != SparsePointBackSubstitution::Cached {
                 return SERIAL;
             }
             let coupling_terms = point_cross_offsets

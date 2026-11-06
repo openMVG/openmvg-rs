@@ -254,7 +254,9 @@ impl SparseScatter {
 
 /// Analyze the reduced pattern of a `dimension`-wide system whose blocks start at
 /// `block_offsets` and whose block columns are `block_columns`: its scalar scatter and its
-/// symbolic Cholesky factor, without numeric storage. Nothing is kept when either fails.
+/// symbolic Cholesky factor, without numeric storage; a large system with a nearly dense factor
+/// is factored as dense tiles in parallel ([`SparseCholesky::analyze_tiled`]). Nothing is kept
+/// when either fails.
 pub(super) fn analyze_reduced_pattern(
     dimension: usize,
     block_columns: &[Vec<usize>],
@@ -266,7 +268,7 @@ pub(super) fn analyze_reduced_pattern(
     let pattern = SymmetricPattern::new(dimension, column_pointers, row_indices)
         .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
     let scatter = SparseScatter::try_new(&pattern, block_offsets, block_dimensions)?;
-    let cholesky = SparseCholesky::analyze(pattern)
+    let cholesky = SparseCholesky::analyze_tiled(pattern)
         .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
     Ok((cholesky, scatter))
 }

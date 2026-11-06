@@ -14,17 +14,9 @@
 //! ```
 
 use super::operator::*;
+use super::parallel::join;
 use super::recomputed::RecomputedMatvecWorkspace;
 use super::*;
-
-/// Run `left` and `right`, in parallel on the current pool with the `parallel` feature.
-#[cfg(feature = "parallel")]
-use rayon::join;
-
-#[cfg(not(feature = "parallel"))]
-fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
-    (left(), right())
-}
 
 /// One shard's scratch: its partial blocks, edges and vectors, its recomputed cross rows, and
 /// the point terms of its last assembly, all merged in shard order.
@@ -78,6 +70,10 @@ pub(super) fn shard_bytes(block_count: usize, edge_count: usize, dimension: usiz
 /// each with its own scratch and partial product.
 pub(super) struct ShardWorkspace {
     pub(super) threads: usize,
+    /// The shards the topology admits, which a short point list can cap; with `threads`, the
+    /// workers the budget of the column-owned materializer counts.
+    #[cfg(feature = "parallel")]
+    pub(super) logical_shards: usize,
     pub(super) dimension: usize,
     pub(super) point_ranges: Vec<usize>,
     pub(super) partial_outputs: Vec<f64>,
@@ -101,8 +97,8 @@ struct ShardAssemblyContext<'a> {
 }
 
 impl ShardWorkspace {
-    /// `logical_shards` ranges of `point_work`, the prefix-summed work of each point, on a pool
-    /// of `threads` workers.
+    /// Split `point_work`, the prefix sum of each point's work, into `logical_shards` ranges run
+    /// on a pool of `threads` workers.
     pub(super) fn try_new(
         threads: usize,
         logical_shards: usize,
@@ -118,6 +114,8 @@ impl ShardWorkspace {
             .ok_or(SparseBundleAdjustmentError::RetainedSchurIndexCapacityOverflow)?;
         Ok(Self {
             threads,
+            #[cfg(feature = "parallel")]
+            logical_shards,
             dimension,
             point_ranges,
             partial_outputs: vec![0.0; partial_len],
@@ -140,6 +138,11 @@ impl ShardWorkspace {
     }
 
     /// Run `shard` on every point range with its partial product and scratch.
+    ///
+    /// Every shard is its own task (`with_max_len(1)`): otherwise Rayon's adaptive splitter can
+    /// stop at pairs of shards when workers join late, leaving some workers twice the work. Each
+    /// shard writes only its own partial and scratch, so which worker runs it does not change a
+    /// bit.
     fn for_each_shard(
         &mut self,
         shard: impl Fn(std::ops::Range<usize>, &mut [f64], &mut ShardScratch) + Sync + Send,
@@ -151,6 +154,7 @@ impl ShardWorkspace {
                 .par_windows(2)
                 .zip(self.partial_outputs.par_chunks_mut(dimension.max(1)))
                 .zip(self.scratch.par_iter_mut())
+                .with_max_len(1)
                 .for_each(|((range, partial), scratch)| {
                     shard(range[0]..range[1], partial, scratch)
                 });
@@ -163,8 +167,8 @@ impl ShardWorkspace {
             .for_each(|((range, partial), scratch)| shard(range[0]..range[1], partial, scratch));
     }
 
-    /// `output = blocks input - (point coupling) input` from the cached cross rows, each shard
-    /// summing its points into its partial product.
+    /// Write `S input` to `output` from the cached cross rows, each shard summing its points'
+    /// coupling into its partial product.
     pub(super) fn apply(
         &mut self,
         sparse: &SparseWorkspaceCore,
@@ -185,18 +189,11 @@ impl ShardWorkspace {
                 1.0,
             );
         });
-        reduce_point_major_outputs(
-            Some(blocks),
-            &self.partial_outputs,
-            self.dimension,
-            input,
-            output,
-            -1.0,
-        );
+        self.reduce(blocks, input, output);
     }
 
-    /// [`Self::apply`] with the cross rows recomputed at `context`; `NaN` in a shard whose point
-    /// does not project.
+    /// [`Self::apply`] with the cross rows recomputed at `context`; a shard with a point that does
+    /// not project fills its partial with `NaN`, which the PCG checks reject.
     pub(super) fn apply_recomputed(
         &mut self,
         context: RecomputedSchurContext<'_>,
@@ -221,19 +218,38 @@ impl ShardWorkspace {
                 partial.fill(f64::NAN);
             }
         });
+        self.reduce(blocks, input, output);
+    }
+
+    /// Write `B input − Σ partials` to `output`, split over block ranges on the pool: about four
+    /// ranges per worker, of at least 8 blocks each, each summing the partials in shard order.
+    fn reduce(&self, blocks: ReducedBlocks<'_>, input: &[f64], output: &mut [f64]) {
+        #[cfg(feature = "parallel")]
+        self.pool.install(|| {
+            reduce_point_major_outputs(
+                blocks,
+                &self.partial_outputs,
+                self.dimension,
+                input,
+                output,
+                -1.0,
+                blocks.blocks.len().div_ceil(4 * self.threads).max(8),
+            );
+        });
+        #[cfg(not(feature = "parallel"))]
         reduce_point_major_outputs(
-            Some(blocks),
+            blocks,
             &self.partial_outputs,
             self.dimension,
             input,
             output,
             -1.0,
+            usize::MAX,
         );
     }
 
-    /// The point coupling within every block, from the cached rows `crosses` or, with
-    /// `context`, the recomputed ones, each shard into its own blocks; false when a point fails
-    /// or a value is not finite.
+    /// Build the point coupling within every block from `rows`, each shard into its own blocks,
+    /// merged in shard order; false when a point fails or a value is not finite.
     pub(super) fn build_diagonal_coupling<C: PointCrossStorage + ?Sized>(
         &mut self,
         sparse: &SparseWorkspaceCore,

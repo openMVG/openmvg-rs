@@ -5,21 +5,26 @@
 //! exact fallback, and the linear-solve evidence of one solve.
 //!
 //! ```text
-//! direct workspace, or retained attempt off  ->  LLT of the materialized system
+//! direct workspace  ->  LLT of the assembled system
+//! retained workspace, at or below the damping of an attempt that failed since the last
+//! accepted step
+//!                   ->  materialize the retained system, LLT  ->  direct step
 //! retained attempt  ->  PCG on the retained operator
 //!   accepted  ->  iterative step
 //!   rejected  ->  no fallback configured        ->  retry with more damping
 //!                 direct storage unavailable    ->  rejected step, reported
 //!                 materialize the system, LLT   ->  direct fallback step
 //! ```
+//!
+//! Every direct step of a retained workspace solves the system its retained state gives at the
+//! current state and damping: the blocks and edges, and the point coupling from the cached rows,
+//! column-owned on the operator's pool when it has one and serially otherwise, or from rows
+//! recomputed at the current state.
 
 use super::api::{SparseBundleAdjustmentError, SparseCameraSolveQuality, SparseCameraSolver};
-use super::assembly::assemble_sparse;
 use super::direct::{factor_camera_system, solve_factored_camera_system};
-use super::quirks::RetainedDirect;
 use super::retained::{RecomputedSchurContext, RejectedSchurSolve, SchurAttempt, SchurSolve};
 use super::workspace::{SparseBackend, SparseWorkspace, SparseWorkspaceCore};
-use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks};
 
 /// How the camera step of one LM iteration was solved.
 #[derive(Clone, Copy)]
@@ -43,6 +48,9 @@ pub(super) enum CameraStepOutcome {
     IterativeRetry(RejectedSchurSolve),
     /// The retained attempt failed and the storage of its direct fallback was unavailable.
     DirectFallbackUnavailable(RejectedSchurSolve),
+    /// A single-use workspace could not reserve its factor storage for a direct step: the solve
+    /// fails with this error.
+    StorageUnavailable(SparseBundleAdjustmentError),
 }
 
 /// Linear camera-step evidence accumulated over one solve.
@@ -117,26 +125,38 @@ pub(super) fn solve_direct_camera_step(core: &mut SparseWorkspaceCore) -> bool {
     factor_camera_system(core) && solve_factored_camera_system(core)
 }
 
-/// Solve the camera step of the system assembled at `context` with `damping`, into
-/// `workspace.core.step`: by the retained solver when `attempt_retained`, to
-/// `relative_tolerance` when PCG confirms a convergence candidate.
+/// The direct camera step of the materialized system, or its rejection. A single-use workspace
+/// reserves its factor storage here, right before its first factorization.
+fn direct_camera_step(core: &mut SparseWorkspaceCore) -> CameraStepOutcome {
+    if core.single_use
+        && let Err(error) = core.ensure_factor_storage()
+    {
+        return CameraStepOutcome::StorageUnavailable(error);
+    }
+    if solve_direct_camera_step(core) {
+        CameraStepOutcome::Step(CameraStep::Direct)
+    } else {
+        CameraStepOutcome::Rejected
+    }
+}
+
+/// Solve the camera step of the system assembled at `context` into `workspace.core.step`: by PCG
+/// when `attempt_retained`, to `relative_tolerance` when it confirms a convergence an earlier
+/// step met, and by LLT otherwise.
 pub(super) fn solve_camera_step(
     context: RecomputedSchurContext<'_>,
-    fixed: FixedVariableBlocks<'_>,
-    priors: BundleAdjustmentPriors<'_>,
     workspace: &mut SparseWorkspace,
-    damping: f64,
     attempt_retained: bool,
     relative_tolerance: Option<f64>,
 ) -> CameraStepOutcome {
     let SparseWorkspace { core, backend, .. } = &mut *workspace;
     let retained = match backend {
         SparseBackend::Retained(retained) if attempt_retained => retained,
-        SparseBackend::Retained(_) | SparseBackend::Direct(_) => {
-            return if solve_direct_camera_step(core) {
-                CameraStepOutcome::Step(CameraStep::Direct)
-            } else {
-                CameraStepOutcome::Rejected
+        SparseBackend::Direct(_) => return direct_camera_step(core),
+        SparseBackend::Retained(_) => {
+            return match materialize_retained_schur(context, workspace) {
+                Ok(true) => direct_camera_step(&mut workspace.core),
+                Ok(false) | Err(_) => CameraStepOutcome::Rejected,
             };
         }
     };
@@ -149,68 +169,35 @@ pub(super) fn solve_camera_step(
             if !core.iterative_direct_fallback {
                 return CameraStepOutcome::IterativeRetry(evidence);
             }
-            // A retained-only workspace keeps exact storage lazy. If the direct fallback storage
-            // cannot be prepared after an earlier accepted step, reject this linear attempt and
-            // report it instead of returning a non-atomic error after mutating caller state.
-            match materialize_fallback(context, fixed, priors, damping, workspace) {
-                Ok(true) if solve_direct_camera_step(&mut workspace.core) => {
-                    CameraStepOutcome::Step(CameraStep::DirectFallback(evidence))
-                }
-                Ok(_) => CameraStepOutcome::Rejected,
+            // A retained-only workspace keeps exact storage lazy. If the direct fallback storage,
+            // or the materializer of cached rows on a pool, cannot be prepared after an earlier
+            // accepted step, reject this linear attempt and report it instead of returning a
+            // non-atomic error after mutating caller state.
+            match materialize_retained_schur(context, workspace) {
+                Ok(true) => match direct_camera_step(&mut workspace.core) {
+                    CameraStepOutcome::Step(_) => {
+                        CameraStepOutcome::Step(CameraStep::DirectFallback(evidence))
+                    }
+                    outcome => outcome,
+                },
+                Ok(false) => CameraStepOutcome::Rejected,
                 Err(_) => CameraStepOutcome::DirectFallbackUnavailable(evidence),
             }
         }
     }
 }
 
-/// Materialize the direct system of a retained workspace for its exact fallback; false when the
-/// system is not finite.
-///
-/// The retained state gives the system, cached rows and, for self-calibration, recomputed ones;
-/// calibrated recomputed rows reassemble fresh `f64` Schur terms at `context` instead.
-fn materialize_fallback(
-    context: RecomputedSchurContext<'_>,
-    fixed: FixedVariableBlocks<'_>,
-    priors: BundleAdjustmentPriors<'_>,
-    damping: f64,
-    workspace: &mut SparseWorkspace,
-) -> Result<bool, SparseBundleAdjustmentError> {
-    workspace.ensure_direct_storage()?;
-    let column_owned = matches!(
-        workspace.quirks().retained_direct,
-        RetainedDirect::ColumnOwned
-    );
-    let SparseWorkspace { core, backend, .. } = &mut *workspace;
-    let SparseBackend::Retained(retained) = backend else {
-        return Ok(false);
-    };
-    if !(column_owned && retained.uses_recomputed_cross_rows()) {
-        return Ok(retained.materialize_schur(context, core, column_owned));
-    }
-    let RecomputedSchurContext {
-        model,
-        poses,
-        points,
-        gauge,
-        loss,
-        noise,
-    } = context;
-    Ok(assemble_sparse(
-        model, poses, points, gauge, loss, noise, damping, false, fixed, priors, workspace,
-    )
-    .valid)
-}
-
-/// Materialize the cached retained rows of a calibrated workspace into its direct storage.
-#[cfg(test)]
+/// Materialize the system the retained state of `workspace` gives at `context` into its direct
+/// storage, for a direct step (module docs); false when the system is not finite or the workspace
+/// has no retained operator, and an error when the storage of the step cannot be prepared.
 pub(super) fn materialize_retained_schur(
     context: RecomputedSchurContext<'_>,
     workspace: &mut SparseWorkspace,
 ) -> Result<bool, SparseBundleAdjustmentError> {
-    workspace.ensure_direct_storage()?;
+    workspace.ensure_direct_step_storage()?;
     let SparseWorkspace { core, backend, .. } = workspace;
     let SparseBackend::Retained(retained) = backend else {
         return Ok(false);
     };
-    Ok(retained.materialize_schur(context, core, true))
+    Ok(retained.materialize_schur(context, core))
 }

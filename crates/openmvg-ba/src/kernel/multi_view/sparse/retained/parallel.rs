@@ -6,16 +6,26 @@
 #[cfg(feature = "parallel")]
 use super::super::api::SparseBundleAdjustmentError;
 
+/// Run `left` and `right`, in parallel on the current pool with the `parallel` feature and one
+/// after the other without it.
+#[cfg(feature = "parallel")]
+pub(super) use rayon::join;
+
+#[cfg(not(feature = "parallel"))]
+pub(super) fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
+    (left(), right())
+}
+
 #[cfg(feature = "parallel")]
 const AUTO_PARALLEL_MINIMUM_OBSERVATIONS: usize = 32_768;
 const AUTO_OBSERVATIONS_PER_THREAD: usize = 8_192;
 pub(crate) const AUTO_MAXIMUM_THREADS: usize = 32;
 pub(crate) const AUTO_MAXIMUM_PARALLEL_AUXILIARY_BYTES: usize = 128 * 1024 * 1024;
 
-/// Topology-only shard count for deterministic point-major reductions.
+/// Return the shard count of the point-major reductions, from the topology alone.
 ///
-/// This excludes the active executor width, because changing the number
-/// of numerical shards changes the grouping of floating-point additions.
+/// The pool width does not enter: a different shard count would group the floating-point
+/// additions differently and change the bits.
 pub(crate) fn deterministic_point_major_shards(
     observation_count: usize,
     shard_bytes: usize,
@@ -38,6 +48,9 @@ pub(crate) fn try_build_retained_schur_pool(
         .map_err(|_| SparseBundleAdjustmentError::RetainedSchurThreadPoolBuild)
 }
 
+/// Return the threads Auto runs for `observation_count` observations and workers of
+/// `worker_bytes` each; `None` below the parallel observation minimum, when the topology admits
+/// fewer than two shards, or without the `parallel` feature.
 pub(crate) fn auto_parallel_threads(
     observation_count: usize,
     worker_bytes: usize,
@@ -60,16 +73,18 @@ pub(crate) fn auto_parallel_threads(
     }
 }
 
-/// The current pool width. It caps the threads Auto runs, never the shard counts
-/// that the workspace estimates and budget decisions read.
+/// Return the current pool width. It caps the threads Auto runs, never the shard counts that
+/// the workspace estimates and budget decisions read.
 #[cfg(feature = "parallel")]
 pub(crate) fn auto_available_threads() -> usize {
     rayon::current_num_threads()
 }
 
-/// Partition prefix-summed work into nonempty contiguous entity ranges.
-/// Contiguity keeps output slices disjoint while balancing highly uneven BAL
-/// track and per-camera observation counts.
+/// Split the entities of the prefix sum `offsets` into at most `requested_threads` nonempty
+/// contiguous ranges of about equal work, and return the range boundaries.
+///
+/// Contiguous ranges keep the output slices disjoint; balancing on work rather than entity count
+/// handles uneven track lengths and per-camera observation counts.
 pub(crate) fn balanced_contiguous_ranges(
     offsets: &[usize],
     requested_threads: usize,
