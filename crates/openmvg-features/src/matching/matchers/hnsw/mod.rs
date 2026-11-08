@@ -8,6 +8,7 @@
 mod graph;
 
 use crate::matching::distance::SquaredL2Distance;
+use crate::matching::matchers::base::{validate_database, validate_k, validate_queries};
 use crate::matching::traits::DistanceMetric;
 use crate::matching::types::{Match, MatcherError};
 use graph::{HnswGraph, MIN_EF_CONSTRUCTION, SearchScratch, memory_bytes_estimate};
@@ -15,6 +16,7 @@ use openmvg_core::RunSeed;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::sync::Mutex;
 
 const DEFAULT_HNSW_SEED: RunSeed = RunSeed::from_u64(0x4f50_454e_4853_4e57);
 
@@ -165,8 +167,13 @@ impl HnswConfig {
 /// [`MatcherError::InvalidDescriptor`] for a descriptor the metric rejects (non-finite or
 /// overflowing float values, or a `u8` descriptor too long for the metric), and
 /// [`MatcherError::IndexTooLarge`] at `u32::MAX` descriptors. A failed build keeps the previous
-/// index. A query returns [`MatcherError::NotBuilt`] before a build, and [`MatcherError::InvalidK`]
-/// when `k` is zero or exceeds the descriptor count.
+/// index. A query returns [`MatcherError::NotBuilt`] before a build, then
+/// [`MatcherError::InvalidK`] when `k` is zero or exceeds the descriptor count, then, per query
+/// descriptor, [`MatcherError::EmptyQuery`], [`MatcherError::DimensionMismatch`] for a length other
+/// than the index's, and [`MatcherError::InvalidQuery`] for values the metric rejects. An empty
+/// batch returns an empty result whatever `k`. These are the errors of
+/// [`BruteForceMatcher::match_direct_slices`](crate::matching::BruteForceMatcher::match_direct_slices)
+/// for the same input.
 ///
 /// # Alternatives
 ///
@@ -223,6 +230,9 @@ where
     feature_dimension: Option<usize>,
     descriptor_count: usize,
     index: Option<HnswGraph<'a, T, Met>>,
+    /// The search workspace of single queries, kept so that each one does not allocate and zero
+    /// a mark per descriptor; a query that finds it in use, from another thread, makes its own.
+    single_query_scratch: Mutex<SearchScratch>,
 }
 
 impl<T, Met> std::fmt::Debug for HnswMatcher<'_, T, Met>
@@ -259,6 +269,7 @@ where
             feature_dimension: None,
             descriptor_count: 0,
             index: None,
+            single_query_scratch: Mutex::default(),
         }
     }
 
@@ -294,7 +305,8 @@ where
     ///
     /// The layer-0 links are exact. The upper layers are random, and the estimate allows twice
     /// their average size, which a built index exceeds only with negligible probability. It
-    /// ignores the search workspace of a build or query, 4 bytes per descriptor.
+    /// ignores the search workspace of a build or query, 4 bytes per descriptor, which the matcher
+    /// keeps after its first single query.
     pub fn estimate_index_memory_bytes(descriptor_count: usize) -> usize {
         memory_bytes_estimate(descriptor_count)
     }
@@ -303,7 +315,7 @@ where
     ///
     /// The descriptors are copied into the index, so the slices need not outlive it.
     pub fn build(&mut self, features: &[&[T]]) -> Result<(), MatcherError> {
-        let (n, dim) = Self::validate_features(features.iter().copied())?;
+        let (n, dim) = Self::validate_build(features.iter().copied())?;
         let mut descriptors = Vec::with_capacity(n * dim);
         for &slice in features {
             descriptors.extend_from_slice(slice);
@@ -334,7 +346,7 @@ where
                 actual: remainder,
             });
         }
-        let (n, dim) = Self::validate_features(descriptors.chunks_exact(dimension))?;
+        let (n, dim) = Self::validate_build(descriptors.chunks_exact(dimension))?;
         self.build_index(Cow::Borrowed(descriptors), n, dim);
         Ok(())
     }
@@ -352,21 +364,20 @@ where
         ef_search: usize,
     ) -> Result<Vec<Match>, MatcherError> {
         let index = self.index.as_ref().ok_or(MatcherError::NotBuilt)?;
-        self.validate_query(query)?;
-        self.validate_k(k)?;
+        validate_k(k, self.descriptor_count)?;
+        validate_queries(&[query], index.dimension(), &Met::default())?;
 
         let ef_search = ef_search.max(k).min(self.descriptor_count);
 
-        let mut scratch = SearchScratch::default();
-        let matches = index
-            .search(query, k, ef_search, &mut scratch)
-            .iter()
-            .map(|candidate| {
-                Match::new_unchecked(candidate.index, f32::from_bits(candidate.distance))
-            })
-            .collect();
-
-        Ok(matches)
+        Ok(self.with_single_query_scratch(|scratch| {
+            index
+                .search(query, k, ef_search, scratch)
+                .iter()
+                .map(|candidate| {
+                    Match::new_unchecked(candidate.index, f32::from_bits(candidate.distance))
+                })
+                .collect()
+        }))
     }
 
     /// Query using one descriptor already stored in the index.
@@ -378,8 +389,9 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<Vec<Match>, MatcherError> {
-        let mut scratch = SearchScratch::default();
-        self.query_stored_with_scratch(descriptor_index, k, ef_search, &mut scratch)
+        self.with_single_query_scratch(|scratch| {
+            self.query_stored_with_scratch(descriptor_index, k, ef_search, scratch)
+        })
     }
 
     /// Query every stored descriptor while reusing one search workspace per worker.
@@ -389,7 +401,7 @@ where
         ef_search: usize,
     ) -> Result<Vec<Vec<Match>>, MatcherError> {
         self.index.as_ref().ok_or(MatcherError::NotBuilt)?;
-        self.validate_k(k)?;
+        validate_k(k, self.descriptor_count)?;
         #[cfg(feature = "parallel")]
         {
             (0..self.descriptor_count)
@@ -424,7 +436,7 @@ where
                 count: self.descriptor_count,
             });
         }
-        self.validate_k(k)?;
+        validate_k(k, self.descriptor_count)?;
         let ef_search = ef_search.max(k).min(self.descriptor_count);
         Ok(index
             .search(index.descriptor(descriptor_index), k, ef_search, scratch)
@@ -454,11 +466,8 @@ where
         if queries.is_empty() {
             return Ok(Vec::new());
         }
-        self.validate_k(k)?;
-
-        for &query in queries {
-            self.validate_query(query)?;
-        }
+        validate_k(k, self.descriptor_count)?;
+        validate_queries(queries, index.dimension(), &Met::default())?;
 
         let ef_search = ef_search.max(k).min(self.descriptor_count);
 
@@ -479,43 +488,28 @@ where
         Ok(results)
     }
 
-    // ── Validation helpers ──
+    /// Run `search` on the kept single-query workspace, or on a new one when it is in use.
+    ///
+    /// The workspace's marks need no reset between indexes: each search starts a new generation.
+    fn with_single_query_scratch<R>(&self, search: impl FnOnce(&mut SearchScratch) -> R) -> R {
+        match self.single_query_scratch.try_lock() {
+            Ok(mut scratch) => search(&mut scratch),
+            Err(_) => search(&mut SearchScratch::default()),
+        }
+    }
 
-    fn validate_features<'f>(
+    /// The shared database checks, plus the size limit of the graph's `u32` links.
+    fn validate_build<'f>(
         features: impl IntoIterator<Item = &'f [T]>,
     ) -> Result<(usize, usize), MatcherError>
     where
         T: 'f,
     {
-        let metric = Met::default();
-        let mut features = features.into_iter();
-        let Some(first) = features.next() else {
-            return Err(MatcherError::EmptyFeatures);
-        };
-        let dim = first.len();
-        if dim == 0 {
-            return Err(MatcherError::EmptyFeatures);
-        }
-        if !metric.is_valid_descriptor(first) {
-            return Err(MatcherError::InvalidDescriptor { index: 0 });
-        }
-        let mut count = 1;
-        for f in features {
-            if f.len() != dim {
-                return Err(MatcherError::DimensionMismatch {
-                    expected: dim,
-                    actual: f.len(),
-                });
-            }
-            if !metric.is_valid_descriptor(f) {
-                return Err(MatcherError::InvalidDescriptor { index: count });
-            }
-            count += 1;
-        }
+        let (count, dimension) = validate_database(features, &Met::default())?;
         if count >= u32::MAX as usize {
             return Err(MatcherError::IndexTooLarge { count });
         }
-        Ok((count, dim))
+        Ok((count, dimension))
     }
 
     /// Insert the `count` validated descriptors in order, then replace the current index.
@@ -536,31 +530,6 @@ where
         self.feature_dimension = Some(dimension);
         self.descriptor_count = count;
         self.index = Some(index);
-    }
-
-    fn validate_query(&self, query: &[T]) -> Result<(), MatcherError> {
-        if query.is_empty() {
-            return Err(MatcherError::EmptyQuery);
-        }
-        if !Met::default().is_valid_descriptor(query) {
-            return Err(MatcherError::InvalidQuery);
-        }
-        if let Some(dim) = self.feature_dimension
-            && query.len() != dim
-        {
-            return Err(MatcherError::DimensionMismatch {
-                expected: dim,
-                actual: query.len(),
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_k(&self, k: usize) -> Result<(), MatcherError> {
-        if k == 0 || k > self.descriptor_count {
-            return Err(MatcherError::InvalidK { k });
-        }
-        Ok(())
     }
 }
 
@@ -906,6 +875,33 @@ mod tests {
             })
         ));
         assert!(!matcher.is_built());
+    }
+
+    /// The kept single-query workspace gives the matches of a fresh one, across rebuilds that
+    /// shrink and grow the index.
+    #[test]
+    fn single_queries_match_batch_queries_across_rebuilds() {
+        let rows = |count: usize| -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|i| (0..16).map(|j| ((i * 37 + j * 11) & 0xff) as u8).collect())
+                .collect()
+        };
+        let mut matcher = HnswMatcher::<u8, SquaredL2DistanceU8>::new();
+        for count in [300, 40, 700] {
+            let features = rows(count);
+            let features = as_slices(&features);
+            matcher.build(&features).unwrap();
+            let batch = matcher.query_batch(&features, 3).unwrap();
+            for (descriptor, expected) in features.iter().zip(&batch) {
+                assert_eq!(&matcher.query_single(descriptor, 3).unwrap(), expected);
+            }
+            for (descriptor_index, expected) in batch.iter().enumerate() {
+                let stored = matcher
+                    .query_stored_with_ef(descriptor_index, 3, 24)
+                    .unwrap();
+                assert_eq!(&stored, expected);
+            }
+        }
     }
 
     #[test]

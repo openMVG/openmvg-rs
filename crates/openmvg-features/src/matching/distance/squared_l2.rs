@@ -53,51 +53,20 @@ impl DistanceMetric<f32> for SquaredL2Distance {
         F: FnMut(R, usize, f32) -> R,
     {
         #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
-        if query.len() == 128
-            && let pulp::Arch::V3(simd) = super::common::runtime_arch()
+        if let (Ok(query), pulp::Arch::V3(simd)) = (query.try_into(), super::common::runtime_arch())
         {
-            struct Operation<'query, I, R, F> {
-                simd: pulp::x86::V3,
-                query: &'query [f32; 128],
-                candidates: I,
-                initial: R,
-                fold: F,
-            }
-
-            impl<'query, 'candidate, I, R, F> pulp::NullaryFnOnce for Operation<'query, I, R, F>
-            where
-                I: IntoIterator<Item = &'candidate [f32]>,
-                F: FnMut(R, usize, f32) -> R,
-            {
-                type Output = R;
-
-                // A plain loop keeps the kernel in the AVX2 function body;
-                // `Iterator::fold` may be outlined without the target feature.
-                #[inline(always)]
-                fn call(self) -> Self::Output {
-                    let mut fold = self.fold;
-                    let mut state = self.initial;
-                    for (index, candidate) in self.candidates.into_iter().enumerate() {
-                        let distance = if let Ok(candidate) = candidate.try_into() {
-                            super::common::squared_l2_f32_v3_inner(self.simd, self.query, candidate)
-                        } else {
-                            squared_l2_f32(self.query, candidate)
-                        };
-                        state = fold(state, index, distance);
-                    }
-                    state
-                }
-            }
-
-            if let Ok(query) = query.try_into() {
-                return simd.vectorize(Operation {
-                    simd,
-                    query,
-                    candidates,
-                    initial,
-                    fold,
-                });
-            }
+            return super::common::fold_distances_v3(
+                simd,
+                query,
+                candidates,
+                initial,
+                fold,
+                // A closure, not the function item: LLVM may outline a function item passed
+                // here, out of the AVX2 region, which makes every vector operation a call.
+                #[allow(clippy::redundant_closure)]
+                |simd, a, b| super::common::squared_l2_f32_v3_inner(simd, a, b),
+                squared_l2_f32,
+            );
         }
 
         candidates

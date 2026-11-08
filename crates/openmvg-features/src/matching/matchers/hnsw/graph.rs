@@ -11,6 +11,7 @@ use std::mem::size_of;
 
 use openmvg_core::{RunSeed, determinism::AlgorithmRng};
 
+use crate::matching::acceptance::distance_key;
 use crate::matching::traits::DistanceMetric;
 
 const M: usize = 12;
@@ -166,6 +167,10 @@ where
 
     pub(super) fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub(super) fn dimension(&self) -> usize {
+        self.dimension
     }
 
     pub(super) fn reserve(&mut self, features: usize) {
@@ -504,21 +509,10 @@ pub(super) fn memory_bytes_estimate(features: usize) -> usize {
         .saturating_add(upper_blocks.saturating_mul(size_of::<LinkBlock<M>>()))
 }
 
-/// Map a metric distance onto the graph's integer ordering key.
-///
-/// [`DistanceMetric`] distances are finite and non-negative, and for such
-/// `f32` values the IEEE-754 bit pattern is monotonic after zero is canonicalized
-/// to `+0.0`. Both signs of zero have the same numeric distance; the sign bit of
-/// `-0.0` would otherwise rank it after positive distances. [`f32::from_bits`]
-/// recovers the distance.
+/// The graph's integer ordering key of a metric distance; see [`distance_key`].
 #[inline]
 pub(super) fn graph_distance<T, D: DistanceMetric<T>>(metric: &D, left: &[T], right: &[T]) -> u32 {
-    let distance = metric.distance(left, right);
-    if distance == 0.0 {
-        0
-    } else {
-        distance.to_bits()
-    }
+    distance_key(metric.distance(left, right))
 }
 
 #[cfg(test)]

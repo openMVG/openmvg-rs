@@ -90,6 +90,29 @@ solves again instead of rejecting its full bundle adjustment.
 - `build_tracks`, `build_tracks_scored` and `build_tracks_scored_owned` find each observation
   in their sorted node list instead of building a map of every observation, which lowers their
   peak memory by about 50 bytes per observation. Tracks are unchanged.
+- Matching is faster, with the same matches: the 128-byte `u8` distance kernel sums its blocks
+  without a loop, and the 128-value `f32` kernel keeps its four partial sums in registers in
+  every caller, in the same order, so its distances are bit-identical. In a release build,
+  exhaustive matching takes about 15% less time for `u8` and 8% less for `f32`, and HNSW
+  queries about 6% less.
+- `BruteForceMatcher::match_direct_slices` with `k = 2` keeps the two nearest neighbors with the
+  tie rule of `match_exact_u8` instead of a copy of it, which also makes it about 15% faster.
+  Its matches are unchanged, except that a custom metric's `-0.0` distance is returned as `0.0`,
+  as HNSW returns it. `HnswMatcher::query_single` and `query_stored_with_ef` reuse a search
+  workspace kept in the matcher instead of allocating 4 bytes per indexed descriptor on every
+  call: single queries on an index of 8,000 descriptors take about 13% less time.
+- The matchers share one set of input checks, so an input gives the same error from
+  `BruteForceMatcher::match_direct_slices` and from `HnswMatcher::build` followed by
+  `query_batch` or `query_single`. Matches are unchanged; the errors change in three edge cases:
+  - Breaking: `match_direct_slices` returns `MatcherError::EmptyFeatures` for an empty
+    database, as `build` does, where it returned an empty match list per query. It now checks
+    the database before it returns an empty result for an empty batch of queries.
+  - A query with a wrong length and invalid values is `MatcherError::DimensionMismatch` from
+    HNSW too, where HNSW returned `MatcherError::InvalidQuery`: the length is checked before the
+    values, because a metric may judge the values by the length.
+  - `match_direct_slices` reports an empty query anywhere in the batch as
+    `MatcherError::EmptyQuery`, not only the first one, and checks the database rows before the
+    queries.
 
 #### `openmvg-ba`
 
@@ -201,6 +224,11 @@ solves again instead of rejecting its full bundle adjustment.
 - Breaking: `AlpExtractor::describe_at_support_scale`, which described caller-supplied positions
   with the ALP descriptor and had no user. Detect and describe with `AlpExtractor::extract_u8` or
   `extract_typed`.
+- Breaking: the stored mode of `BruteForceMatcher`, which had no user: `BruteForceMatcher::new`
+  and its `FeatureMatcher` implementation (`build`, `query_single`, `query_batch`). It copied the
+  database to answer later queries; `BruteForceMatcher::match_direct_slices` gives the same
+  matches without the copy. `BruteForceMatcher` loses its type parameters and keeps its two
+  associated functions, `match_direct_slices` and `match_exact_u8`.
 
 #### `openmvg-ba`
 

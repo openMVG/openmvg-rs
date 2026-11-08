@@ -6,24 +6,18 @@
 //! Its teaching docs are on [`BruteForceMatcher`], where docs.rs shows them.
 
 use crate::matching::{
-    acceptance::{MatchAcceptance, NearestTwo},
+    acceptance::{MatchAcceptance, NearestTwo, distance_key},
     distance::SquaredL2DistanceU8,
-    matchers::base::{
-        BaseMatcherValidation, DirectMatchingUtils, MatcherAlgorithms, MatcherCommon,
-    },
-    traits::{DistanceMetric, FeatureMatcher},
+    matchers::base::{validate_database, validate_k, validate_queries},
+    traits::DistanceMetric,
     types::{FilteredMatch, Match, MatcherError},
 };
 
-// ============================================================================
-// BruteForceMatcher
-// ============================================================================
-
-/// Brute-force feature matcher with exhaustive search.
+/// Exhaustive nearest-neighbor matcher: exact results, no index.
 ///
-/// Compares each query against all database features to find the exact
-/// nearest neighbors. `Send + Sync`, so it composes with image-level
-/// parallelism.
+/// Compares each query against every database descriptor to find its exact
+/// nearest neighbors. It keeps no state, so its functions are associated
+/// functions, and image pairs can be matched in parallel.
 ///
 /// # How it works
 ///
@@ -39,14 +33,7 @@ use crate::matching::{
 /// └─────────────────────────────────────────────────────────────────────────────┘
 ///
 ///     Input: Query descriptor q ∈ ℝᵈ, Database D = {d₁, d₂, ..., dₙ}
-///
-/// ┌───────────────────────────────────────────────────────────────────────────┐
-/// │                        Build phase (optional)                             │
-/// └───────────────────────────────────────────────────────────────────────────┘
-///                                    │
-///                                    ▼
-///     Store database features D (no index structure needed)
-///     Validate: consistent dimensions, non-empty
+///     Validate: D non-empty, one dimension d > 0 for D and every q
 ///
 /// ┌───────────────────────────────────────────────────────────────────────────┐
 /// │                        Query phase (per query)                            │
@@ -79,7 +66,6 @@ use crate::matching::{
 ///
 /// | Operation | Time Complexity | Space Complexity |
 /// |-----------|-----------------|------------------|
-/// | Build     | O(n × d)        | O(n × d)         |
 /// | Query     | O(n × d)        | O(n)             |
 ///
 /// Where n = database size, d = descriptor dimension.
@@ -90,25 +76,18 @@ use crate::matching::{
 /// - Each query compares every database descriptor, so matching two images costs the product
 ///   of their descriptor counts; [`HnswMatcher`](crate::matching::HnswMatcher) searches an
 ///   index instead.
-/// - Direct matching skips the build step for one-time matching.
+/// - It reads the descriptors where they are and keeps no copy.
 ///
 /// # Examples
 ///
 /// ```rust
 /// use openmvg_features::matching::BruteForceMatcher;
-/// use openmvg_features::matching::{FeatureMatcher, MatcherError, SquaredL2Distance};
+/// use openmvg_features::matching::{MatcherError, SquaredL2Distance};
 ///
 /// # fn run() -> Result<(), MatcherError> {
 /// let database: [&[f32]; 2] = [&[0.0, 0.0], &[1.0, 1.0]];
 /// let queries: [&[f32]; 1] = [&[0.1, 0.1]];
 ///
-/// // Build + query for repeated searches.
-/// let mut matcher = BruteForceMatcher::new(SquaredL2Distance::new());
-/// matcher.build(&database)?;
-/// let matches = matcher.query_batch(&queries, 2)?;
-/// assert_eq!(matches[0][0].index(), 0);
-///
-/// // Direct matching avoids storing a second copy for one-time searches.
 /// let matches = BruteForceMatcher::match_direct_slices(
 ///     SquaredL2Distance::new(),
 ///     &queries,
@@ -120,195 +99,48 @@ use crate::matching::{
 /// # }
 /// # run().unwrap();
 /// ```
-#[derive(Debug)]
-pub struct BruteForceMatcher<T, D>
-where
-    T: Clone + Send + Sync,
-    D: DistanceMetric<T> + Send + Sync,
-{
-    common: MatcherCommon<T, D>,
-}
+#[derive(Debug, Clone, Copy)]
+pub struct BruteForceMatcher;
 
-impl<T, D> BruteForceMatcher<T, D>
-where
-    T: Clone + Send + Sync,
-    D: DistanceMetric<T> + Send + Sync,
-{
-    /// Create a brute-force matcher with the given distance metric.
-    pub fn new(distance_metric: D) -> Self {
-        Self {
-            common: MatcherCommon::new(distance_metric),
-        }
-    }
-}
-
-impl<T, D> BaseMatcherValidation<T> for BruteForceMatcher<T, D>
-where
-    T: Clone + Send + Sync,
-    D: DistanceMetric<T> + Send + Sync,
-{
-    fn get_features(&self) -> Option<&[Vec<T>]> {
-        self.common.get_features()
-    }
-
-    fn get_feature_dimension(&self) -> Option<usize> {
-        self.common.get_feature_dimension()
-    }
-}
-
-impl<T, D> FeatureMatcher<T> for BruteForceMatcher<T, D>
-where
-    T: Clone + Send + Sync,
-    D: DistanceMetric<T> + Send + Sync,
-{
-    fn build(&mut self, features: &[&[T]]) -> Result<(), MatcherError> {
-        let dimension = self.validate_build_features(features)?;
-        for (index, &descriptor) in features.iter().enumerate() {
-            if !self
-                .common
-                .distance_metric()
-                .is_valid_descriptor(descriptor)
-            {
-                return Err(MatcherError::InvalidDescriptor { index });
-            }
-        }
-        self.common
-            .store_features(features.iter().map(|f| f.to_vec()).collect(), dimension);
-        Ok(())
-    }
-
-    fn query_single(&self, query: &[T], k: usize) -> Result<Vec<Match>, MatcherError> {
-        let features = self.get_features().ok_or(MatcherError::NotBuilt)?;
-        self.validate_query(query)?;
-        if !self.common.distance_metric().is_valid_descriptor(query) {
-            return Err(MatcherError::InvalidQuery);
-        }
-        self.validate_k(k)?;
-
-        if k == 2 {
-            return Ok(MatcherAlgorithms::find_2nn(
-                query,
-                features.iter().map(Vec::as_slice),
-                self.common.distance_metric(),
-            ));
-        }
-
-        let distances = MatcherAlgorithms::compute_all_distances(
-            query,
-            features.iter().map(Vec::as_slice),
-            self.common.distance_metric(),
-        );
-        let matches = MatcherAlgorithms::sort_and_truncate_matches(distances, k);
-
-        Ok(matches)
-    }
-
-    fn query_batch(&self, queries: &[&[T]], k: usize) -> Result<Vec<Vec<Match>>, MatcherError> {
-        self.get_features().ok_or(MatcherError::NotBuilt)?;
-        if queries.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.validate_k(k)?;
-
-        for &query in queries {
-            self.validate_query(query)?;
-            if !self.common.distance_metric().is_valid_descriptor(query) {
-                return Err(MatcherError::InvalidQuery);
-            }
-        }
-
-        let features = self.get_features().ok_or(MatcherError::NotBuilt)?;
-        Ok(queries
-            .iter()
-            .map(|query| {
-                DirectMatchingUtils::process_direct_query(
-                    query,
-                    features.iter().map(Vec::as_slice),
-                    k,
-                    self.common.distance_metric(),
-                )
-            })
-            .collect())
-    }
-}
-
-// ============================================================================
-// Direct matching (no stored database copy)
-// ============================================================================
-
-impl<T, D> BruteForceMatcher<T, D>
-where
-    T: Clone + Send + Sync,
-    D: DistanceMetric<T> + Send + Sync,
-{
-    /// Direct matching with borrowed descriptor slices.
+impl BruteForceMatcher {
+    /// Find the `k` nearest database descriptors of each query, nearest first.
     ///
     /// Both queries and database are `&[&[T]]`, so callers holding fixed-size
-    /// arrays can pass slices without copying descriptor elements.
-    pub fn match_direct_slices(
+    /// arrays can pass slices without copying descriptor elements. Distances are in the metric's
+    /// units, and ties go to the lower database index.
+    ///
+    /// # Errors
+    ///
+    /// The checks run in the order of [`HnswMatcher::build`](crate::matching::HnswMatcher::build)
+    /// followed by [`HnswMatcher::query_batch`](crate::matching::HnswMatcher::query_batch), and
+    /// give the same errors:
+    ///
+    /// - [`MatcherError::EmptyFeatures`] for an empty database or a zero dimension,
+    ///   [`MatcherError::DimensionMismatch`] for ragged rows, and
+    ///   [`MatcherError::InvalidDescriptor`] for a row the metric rejects;
+    /// - then an empty batch of queries returns an empty result, whatever `k`;
+    /// - then [`MatcherError::InvalidK`] unless `k` is between 1 and the database size;
+    /// - then, per query, [`MatcherError::EmptyQuery`], [`MatcherError::DimensionMismatch`] for a
+    ///   length other than the database's, and [`MatcherError::InvalidQuery`] for values the
+    ///   metric rejects.
+    pub fn match_direct_slices<T, D: DistanceMetric<T>>(
         distance_metric: D,
         queries: &[&[T]],
         database: &[&[T]],
         k: usize,
     ) -> Result<Vec<Vec<Match>>, MatcherError> {
-        if queries.is_empty() || database.is_empty() {
-            return Ok(vec![Vec::new(); queries.len()]);
+        let (count, dimension) = validate_database(database.iter().copied(), &distance_metric)?;
+        if queries.is_empty() {
+            return Ok(Vec::new());
         }
-
-        if k == 0 || k > database.len() {
-            return Err(MatcherError::InvalidK { k });
-        }
-
-        // Validate dimensions
-        if let (Some(&q), Some(&db)) = (queries.first(), database.first()) {
-            if q.is_empty() {
-                return Err(MatcherError::EmptyQuery);
-            }
-            let expected_dim = db.len();
-            if expected_dim == 0 {
-                return Err(MatcherError::EmptyFeatures);
-            }
-            for &feature in database {
-                if feature.len() != expected_dim {
-                    return Err(MatcherError::DimensionMismatch {
-                        expected: expected_dim,
-                        actual: feature.len(),
-                    });
-                }
-            }
-            for &query in queries {
-                if query.len() != expected_dim {
-                    return Err(MatcherError::DimensionMismatch {
-                        expected: expected_dim,
-                        actual: query.len(),
-                    });
-                }
-            }
-        }
-
-        DirectMatchingUtils::validate_descriptor_values(
-            queries.iter().copied(),
-            database.iter().copied(),
-            &distance_metric,
-        )?;
-
-        let results: Vec<Vec<Match>> = queries
+        validate_k(k, count)?;
+        validate_queries(queries, dimension, &distance_metric)?;
+        Ok(queries
             .iter()
-            .map(|query| {
-                DirectMatchingUtils::process_direct_query(
-                    query,
-                    database.iter().copied(),
-                    k,
-                    &distance_metric,
-                )
-            })
-            .collect();
-
-        Ok(results)
+            .map(|query| nearest_k(query, database, k, &distance_metric))
+            .collect())
     }
-}
 
-impl BruteForceMatcher<u8, SquaredL2DistanceU8> {
     /// Exact matching of 128-byte descriptors with Lowe's ratio on squared L2
     /// distances; `ratio` is in ordinary L2 units.
     ///
@@ -349,6 +181,113 @@ impl BruteForceMatcher<u8, SquaredL2DistanceU8> {
 }
 
 // ============================================================================
+// Exhaustive search of one query
+// ============================================================================
+
+/// A database index and its distance to the query.
+type Candidate = (usize, f32);
+
+#[inline]
+fn is_valid_distance(distance: f32) -> bool {
+    distance.is_finite() && distance >= 0.0
+}
+
+#[inline]
+fn compare_distance_index(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    let distance_order = if left.1 == right.1 {
+        std::cmp::Ordering::Equal
+    } else {
+        left.1.total_cmp(&right.1)
+    };
+    distance_order.then_with(|| left.0.cmp(&right.0))
+}
+
+/// The `k` nearest database descriptors of one validated query, nearest first.
+fn nearest_k<T, D: DistanceMetric<T>>(
+    query: &[T],
+    database: &[&[T]],
+    k: usize,
+    distance_metric: &D,
+) -> Vec<Match> {
+    if k == 2 {
+        return find_2nn(query, database.iter().copied(), distance_metric);
+    }
+    let distances = compute_all_distances(query, database.iter().copied(), distance_metric);
+    sort_and_truncate_matches(distances, k)
+}
+
+/// Keep the best `k` distances in deterministic `(distance, index)` order.
+///
+/// Uses partial selection when k is small relative to the total count:
+/// for k < n/4, select_nth_unstable + sort is O(n + k*log(k)); for larger k,
+/// a full sort is O(n*log(n)).
+fn retain_top_k_distances(distances: &mut Vec<Candidate>, k: usize) {
+    let k = k.min(distances.len());
+    if k == 0 {
+        distances.clear();
+    } else if k < distances.len() / 4 {
+        distances.select_nth_unstable_by(k - 1, compare_distance_index);
+        distances.truncate(k);
+        distances.sort_unstable_by(compare_distance_index);
+    } else {
+        distances.sort_unstable_by(compare_distance_index);
+        distances.truncate(k);
+    }
+}
+
+/// Sort and truncate matches by distance.
+fn sort_and_truncate_matches(mut distances: Vec<Candidate>, k: usize) -> Vec<Match> {
+    retain_top_k_distances(&mut distances, k);
+    distances
+        .into_iter()
+        .map(|(idx, distance)| Match::new_unchecked(idx, distance))
+        .collect()
+}
+
+/// Distances to all database descriptors, without the invalid ones.
+fn compute_all_distances<'a, T: 'a, D: DistanceMetric<T>>(
+    query: &[T],
+    features: impl ExactSizeIterator<Item = &'a [T]>,
+    distance_metric: &D,
+) -> Vec<Candidate> {
+    let capacity = features.len();
+    distance_metric.fold_distances(
+        query,
+        features,
+        Vec::with_capacity(capacity),
+        |mut distances, index, distance| {
+            if is_valid_distance(distance) {
+                distances.push((index, distance));
+            }
+            distances
+        },
+    )
+}
+
+/// Find the 2 nearest neighbors with zero per-query allocation.
+///
+/// Tracks best and second-best inline as it scans all features, with the tie rule of
+/// [`NearestTwo`]. Returns a `Vec<Match>` of length 2 (or 1 if only 1 feature, or 0 if empty),
+/// sorted by distance ascending (best first).
+fn find_2nn<'a, T: 'a, D: DistanceMetric<T>>(
+    query: &[T],
+    features: impl IntoIterator<Item = &'a [T]>,
+    distance_metric: &D,
+) -> Vec<Match> {
+    let mut nearest = NearestTwo::EMPTY;
+    distance_metric.fold_distances(query, features, (), |(), index, distance| {
+        if is_valid_distance(distance) {
+            nearest.consider(distance_key(distance), index);
+        }
+    });
+    [nearest.best, nearest.second]
+        .into_iter()
+        .take_while(|&candidate| candidate != NearestTwo::EMPTY.best)
+        .map(|(key, index)| Match::new_unchecked(index, f32::from_bits(key)))
+        .collect()
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -357,50 +296,6 @@ mod tests {
     use super::*;
     use crate::matching::distance::L2Distance;
     use crate::matching::matchers::as_slices;
-
-    #[test]
-    fn test_brute_force_matcher_build() {
-        let mut matcher = BruteForceMatcher::new(L2Distance::new());
-        let features = vec![
-            vec![1.0f32, 2.0, 3.0],
-            vec![4.0f32, 5.0, 6.0],
-            vec![7.0f32, 8.0, 9.0],
-        ];
-
-        assert!(matcher.build(&as_slices(&features)).is_ok());
-        assert_eq!(matcher.indexed_descriptor_count(), 3);
-        assert_eq!(matcher.feature_dimension(), Some(3));
-        assert!(matcher.get_features().is_some());
-    }
-
-    #[test]
-    fn test_brute_force_matcher_empty_features() {
-        let mut matcher = BruteForceMatcher::<f32, _>::new(L2Distance::new());
-        assert!(matches!(
-            matcher.build(&[]),
-            Err(MatcherError::EmptyFeatures)
-        ));
-    }
-
-    #[test]
-    fn test_brute_force_matcher_query_single() {
-        let mut matcher = BruteForceMatcher::new(L2Distance::new());
-        let features = vec![
-            vec![1.0f32, 2.0, 3.0],
-            vec![4.0f32, 5.0, 6.0],
-            vec![1.1f32, 2.1, 3.1], // Close to first
-        ];
-
-        matcher.build(&as_slices(&features)).unwrap();
-
-        let query = vec![1.0f32, 2.0, 3.0];
-        let matches = matcher.query_single(&query, 2).unwrap();
-
-        assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].index, 0); // Exact match
-        assert!(matches[0].distance < 0.001);
-        assert_eq!(matches[1].index, 2); // Close match
-    }
 
     #[test]
     fn test_direct_matching() {
@@ -422,31 +317,27 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         assert_eq!(results[0][0].index, 0);
+        assert!(results[0][0].distance < 0.001);
+        assert_eq!(results[0][1].index, 2);
         assert_eq!(results[1][0].index, 1);
     }
 
     #[test]
-    fn invalid_float_descriptors_are_rejected() {
-        let mut matcher = BruteForceMatcher::new(L2Distance::new());
+    fn overflowing_float_descriptors_are_rejected() {
         assert!(matches!(
-            matcher.build(&[&[f32::NAN, 0.0]]),
+            BruteForceMatcher::match_direct_slices(
+                L2Distance::new(),
+                &[&[0.0, 0.0]],
+                &[&[f32::MAX, 0.0], &[0.0, 0.0]],
+                1,
+            ),
             Err(MatcherError::InvalidDescriptor { index: 0 })
-        ));
-
-        matcher.build(&[&[0.0, 0.0], &[1.0, 1.0]]).unwrap();
-        assert!(matches!(
-            matcher.query_single(&[f32::INFINITY, 0.0], 1),
-            Err(MatcherError::InvalidQuery)
-        ));
-        assert!(matches!(
-            matcher.query_single(&[f32::MAX, 0.0], 1),
-            Err(MatcherError::InvalidQuery)
         ));
         assert!(matches!(
             BruteForceMatcher::match_direct_slices(
                 L2Distance::new(),
-                &[&[0.0, f32::NAN]],
-                &[&[0.0, 0.0]],
+                &[&[f32::MAX, 0.0]],
+                &[&[0.0, 0.0], &[1.0, 1.0]],
                 1,
             ),
             Err(MatcherError::InvalidQuery)
@@ -454,18 +345,105 @@ mod tests {
     }
 
     #[test]
-    fn empty_batch_has_consistent_semantics() {
-        let mut matcher = BruteForceMatcher::new(L2Distance::new());
-        matcher.build(&[&[0.0f32]]).unwrap();
-        assert_eq!(
-            matcher.query_batch(&[], 0).unwrap(),
-            Vec::<Vec<Match>>::new()
+    fn top_k_search_ranks_all_distances() {
+        let features = [
+            vec![1.0f32, 2.0, 3.0],
+            vec![4.0f32, 5.0, 6.0],
+            vec![7.0f32, 8.0, 9.0],
+        ];
+        let query = vec![1.0f32, 2.0, 3.0];
+        let distances = compute_all_distances(
+            &query,
+            features.iter().map(Vec::as_slice),
+            &L2Distance::new(),
         );
+        assert_eq!(distances.len(), 3);
+        assert_eq!(distances[0].0, 0);
+        assert!(distances[0].1 < 0.001);
+
+        let matches = sort_and_truncate_matches(distances, 2);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].index, 0);
+        assert!(matches[0].distance < 0.001);
+    }
+
+    #[test]
+    fn top_k_ordering_and_ties_are_deterministic() {
+        let mut distances = vec![(3, 1.0), (1, 1.0), (2, 0.5), (0, 1.0)];
+        retain_top_k_distances(&mut distances, 3);
+
+        assert_eq!(distances, vec![(2, 0.5), (0, 1.0), (1, 1.0)]);
+
+        let mut zeros = vec![(2, -0.0), (1, 0.0), (0, 0.0)];
+        retain_top_k_distances(&mut zeros, 2);
         assert_eq!(
-            BruteForceMatcher::match_direct_slices(L2Distance::new(), &[], &[&[0.0f32]], 0,)
-                .unwrap(),
-            Vec::<Vec<Match>>::new()
+            zeros.iter().map(|&(index, _)| index).collect::<Vec<_>>(),
+            [0, 1]
         );
+    }
+
+    #[test]
+    fn non_finite_distances_are_never_ranked() {
+        let features = [vec![f32::NAN], vec![2.0], vec![1.0]];
+        let database = as_slices(&features);
+        let query = vec![0.0];
+        let metric = L2Distance::new();
+
+        let all = compute_all_distances(&query, database.iter().copied(), &metric);
+        let matches = sort_and_truncate_matches(all, 3);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].index, 2);
+        assert_eq!(matches[1].index, 1);
+        assert_eq!(nearest_k(&query, &database, 3, &metric), matches);
+        assert_eq!(nearest_k(&query, &database, 2, &metric), matches);
+    }
+
+    /// The two-nearest scan and the full sort rank alike, bit for bit, on distances full of ties.
+    #[test]
+    fn two_nearest_scan_agrees_with_the_full_sort() {
+        let mut state = 11_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 61) as u8
+        };
+        let rows: Vec<Vec<u8>> = (0..64).map(|_| (0..3).map(|_| next()).collect()).collect();
+        let floats: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|row| row.iter().map(|&value| f32::from(value) * 0.1).collect())
+            .collect();
+        let (bytes, floats) = (as_slices(&rows), as_slices(&floats));
+        for query in 0..rows.len() {
+            for (scan, sorted) in [
+                (
+                    find_2nn(bytes[query], bytes.iter().copied(), &SquaredL2DistanceU8),
+                    sort_and_truncate_matches(
+                        compute_all_distances(
+                            bytes[query],
+                            bytes.iter().copied(),
+                            &SquaredL2DistanceU8,
+                        ),
+                        2,
+                    ),
+                ),
+                (
+                    find_2nn(floats[query], floats.iter().copied(), &L2Distance),
+                    sort_and_truncate_matches(
+                        compute_all_distances(floats[query], floats.iter().copied(), &L2Distance),
+                        2,
+                    ),
+                ),
+            ] {
+                let bits = |matches: &[Match]| -> Vec<(usize, u32)> {
+                    matches
+                        .iter()
+                        .map(|m| (m.index, m.distance.to_bits()))
+                        .collect()
+                };
+                assert_eq!(bits(&scan), bits(&sorted), "query {query}");
+            }
+        }
     }
 
     #[test]
@@ -523,15 +501,5 @@ mod tests {
             BruteForceMatcher::match_exact_u8(&query, &database, 1.0, MatchAcceptance::OneWay)
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn failed_rebuild_preserves_the_previous_database() {
-        let mut matcher = BruteForceMatcher::new(L2Distance::new());
-        matcher.build(&[&[0.0f32], &[2.0]]).unwrap();
-        assert!(matcher.build(&[&[f32::NAN]]).is_err());
-
-        let matches = matcher.query_single(&[0.1], 1).unwrap();
-        assert_eq!(matches[0].index, 0);
     }
 }

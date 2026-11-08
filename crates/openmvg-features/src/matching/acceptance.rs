@@ -130,8 +130,27 @@ impl MatchAcceptance {
     }
 }
 
+/// Map a finite, non-negative metric distance onto an integer key with the same order.
+///
+/// For such `f32` values the IEEE-754 bit pattern is monotonic once zero is canonicalized to
+/// `+0.0`: both signs of zero are the same distance, but the sign bit would rank `-0.0` after
+/// every positive distance. [`f32::from_bits`] recovers the distance. A key stays below the bits
+/// of infinity, so it never reaches the `u32::MAX` of [`NearestTwo::EMPTY`].
+#[inline]
+pub(crate) fn distance_key(distance: f32) -> u32 {
+    if distance == 0.0 {
+        0
+    } else {
+        distance.to_bits()
+    }
+}
+
 /// Two nearest candidates of an exhaustive scan, ordered by
 /// `(distance, index)` so ties resolve to the lowest index.
+///
+/// This is the one tie rule of the exact searches: the byte path of
+/// `BruteForceMatcher::match_exact_u8` feeds it integer distances and the generic
+/// two-nearest search feeds it [`distance_key`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NearestTwo {
     pub(crate) best: (u32, usize),
