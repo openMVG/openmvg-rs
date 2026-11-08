@@ -4,7 +4,7 @@
 //! Final validation of a tentatively admitted global core.
 
 use crate::{
-    SfmWorkspace,
+    Result, SfmWorkspace,
     events::{EventEmitter, SfmEventBranch, SfmEventPhase, SfmEventTransition},
 };
 
@@ -15,6 +15,7 @@ use crate::ops::track_scale::{TrackScaleValidationReport, validate_track_scale_c
 
 use super::{
     GlobalRuntime,
+    candidate::is_candidate_failure,
     config::{GlobalSfmConfig, GlobalTrackValidationConfig},
     report::{
         GlobalCandidateAttemptReport, GlobalCandidatePostAdmissionFailure, GlobalCandidateStatus,
@@ -49,7 +50,7 @@ pub(super) fn validate_admitted_candidate(
     runtime: GlobalRuntime<'_>,
     branch: SfmEventBranch,
     events: &mut EventEmitter<'_>,
-) -> PostAdmissionResult {
+) -> Result<PostAdmissionResult> {
     let track_validation = match config.independent_track_validation {
         Some(validation_config) => match validate_track_scale_consistency(
             &workspace,
@@ -63,17 +64,17 @@ pub(super) fn validate_admitted_candidate(
                     &report,
                     validation_config,
                     runtime,
-                ) {
+                )? {
                     Some(peeled) => Some(Box::new(peeled)),
                     None => {
                         let report = GlobalTrackValidationReport::new(report, Vec::new());
                         discard_admitted_candidate(events, branch, &workspace);
-                        return independent_validation_retry(
+                        return Ok(independent_validation_retry(
                             attempt,
                             selected_attempt,
                             Some(report),
                             None,
-                        );
+                        ));
                     }
                 }
             }
@@ -81,20 +82,21 @@ pub(super) fn validate_admitted_candidate(
                 report,
                 Vec::new(),
             ))),
-            Err(error) => {
+            Err(error) if is_candidate_failure(&error) => {
                 discard_admitted_candidate(events, branch, &workspace);
-                return independent_validation_retry(
+                return Ok(independent_validation_retry(
                     attempt,
                     selected_attempt,
                     None,
                     Some(error.to_string()),
-                );
+                ));
             }
+            Err(error) => return Err(error),
         },
         None => None,
     };
 
-    PostAdmissionResult::Accepted {
+    Ok(PostAdmissionResult::Accepted {
         attempt,
         result: Box::new(GlobalAcceptedResult {
             selected_attempt,
@@ -103,7 +105,7 @@ pub(super) fn validate_admitted_candidate(
             workspace,
             track_validation,
         }),
-    }
+    })
 }
 
 /// Remove the inconsistent cameras of a rejected core and validate what is left, once.
@@ -113,44 +115,50 @@ pub(super) fn validate_admitted_candidate(
 /// dropped together with the cameras only it tied to the core, and landmarks left without two
 /// posed observations are rejected. Returns the validation of the peeled core, or `None` if
 /// nothing was peeled or the rest still fails.
+///
+/// # Errors
+///
+/// The error of a peeling step, or of the validation when it is not a candidate failure.
 fn peel_tail(
     workspace: &mut SfmWorkspace,
     attempt: &GlobalCandidateAttemptReport,
     rejected: &TrackScaleValidationReport,
     config: GlobalTrackValidationConfig,
     runtime: GlobalRuntime<'_>,
-) -> Option<GlobalTrackValidationReport> {
+) -> Result<Option<GlobalTrackValidationReport>> {
     let GlobalCandidateStatus::Accepted { evidence, .. } = &attempt.outcome else {
-        return None;
+        return Ok(None);
     };
     let graph = evidence.post_fit_trust;
-    let mut peeled = config.peelable_views(
+    let Some(mut peeled) = config.peelable_views(
         rejected,
         graph.all_verified_camera_count,
         graph.all_verified_inconsistent_camera_count,
-    )?;
-    workspace.clear_poses_for_views(&peeled).ok()?;
+    ) else {
+        return Ok(None);
+    };
+    workspace.clear_poses_for_views(&peeled)?;
     // Landmarks keep only their posed observations, so none lists a peeled view as support.
-    retain_posed_landmark_support(workspace).ok()?;
+    retain_posed_landmark_support(workspace)?;
     // Cameras that only the peeled ones tied to the core go with them.
-    peeled.extend(
-        retain_primary_bundle_component(workspace)
-            .ok()?
-            .removed_views,
-    );
+    peeled.extend(retain_primary_bundle_component(workspace)?.removed_views);
     // The stragglers removed above may have supported landmarks too.
-    retain_posed_landmark_support(workspace).ok()?;
+    retain_posed_landmark_support(workspace)?;
     peeled.sort_unstable();
     peeled.dedup();
     refresh_primary_component(workspace);
-    workspace.validate().ok()?;
-    let report = validate_track_scale_consistency(
+    workspace.validate()?;
+    let report = match validate_track_scale_consistency(
         workspace,
         runtime.robust_triangulator,
         config.validation(),
-    )
-    .ok()?;
-    (!config.core_is_rejected(&report)).then(|| GlobalTrackValidationReport::new(report, peeled))
+    ) {
+        Ok(report) => report,
+        Err(error) if is_candidate_failure(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok((!config.core_is_rejected(&report))
+        .then(|| GlobalTrackValidationReport::new(report, peeled)))
 }
 
 fn discard_admitted_candidate(
@@ -164,6 +172,23 @@ fn discard_admitted_candidate(
         SfmEventTransition::Discarded,
         workspace,
     );
+}
+
+/// The no-reconstruction reason of attempt `index` when it repeats `attempt`, a failed
+/// post-admission validation included.
+pub(super) fn repeated_post_admission_reason(
+    attempt: &GlobalCandidateAttemptReport,
+    index: usize,
+) -> Option<GlobalNoReconstructionReason> {
+    attempt.post_admission_failure.as_ref().map(
+        |GlobalCandidatePostAdmissionFailure::IndependentTrackValidation { report, error }| {
+            GlobalNoReconstructionReason::IndependentTrackValidation {
+                selected_attempt: index,
+                report: report.clone(),
+                error: error.clone(),
+            }
+        },
+    )
 }
 
 fn independent_validation_retry(

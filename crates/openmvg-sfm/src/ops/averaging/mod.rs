@@ -88,7 +88,7 @@ pub(crate) use dispatch::{
     GlobalRotationPreparation, ValidatedGlobalRotations, active_geometric_models,
     condition_rotations_adaptive, pair_median_parallax_deg, populate_pose_records,
     prepare_global_rotation_solution, rotation_only_averaging_report,
-    run_global_translation_from_validated_rotations,
+    run_global_translation_from_validated_rotations, translation_scope_keeps_every_edge,
 };
 pub(crate) use positioning_input::retain_global_positioning_input;
 

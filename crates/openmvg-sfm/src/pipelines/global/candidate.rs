@@ -14,7 +14,8 @@ use super::{
     GlobalRuntime,
     config::GlobalSfmConfig,
     finish::{
-        finish_global_ba_retriangulate_prepared_with_events, prepare_fixed_rotation_core_structure,
+        PairParallax, finish_global_ba_retriangulate_prepared_with_events,
+        prefit_trapped_views_to_defer, prepare_fixed_rotation_core_structure,
         prepare_fixed_rotation_structure, run_self_calibration,
     },
     policy::{
@@ -32,10 +33,12 @@ pub(super) enum CandidateRun {
     Accepted {
         report: Box<GlobalCandidateAttemptReport>,
         workspace: Box<SfmWorkspace>,
+        incidence_core_unchanged: bool,
     },
     NotAccepted {
         report: Box<GlobalCandidateAttemptReport>,
         abort_global: Option<GlobalNoReconstructionReason>,
+        incidence_core_unchanged: bool,
     },
 }
 
@@ -47,14 +50,14 @@ pub(super) struct CandidateAttempt {
 }
 
 impl GlobalCandidateRoute {
-    const fn min_track_observations(self) -> usize {
+    pub(super) const fn min_track_observations(self) -> usize {
         match self {
             Self::FullDomainThreeView | Self::FullDomainIncidenceCoreThreeView => 3,
             Self::FullDomainTwoView | Self::RigidIncidenceCoreTwoView => 2,
         }
     }
 
-    const fn translation_scope(self) -> crate::config::GlobalTranslationScope {
+    pub(super) const fn translation_scope(self) -> crate::config::GlobalTranslationScope {
         match self {
             Self::RigidIncidenceCoreTwoView => {
                 crate::config::GlobalTranslationScope::LargestRigidBiconnectedCore
@@ -73,12 +76,22 @@ impl GlobalCandidateRoute {
             Self::RigidIncidenceCoreTwoView | Self::FullDomainIncidenceCoreThreeView
         )
     }
+
+    /// The full-domain route with the same track policy as this incidence-core route.
+    pub(super) const fn full_domain_counterpart(self) -> Option<Self> {
+        match self {
+            Self::FullDomainIncidenceCoreThreeView => Some(Self::FullDomainThreeView),
+            Self::RigidIncidenceCoreTwoView => Some(Self::FullDomainTwoView),
+            Self::FullDomainThreeView | Self::FullDomainTwoView => None,
+        }
+    }
 }
 
 struct CandidateAttemptContext {
     candidate: GlobalCandidate,
     route: GlobalCandidateRoute,
     translation: GlobalTranslationReport,
+    incidence_core_unchanged: bool,
 }
 
 impl CandidateAttemptContext {
@@ -94,8 +107,12 @@ impl CandidateAttemptContext {
         }
     }
 
-    fn failed(self, stage: GlobalCandidateStage, error: SfmError) -> CandidateRun {
-        CandidateRun::NotAccepted {
+    fn failed(self, stage: GlobalCandidateStage, error: SfmError) -> Result<CandidateRun> {
+        if !is_candidate_failure(&error) {
+            return Err(error);
+        }
+        let incidence_core_unchanged = self.incidence_core_unchanged;
+        Ok(CandidateRun::NotAccepted {
             report: Box::new(
                 self.into_report(|translation| GlobalCandidateStatus::Failed {
                     stage,
@@ -104,11 +121,13 @@ impl CandidateAttemptContext {
                 }),
             ),
             abort_global: None,
-        }
+            incidence_core_unchanged,
+        })
     }
 
     fn resource_deferred(self, failure: crate::ba::backend::BaBackendFailure) -> CandidateRun {
         let candidate = self.candidate;
+        let incidence_core_unchanged = self.incidence_core_unchanged;
         let no_core_failure = failure.clone();
         CandidateRun::NotAccepted {
             report: Box::new(
@@ -121,6 +140,7 @@ impl CandidateAttemptContext {
                 candidate,
                 failure: no_core_failure,
             }),
+            incidence_core_unchanged,
         }
     }
 
@@ -130,6 +150,7 @@ impl CandidateAttemptContext {
         abort: bool,
     ) -> CandidateRun {
         let candidate = self.candidate;
+        let incidence_core_unchanged = self.incidence_core_unchanged;
         let abort_reason = abort.then(|| GlobalNoReconstructionReason::FixedRotationPreflight {
             candidate,
             report: Box::new(preflight.clone()),
@@ -144,18 +165,38 @@ impl CandidateAttemptContext {
                 }),
             ),
             abort_global: abort_reason,
+            incidence_core_unchanged,
         }
     }
 }
 
+/// Whether `error` is a candidate's own failure on its data, such as a degenerate translation
+/// problem or a bundle adjustment that does not converge, which the cascade records before it
+/// tries the next attempt. Any other error, a defect, a configuration error or a canceled run,
+/// is an error of the whole run.
+pub(super) fn is_candidate_failure(error: &SfmError) -> bool {
+    match error {
+        SfmError::InvalidInput(_)
+        | SfmError::InvalidEstimationInput(_)
+        | SfmError::MissingPrerequisite { .. } => true,
+        error => error.is_recoverable_bundle_adjustment_failure(),
+    }
+}
+
+/// Run one attempt from its prepared workspace.
+///
+/// A full-domain attempt also reports whether the incidence-core preparation of its recovery
+/// route would leave its problem unchanged (no camera to defer): that route would then repeat
+/// this attempt exactly.
 pub(super) fn run_candidate(
     candidate_workspace: SfmWorkspace,
     config: &GlobalSfmConfig,
     attempt: CandidateAttempt,
     rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
     runtime: GlobalRuntime<'_>,
+    pair_parallax: &PairParallax,
     events: &mut EventEmitter<'_>,
-) -> CandidateRun {
+) -> Result<CandidateRun> {
     let CandidateAttempt {
         candidate,
         route,
@@ -168,14 +209,14 @@ pub(super) fn run_candidate(
         &averaging,
         &config.global_positioning,
         candidate,
-        route.translation_scope(),
+        route,
         rotation_preparation,
         runtime,
         events.progress(),
     );
     let translation =
         translation.and_then(|report| cancellation_point(events.progress()).map(|()| report));
-    let mut translation = match translation {
+    let translation = match translation {
         Ok(report) => report,
         Err(error) => {
             discard_candidate(events, branch, &candidate_workspace);
@@ -188,36 +229,6 @@ pub(super) fn run_candidate(
             );
         }
     };
-    if route.min_track_observations() == 2 && translation.triangulation.min_observations > 2 {
-        let track_count = candidate_workspace.tracks().len();
-        events
-            .progress()
-            .begin(SfmProgressStage::Triangulation, track_count);
-        translation.triangulation =
-            match crate::ops::reconstruction::triangulate_with_min_observations(
-                &mut candidate_workspace,
-                runtime.blind_triangulator,
-                averaging.gauge_scale_policy(),
-                2,
-            ) {
-                Ok(report) => report,
-                Err(error) => {
-                    discard_candidate(events, branch, &candidate_workspace);
-                    return failed_candidate(
-                        candidate,
-                        route,
-                        GlobalCandidateStage::Translation,
-                        error,
-                        Some(translation),
-                    );
-                }
-            };
-        events
-            .progress()
-            .advance(SfmProgressStage::Triangulation, track_count);
-        events.progress().finish(SfmProgressStage::Triangulation);
-        translation.final_active_landmarks = candidate_workspace.landmarks().active_count();
-    }
     events.emit(
         branch,
         SfmEventPhase::GlobalTranslationAveraging,
@@ -229,9 +240,10 @@ pub(super) fn run_candidate(
         candidate,
         route,
         translation,
+        incidence_core_unchanged: true,
     };
     let preparation = if route.uses_bundle_incidence_core() {
-        prepare_fixed_rotation_core_structure(&mut candidate_workspace)
+        prepare_fixed_rotation_core_structure(&mut candidate_workspace, pair_parallax)
     } else {
         prepare_fixed_rotation_structure(&mut candidate_workspace)
     };
@@ -242,6 +254,10 @@ pub(super) fn run_candidate(
             return context.failed(GlobalCandidateStage::FixedRotationPreflight, error);
         }
     };
+    if !route.uses_bundle_incidence_core() {
+        context.incidence_core_unchanged =
+            prefit_trapped_views_to_defer(&candidate_workspace, pair_parallax).is_empty();
+    }
     events.emit(
         branch,
         SfmEventPhase::GlobalTranslationCore,
@@ -263,7 +279,7 @@ pub(super) fn run_candidate(
         Ok(report) => report,
         Err(failure) if failure.kind == BaFailureKind::ResourceExhausted => {
             discard_candidate(events, branch, &candidate_workspace);
-            return context.resource_deferred(failure);
+            return Ok(context.resource_deferred(failure));
         }
         Err(failure) => {
             discard_candidate(events, branch, &candidate_workspace);
@@ -280,7 +296,7 @@ pub(super) fn run_candidate(
                 | BaPreflightDecision::NotApplicable(_)
         );
         discard_candidate(events, branch, &candidate_workspace);
-        return context.preflight_deferred(preflight, abort);
+        return Ok(context.preflight_deferred(preflight, abort));
     }
 
     let finish_result = finish_global_ba_retriangulate_prepared_with_events(
@@ -292,6 +308,7 @@ pub(super) fn run_candidate(
         config.ba_iteration_limits,
         preparation,
         Some(&config.post_fixed_rotation_cleanup),
+        pair_parallax,
         branch,
         events,
     );
@@ -309,7 +326,7 @@ pub(super) fn run_candidate(
         Err(error) => {
             discard_candidate(events, branch, &candidate_workspace);
             return match error.into_resource_exhausted_failure() {
-                Ok(failure) => context.resource_deferred(failure),
+                Ok(failure) => Ok(context.resource_deferred(failure)),
                 Err(error) => context.failed(GlobalCandidateStage::Finish, error),
             };
         }
@@ -386,6 +403,7 @@ pub(super) fn run_candidate(
             runtime.robust_triangulator,
             config.max_reprojection_error().value(),
             config.ba_iteration_limits,
+            pair_parallax,
             branch,
             events,
         );
@@ -422,6 +440,7 @@ pub(super) fn run_candidate(
         },
         &candidate_workspace,
     );
+    let incidence_core_unchanged = context.incidence_core_unchanged;
     let report = if accepted {
         context.into_report(|translation| GlobalCandidateStatus::Accepted {
             evidence,
@@ -440,17 +459,19 @@ pub(super) fn run_candidate(
             finish: Box::new(finish),
         })
     };
-    if accepted {
+    Ok(if accepted {
         CandidateRun::Accepted {
             report: Box::new(report),
             workspace: Box::new(candidate_workspace),
+            incidence_core_unchanged,
         }
     } else {
         CandidateRun::NotAccepted {
             report: Box::new(report),
             abort_global: None,
+            incidence_core_unchanged,
         }
-    }
+    })
 }
 
 /// Apply the camera residual policy before constructing the immutable preflight problem.
@@ -487,7 +508,7 @@ fn solve_candidate_translation(
     averaging: &crate::config::GlobalAveragingConfig,
     global_positioning: &super::translation::PretrackedGlobalPositioningConfig,
     candidate: GlobalCandidate,
-    translation_scope: crate::config::GlobalTranslationScope,
+    route: GlobalCandidateRoute,
     rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
     runtime: GlobalRuntime<'_>,
     progress: &dyn SfmProgressSink,
@@ -496,7 +517,7 @@ fn solve_candidate_translation(
         GlobalCandidate::TranslationAveraging => solve_direction_translation(
             workspace,
             averaging,
-            translation_scope,
+            route,
             rotation_preparation,
             runtime.direction_translation,
             runtime.blind_triangulator,
@@ -505,7 +526,7 @@ fn solve_candidate_translation(
         GlobalCandidate::GlobalPositioning => solve_mixed_translation(
             workspace,
             averaging,
-            translation_scope,
+            route,
             global_positioning,
             rotation_preparation,
             runtime.blind_triangulator,
@@ -520,8 +541,11 @@ fn failed_candidate(
     stage: GlobalCandidateStage,
     error: SfmError,
     translation: Option<GlobalTranslationReport>,
-) -> CandidateRun {
-    CandidateRun::NotAccepted {
+) -> Result<CandidateRun> {
+    if !is_candidate_failure(&error) {
+        return Err(error);
+    }
+    Ok(CandidateRun::NotAccepted {
         report: Box::new(GlobalCandidateAttemptReport {
             candidate,
             route,
@@ -533,7 +557,8 @@ fn failed_candidate(
             },
         }),
         abort_global: None,
-    }
+        incidence_core_unchanged: true,
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ mod post_fixed_rotation_cleanup_tests {
         FixedRotationPreparationReport, GlobalBaIterationLimits, GlobalFinishReport,
         GlobalFinishTransaction, GlobalPostFixedRotationCleanupConfig,
         GlobalPostFixedRotationCleanupRejection, GlobalPostFixedRotationCleanupStatus,
-        GraphConsistencyStats, allowed_post_cleanup_views,
+        GraphConsistencyStats, PairParallax, allowed_post_cleanup_views,
         certify_post_cleanup_topology_from_graph, finish_global_ba_retriangulate_inner,
         finish_global_ba_retriangulate_prepared_with_events, fixed_rotation_bundle_config,
         prepare_fixed_rotation_core_structure, prepare_fixed_rotation_structure,
@@ -56,6 +56,7 @@ mod post_fixed_rotation_cleanup_tests {
         }
         let transaction = GlobalFinishTransaction::capture(workspace);
         let result = prepare_fixed_rotation_structure(workspace).and_then(|removed| {
+            let pair_parallax = PairParallax::measure(workspace);
             finish_global_ba_retriangulate_inner(
                 workspace,
                 ba,
@@ -65,6 +66,7 @@ mod post_fixed_rotation_cleanup_tests {
                 GlobalBaIterationLimits::default(),
                 removed,
                 None,
+                &pair_parallax,
                 SfmEventBranch::Main,
                 &mut EventEmitter::disabled(),
             )
@@ -94,6 +96,7 @@ mod post_fixed_rotation_cleanup_tests {
         post_fixed_rotation_cleanup: Option<&GlobalPostFixedRotationCleanupConfig>,
     ) -> Result<Option<GlobalFinishReport>> {
         let mut events = EventEmitter::disabled();
+        let pair_parallax = PairParallax::measure(workspace);
         finish_global_ba_retriangulate_prepared_with_events(
             workspace,
             ba,
@@ -103,6 +106,7 @@ mod post_fixed_rotation_cleanup_tests {
             iteration_limits,
             preparation,
             post_fixed_rotation_cleanup,
+            &pair_parallax,
             SfmEventBranch::Main,
             &mut events,
         )
@@ -541,6 +545,7 @@ mod post_fixed_rotation_cleanup_tests {
         let tracks_before = workspace.tracks().clone();
         let domains_before = prepared_domain_signature(&workspace);
 
+        let pair_parallax = PairParallax::measure(&workspace);
         let report = run_post_fixed_rotation_cleanup(
             &mut workspace,
             backend,
@@ -555,6 +560,7 @@ mod post_fixed_rotation_cleanup_tests {
                 max_views: 4,
                 max_fraction: 1.0,
             }),
+            &pair_parallax,
         );
 
         let GlobalPostFixedRotationCleanupStatus::Applied {
@@ -599,6 +605,7 @@ mod post_fixed_rotation_cleanup_tests {
             let reports_before = workspace.reports().clone();
             let backend = ExactCleanupBackend::failing(failure);
 
+            let pair_parallax = PairParallax::measure(&workspace);
             let report = run_post_fixed_rotation_cleanup(
                 &mut workspace,
                 &backend,
@@ -613,6 +620,7 @@ mod post_fixed_rotation_cleanup_tests {
                     max_views: 4,
                     max_fraction: 1.0,
                 }),
+                &pair_parallax,
             );
 
             assert!(matches!(
@@ -702,6 +710,7 @@ mod post_fixed_rotation_cleanup_tests {
         };
         let actual = {
             let mut events = EventEmitter::observing(&mut sink);
+            let pair_parallax = PairParallax::measure(&observed);
             finish_global_ba_retriangulate_prepared_with_events(
                 &mut observed,
                 &ExactCleanupBackend::successful(),
@@ -711,6 +720,7 @@ mod post_fixed_rotation_cleanup_tests {
                 GlobalBaIterationLimits::default(),
                 observed_removed,
                 None,
+                &pair_parallax,
                 branch,
                 &mut events,
             )
@@ -839,6 +849,7 @@ mod post_fixed_rotation_cleanup_tests {
     fn finished_cleanup_workspace() -> SfmWorkspace {
         let mut workspace = cleanup_workspace();
         let removed = prepare_fixed_rotation_structure(&mut workspace).unwrap();
+        let pair_parallax = PairParallax::measure(&workspace);
         let report = finish_global_ba_retriangulate_prepared_with_events(
             &mut workspace,
             &ExactCleanupBackend::successful(),
@@ -848,6 +859,7 @@ mod post_fixed_rotation_cleanup_tests {
             GlobalBaIterationLimits::default(),
             removed,
             None,
+            &pair_parallax,
             SfmEventBranch::Main,
             &mut EventEmitter::disabled(),
         )
@@ -868,12 +880,14 @@ mod post_fixed_rotation_cleanup_tests {
         };
         let result = {
             let mut events = EventEmitter::observing(&mut sink);
+            let pair_parallax = PairParallax::measure(workspace);
             run_self_calibration(
                 workspace,
                 ba,
                 &AcceptingTriangulator,
                 4.0,
                 GlobalBaIterationLimits::default(),
+                &pair_parallax,
                 SfmEventBranch::Main,
                 &mut events,
             )
@@ -1076,7 +1090,8 @@ mod post_fixed_rotation_cleanup_tests {
                 Some(crate::ComponentId::new(0)),
             )
             .unwrap();
-        let before = super::super::graph_consistency_stats(&workspace);
+        let pair_parallax = PairParallax::measure(&workspace);
+        let before = super::super::graph_consistency_stats(&workspace, &pair_parallax);
         assert_eq!(
             before
                 .trapped_views
@@ -1085,7 +1100,7 @@ mod post_fixed_rotation_cleanup_tests {
                 .collect::<Vec<_>>(),
             vec![ViewId::new(3)]
         );
-        let report = defer_prefit_trapped_views(&mut workspace).unwrap();
+        let report = defer_prefit_trapped_views(&mut workspace, &pair_parallax).unwrap();
 
         assert_eq!(report.rejected_landmarks, 0);
         assert_eq!(report.removed_views, vec![ViewId::new(3)]);
@@ -1109,7 +1124,8 @@ mod post_fixed_rotation_cleanup_tests {
             )
             .unwrap();
         assert_eq!(
-            super::super::graph_consistency_stats(&workspace).locally_trapped_cameras,
+            super::super::graph_consistency_stats(&workspace, &PairParallax::measure(&workspace))
+                .locally_trapped_cameras,
             1
         );
 
@@ -1146,7 +1162,8 @@ mod post_fixed_rotation_cleanup_tests {
                 .set(pair_id.index(), matches)
                 .unwrap();
         }
-        let stats = super::super::graph_consistency_stats(&workspace);
+        let stats =
+            super::super::graph_consistency_stats(&workspace, &PairParallax::measure(&workspace));
         assert_eq!(stats.locally_trapped_cameras, 0);
         // Only the parallax-carrying triangle edges, which agree with the poses, remain.
         assert!(stats.translation_p90_deg.is_some_and(|p90| p90 < 1e-3));
@@ -1167,7 +1184,9 @@ mod post_fixed_rotation_cleanup_tests {
             )
             .unwrap();
 
-        let preparation = prepare_fixed_rotation_core_structure(&mut workspace).unwrap();
+        let pair_parallax = PairParallax::measure(&workspace);
+        let preparation =
+            prepare_fixed_rotation_core_structure(&mut workspace, &pair_parallax).unwrap();
         let repeated = crate::ops::reconstruction::retain_primary_bundle_component(&mut workspace)
             .expect("prepared incidence core should already be stable");
 
@@ -1286,6 +1305,7 @@ mod post_fixed_rotation_cleanup_tests {
         let preparation = prepare_fixed_rotation_structure(&mut workspace).unwrap();
         assert!(preparation.removed_views.is_empty());
 
+        let pair_parallax = PairParallax::measure(&workspace);
         let report = finish_global_ba_retriangulate_inner(
             &mut workspace,
             &ExactCleanupBackend::successful(),
@@ -1295,6 +1315,7 @@ mod post_fixed_rotation_cleanup_tests {
             GlobalBaIterationLimits::default(),
             preparation,
             None,
+            &pair_parallax,
             SfmEventBranch::Main,
             &mut EventEmitter::disabled(),
         )
@@ -1662,6 +1683,7 @@ mod post_fixed_rotation_cleanup_tests {
         let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
         let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
 
+        let pair_parallax = PairParallax::measure(&workspace);
         let report = finish_global_ba_retriangulate_inner(
             &mut workspace,
             &backend,
@@ -1671,6 +1693,7 @@ mod post_fixed_rotation_cleanup_tests {
             GlobalBaIterationLimits::default(),
             preparation,
             None,
+            &pair_parallax,
             SfmEventBranch::Main,
             &mut EventEmitter::disabled(),
         )
@@ -1706,6 +1729,7 @@ mod post_fixed_rotation_cleanup_tests {
         let mut adjuster = openmvg_ba::NativeBundleAdjuster::new();
         let backend = crate::ba::native::DirectBundleAdjustmentBackend::new(&mut adjuster);
 
+        let pair_parallax = PairParallax::measure(&workspace);
         let report = finish_global_ba_retriangulate_inner(
             &mut workspace,
             &backend,
@@ -1715,6 +1739,7 @@ mod post_fixed_rotation_cleanup_tests {
             GlobalBaIterationLimits::default(),
             preparation,
             None,
+            &pair_parallax,
             SfmEventBranch::Main,
             &mut EventEmitter::disabled(),
         )

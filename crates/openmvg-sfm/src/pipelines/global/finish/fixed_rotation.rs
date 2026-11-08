@@ -8,7 +8,7 @@ use crate::{Result, SfmWorkspace, ViewId};
 use openmvg_ba::{ResidualScale, RobustLoss};
 use openmvg_core::PixelThreshold;
 
-use super::pose_trust::graph_consistency_stats;
+use super::pose_trust::{PairParallax, graph_consistency_stats};
 use crate::pipelines::global::cleanup::{
     certify_post_cleanup_topology, reject_under_supported_landmarks_on_deferred_tracks,
 };
@@ -48,13 +48,14 @@ pub(crate) fn prepare_fixed_rotation_structure(
 
 pub(crate) fn prepare_fixed_rotation_core_structure(
     workspace: &mut SfmWorkspace,
+    pair_parallax: &PairParallax,
 ) -> Result<FixedRotationPreparationReport> {
     // The shared structural pass isolates the incidence block that can own the problem's single
     // gauge; this is what localizes the final fallback's trapped camera. If that camera is
     // deferred, run the same structural pass once more so the graph presented to BA is still a
     // valid block.
     let first = prepare_fixed_rotation_structure(workspace)?;
-    let deferred = defer_prefit_trapped_views(workspace)?;
+    let deferred = defer_prefit_trapped_views(workspace, pair_parallax)?;
     let (second_peel, second_component) = if deferred.is_empty() {
         (
             crate::ops::reconstruction::PoseSupportCleanupReport::default(),
@@ -89,8 +90,31 @@ pub(crate) fn prepare_fixed_rotation_core_structure(
 /// BA observability and the ordinary five-degree admission gate remain mandatory afterward.
 pub(super) fn defer_prefit_trapped_views(
     workspace: &mut SfmWorkspace,
+    pair_parallax: &PairParallax,
 ) -> Result<crate::ops::reconstruction::PoseSupportCleanupReport> {
-    let candidates = graph_consistency_stats(workspace)
+    let candidates = prefit_trapped_views_to_defer(workspace, pair_parallax);
+    if candidates.is_empty() {
+        return Ok(crate::ops::reconstruction::PoseSupportCleanupReport::default());
+    }
+
+    workspace.clear_poses_for_views(&candidates)?;
+    let rejected = reject_under_supported_landmarks_on_deferred_tracks(workspace, &candidates)?;
+    crate::ops::reconstruction::refresh_primary_component(workspace);
+    Ok(crate::ops::reconstruction::PoseSupportCleanupReport {
+        min_observations: 2,
+        rounds: 1,
+        removed_views: candidates,
+        rejected_landmarks: rejected,
+    })
+}
+
+/// The cameras [`defer_prefit_trapped_views`] would defer, without deferring them; empty when the
+/// incidence-core preparation leaves the shared structural preparation unchanged.
+pub(crate) fn prefit_trapped_views_to_defer(
+    workspace: &SfmWorkspace,
+    pair_parallax: &PairParallax,
+) -> Vec<ViewId> {
+    let candidates = graph_consistency_stats(workspace, pair_parallax)
         .trapped_views
         .into_iter()
         .map(|diagnostic| diagnostic.view)
@@ -105,18 +129,9 @@ pub(super) fn defer_prefit_trapped_views(
         })
         || certify_post_cleanup_topology(workspace, &candidates).is_err()
     {
-        return Ok(crate::ops::reconstruction::PoseSupportCleanupReport::default());
+        return Vec::new();
     }
-
-    workspace.clear_poses_for_views(&candidates)?;
-    let rejected = reject_under_supported_landmarks_on_deferred_tracks(workspace, &candidates)?;
-    crate::ops::reconstruction::refresh_primary_component(workspace);
-    Ok(crate::ops::reconstruction::PoseSupportCleanupReport {
-        min_observations: 2,
-        rounds: 1,
-        removed_views: candidates,
-        rejected_landmarks: rejected,
-    })
+    candidates
 }
 
 pub(crate) fn fixed_rotation_bundle_config() -> BundleAdjustConfig {

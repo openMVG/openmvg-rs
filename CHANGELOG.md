@@ -159,6 +159,15 @@ solves again instead of rejecting its full bundle adjustment.
   verified models and tracks) where it held one per retained workspace: its pristine input, the
   candidate it tries, and the snapshot of an observed run now share it, which lowers the peak
   memory of large runs. Results are unchanged.
+- The Global engine does less repeated work, with identical results: it measures each pair's
+  parallax once per run, on every thread, where each graph check of an attempt measured it again
+  on one; a two-view route triangulates its tracks once instead of twice; and a recovery attempt
+  that would pose exactly the problem of an earlier attempt records that attempt's outcome
+  instead of solving it again.
+- The Global engine's robust retriangulation rounds, and the retriangulation of its
+  self-calibration, no longer revive the landmarks that cleanup rejected: with no new pose they
+  have no new evidence, and the next cleanup rejected most of them again, round after round.
+  Reconstructions keep slightly fewer points, at a lower reprojection error.
 
 ### Removed
 
@@ -280,6 +289,14 @@ solves again instead of rejecting its full bundle adjustment.
 
 #### `openmvg-sfm`
 
+- The Global engine's rotation-tail peel removes at most 25% of the cameras over its two rounds
+  together, where each round could remove 25% of the cameras the previous one left, up to 44%
+  in all.
+- A Global run returns the error of a candidate attempt that is not the candidate's own failure
+  on its data, such as an internal bundle adjustment failure or a configuration error, where it
+  recorded the error as the attempt's failure and could end with `NoReconstruction`. Invalid
+  input, a missing prerequisite and the bundle adjustment failures the finish rolls back are
+  still recorded, and the next attempt runs.
 - Incremental registration of a view with lens distortion drops an observation whose pixel has
   no bearing, such as a corner past the fold of a strong barrel distortion, and counts it as an
   outlier, where the whole run failed with `InvalidInput`.

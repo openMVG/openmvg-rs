@@ -115,19 +115,6 @@ pub(crate) fn triangulate_with_min_observations(
     })
 }
 
-/// Global translation stage using the ordinary three-view landmark policy.
-///
-/// Two-view recovery is an explicit candidate-level decision: keeping it out of
-/// this primitive prevents an apparently ordinary attempt from silently changing
-/// the camera-point rigidity of its BA problem.
-pub(crate) fn triangulate_global_translation(
-    workspace: &mut SfmWorkspace,
-    triangulator: &dyn Triangulator,
-    gauge_scale_policy: GaugeScalePolicy,
-) -> Result<TriangulationReport> {
-    triangulate_with_min_observations(workspace, triangulator, gauge_scale_policy, 3)
-}
-
 /// Report for an incremental triangulation pass.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalTriangulationReport {

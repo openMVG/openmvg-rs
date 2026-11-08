@@ -35,11 +35,11 @@ mod report;
 mod self_calibration;
 
 pub(crate) use fixed_rotation::{
-    FixedRotationPreparationReport, fixed_rotation_bundle_config,
+    FixedRotationPreparationReport, fixed_rotation_bundle_config, prefit_trapped_views_to_defer,
     prepare_fixed_rotation_core_structure, prepare_fixed_rotation_structure,
 };
 pub(super) use pose_trust::{
-    GraphConsistencyStats, graph_candidate_is_acceptable, graph_consistency_stats,
+    GraphConsistencyStats, PairParallax, graph_candidate_is_acceptable, graph_consistency_stats,
 };
 use report::global_pose_trust_report_version;
 pub(super) use report::global_post_cleanup_report_version;
@@ -204,6 +204,7 @@ pub(crate) fn finish_global_ba_retriangulate_prepared_with_events(
     iteration_limits: GlobalBaIterationLimits,
     preparation: FixedRotationPreparationReport,
     post_fixed_rotation_cleanup: Option<&GlobalPostFixedRotationCleanupConfig>,
+    pair_parallax: &PairParallax,
     branch: SfmEventBranch,
     events: &mut EventEmitter<'_>,
 ) -> Result<Option<GlobalFinishReport>> {
@@ -224,6 +225,7 @@ pub(crate) fn finish_global_ba_retriangulate_prepared_with_events(
         iteration_limits,
         preparation,
         post_fixed_rotation_cleanup,
+        pair_parallax,
         branch,
         events,
     )
@@ -240,6 +242,7 @@ fn finish_global_ba_retriangulate_inner(
     iteration_limits: GlobalBaIterationLimits,
     preparation: FixedRotationPreparationReport,
     post_fixed_rotation_cleanup: Option<&GlobalPostFixedRotationCleanupConfig>,
+    pair_parallax: &PairParallax,
     branch: SfmEventBranch,
     events: &mut EventEmitter<'_>,
 ) -> Result<GlobalFinishReport> {
@@ -251,7 +254,7 @@ fn finish_global_ba_retriangulate_inner(
         SfmProgressStage::BundleAdjustment,
         2 + planned_robust_rounds,
     );
-    let graph_before = graph_consistency_stats(workspace);
+    let graph_before = graph_consistency_stats(workspace, pair_parallax);
 
     let translation_config = crate::ops::reconstruction::pipeline_ba_config_for_workspace(
         workspace,
@@ -264,7 +267,7 @@ fn finish_global_ba_retriangulate_inner(
         SfmEventTransition::Tentative,
         workspace,
     );
-    let post_fixed_rotation_graph = graph_consistency_stats(workspace);
+    let post_fixed_rotation_graph = graph_consistency_stats(workspace, pair_parallax);
     let mut retained_fixed_rotation_graph = post_fixed_rotation_graph.clone();
     let post_fixed_rotation_cleanup = run_post_fixed_rotation_cleanup(
         workspace,
@@ -276,12 +279,13 @@ fn finish_global_ba_retriangulate_inner(
         &post_fixed_rotation_graph,
         &mut translation_and_points,
         post_fixed_rotation_cleanup,
+        pair_parallax,
     );
     if matches!(
         &post_fixed_rotation_cleanup.outcome,
         GlobalPostFixedRotationCleanupStatus::Applied { .. }
     ) {
-        retained_fixed_rotation_graph = graph_consistency_stats(workspace);
+        retained_fixed_rotation_graph = graph_consistency_stats(workspace, pair_parallax);
     }
     let cleanup_transition = match &post_fixed_rotation_cleanup.outcome {
         GlobalPostFixedRotationCleanupStatus::Applied { .. } => SfmEventTransition::Committed,
@@ -336,7 +340,7 @@ fn finish_global_ba_retriangulate_inner(
             &mut removed_views_before_full_bundle_adjustment,
         ) {
             Ok(report) => {
-                let candidate_graph = graph_consistency_stats(workspace);
+                let candidate_graph = graph_consistency_stats(workspace, pair_parallax);
                 events.emit(
                     branch,
                     SfmEventPhase::GlobalBundleAdjustment,
@@ -393,7 +397,7 @@ fn finish_global_ba_retriangulate_inner(
     let mut rejected_robust_candidate_graph = None;
     for round in 0..planned_robust_rounds {
         cancellation_point(progress)?;
-        let round_graph_before = graph_consistency_stats(workspace);
+        let round_graph_before = graph_consistency_stats(workspace, pair_parallax);
         let round_state = GlobalFinishTransaction::capture(workspace);
         let retriangulation = crate::ops::reconstruction::retriangulate_incremental(
             workspace,
@@ -427,7 +431,7 @@ fn finish_global_ba_retriangulate_inner(
         };
         let cleanup =
             crate::ops::reconstruction::clean_outlier_landmark_support(workspace, max_reproj, 2.0)?;
-        let round_graph_after = graph_consistency_stats(workspace);
+        let round_graph_after = graph_consistency_stats(workspace, pair_parallax);
         events.emit(
             branch,
             SfmEventPhase::GlobalRobustRound { round },
@@ -479,7 +483,7 @@ fn finish_global_ba_retriangulate_inner(
     );
     progress.finish(SfmProgressStage::BundleAdjustment);
 
-    let graph_after = graph_consistency_stats(workspace);
+    let graph_after = graph_consistency_stats(workspace, pair_parallax);
     events.emit(
         branch,
         SfmEventPhase::GlobalCandidateAdmission,

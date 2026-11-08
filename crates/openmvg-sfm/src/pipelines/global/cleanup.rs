@@ -21,7 +21,7 @@ use super::{
     finish::{
         GlobalPostFixedRotationCleanupConfig, GlobalPostFixedRotationCleanupNotAttempted,
         GlobalPostFixedRotationCleanupRejection, GlobalPostFixedRotationCleanupReport,
-        GlobalPostFixedRotationCleanupStatus, GraphConsistencyStats,
+        GlobalPostFixedRotationCleanupStatus, GraphConsistencyStats, PairParallax,
         global_post_cleanup_report_version, graph_candidate_is_acceptable, graph_consistency_stats,
     },
 };
@@ -55,6 +55,7 @@ pub(super) fn run_post_fixed_rotation_cleanup(
     graph_after_fixed_rotation: &GraphConsistencyStats,
     translation_and_points: &mut crate::ops::reconstruction::BundleReport,
     config: Option<&GlobalPostFixedRotationCleanupConfig>,
+    pair_parallax: &PairParallax,
 ) -> GlobalPostFixedRotationCleanupReport {
     run_post_fixed_rotation_cleanup_inner(
         workspace,
@@ -67,6 +68,7 @@ pub(super) fn run_post_fixed_rotation_cleanup(
         translation_and_points,
         config,
         None,
+        pair_parallax,
     )
 }
 
@@ -82,6 +84,7 @@ fn run_post_fixed_rotation_cleanup_inner(
     translation_and_points: &mut crate::ops::reconstruction::BundleReport,
     config: Option<&GlobalPostFixedRotationCleanupConfig>,
     explicit_candidates: Option<&[ViewId]>,
+    pair_parallax: &PairParallax,
 ) -> GlobalPostFixedRotationCleanupReport {
     let Some(config) = config.filter(|config| config.enabled()) else {
         return post_cleanup_not_attempted(
@@ -175,7 +178,7 @@ fn run_post_fixed_rotation_cleanup_inner(
             },
         )?;
         crate::ops::reconstruction::refresh_primary_component(workspace);
-        let retained_graph_before_rerun = graph_consistency_stats(workspace);
+        let retained_graph_before_rerun = graph_consistency_stats(workspace, pair_parallax);
 
         let problem =
             crate::ops::reconstruction::bundle_adjustment_problem(workspace, translation_config)
@@ -226,7 +229,7 @@ fn run_post_fixed_rotation_cleanup_inner(
         if !post_cleanup_observability_is_certified(&rerun_preflight, &rerun, retained_pose_count) {
             return Err(GlobalPostFixedRotationCleanupRejection::ObservabilityNotCertified);
         }
-        let retained_graph_after_rerun = graph_consistency_stats(workspace);
+        let retained_graph_after_rerun = graph_consistency_stats(workspace, pair_parallax);
         if !graph_candidate_is_acceptable(&retained_graph_before_rerun, &retained_graph_after_rerun)
         {
             return Err(GlobalPostFixedRotationCleanupRejection::GraphRegression);

@@ -247,9 +247,9 @@ pub(crate) use track_growth::{
 };
 #[cfg(feature = "unstable-internals")]
 pub use triangulation::IncrementalTriangulationReport;
+pub(crate) use triangulation::triangulate_incremental_for_views;
 pub(crate) use triangulation::triangulate_with_min_observations;
 pub use triangulation::{triangulate, triangulate_incremental};
-pub(crate) use triangulation::{triangulate_global_translation, triangulate_incremental_for_views};
 
 #[cfg(test)]
 mod tests;

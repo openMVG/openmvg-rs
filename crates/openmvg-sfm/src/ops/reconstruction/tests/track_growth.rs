@@ -355,6 +355,33 @@ fn full_refit_preserves_existing_observation_support() {
 }
 
 #[test]
+fn full_refit_keeps_cleanup_rejections() {
+    // A full refit runs with no new pose: a landmark that cleanup rejected has no new evidence,
+    // and reviving it only lets the next cleanup reject it again.
+    let mut workspace = support_extension_workspace();
+    workspace
+        .landmarks
+        .get_mut(LandmarkId::new(0))
+        .expect("landmark exists")
+        .status = LandmarkStatus::Rejected;
+    let before = workspace.landmarks().clone();
+
+    let report = retriangulate_incremental(
+        &mut workspace,
+        &AcceptingTriangulator,
+        2,
+        f64::INFINITY,
+        None,
+    )
+    .expect("full refit succeeds");
+
+    assert_eq!(report.attempted_refits, 0);
+    assert_eq!(report.revived_landmarks, 0);
+    assert_eq!(report.new_landmarks, 0);
+    assert_eq!(workspace.landmarks(), &before);
+}
+
+#[test]
 fn growth_only_revival_does_not_readmit_old_rejected_observations() {
     let mut workspace = support_extension_workspace();
     workspace

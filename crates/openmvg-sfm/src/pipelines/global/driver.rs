@@ -11,9 +11,13 @@ use crate::{
 
 use super::{
     GlobalRuntime,
-    admission::{GlobalAcceptedResult, PostAdmissionResult, validate_admitted_candidate},
+    admission::{
+        GlobalAcceptedResult, PostAdmissionResult, repeated_post_admission_reason,
+        validate_admitted_candidate,
+    },
     candidate::{CandidateAttempt, CandidateRun, run_candidate},
     config::GlobalSfmConfig,
+    finish::PairParallax,
     policy::GlobalCandidate,
     report::{
         GlobalCandidateAttemptReport, GlobalCandidateRoute, GlobalCompletionReport,
@@ -46,12 +50,15 @@ where
             rotation_preparation,
             crate::ops::averaging::VerifiedPairSelection::All,
         )?;
+    // Every attempt starts from the same pairs, matches, and intrinsics.
+    let pair_parallax = PairParallax::measure(&global_prepared);
     let mut first_global_prepared = Some(global_prepared);
     let cascade = run_candidate_cascade(
         rotation_preflight,
         config,
         rotation_preparation,
         runtime,
+        &pair_parallax,
         |_| {
             if let Some(prepared) = first_global_prepared.take() {
                 Ok(prepared)
@@ -76,6 +83,7 @@ fn run_candidate_cascade<F>(
     config: &GlobalSfmConfig,
     rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
     runtime: GlobalRuntime<'_>,
+    pair_parallax: &PairParallax,
     mut candidate_workspace: F,
     events: &mut EventEmitter<'_>,
 ) -> Result<GlobalCandidateCascade>
@@ -93,6 +101,8 @@ where
     let rotation_preflight_accepted = rotation_preflight_rejections.is_empty();
 
     let mut attempts = Vec::with_capacity(6);
+    // Per attempt: whether its incidence-core recovery route would pose the same problem.
+    let mut incidence_core_unchanged = Vec::with_capacity(6);
     let mut accepted = None;
     let mut no_reconstruction_reason = if rotation_preflight_rejections.is_empty() {
         GlobalNoReconstructionReason::NoCandidateAdmitted
@@ -113,7 +123,6 @@ where
         .into_iter()
         .filter(|_| rotation_preflight_accepted)
     {
-        // A candidate records a canceled stage as its failure, so the next attempt re-checks.
         crate::progress::cancellation_point(events.progress())?;
         let index = attempts.len();
         let branch = SfmEventBranch::GlobalCandidate {
@@ -121,6 +130,38 @@ where
             candidate,
         };
         let candidate_workspace = candidate_workspace(candidate)?;
+        // A recovery route that would pose exactly the problem of its full-domain attempt ends
+        // exactly as that attempt did, so it records that outcome instead of solving it again.
+        let repeated = route
+            .full_domain_counterpart()
+            .and_then(|full_domain| {
+                attempts
+                    .iter()
+                    .position(|attempt: &GlobalCandidateAttemptReport| {
+                        attempt.candidate == candidate && attempt.route == full_domain
+                    })
+            })
+            .filter(|&full_domain| incidence_core_unchanged[full_domain])
+            .filter(|_| {
+                translation_scope_is_exhaustive(
+                    &candidate_workspace,
+                    config,
+                    rotation_preparation,
+                    route,
+                )
+            });
+        if let Some(full_domain) = repeated {
+            let attempt = GlobalCandidateAttemptReport {
+                route,
+                ..attempts[full_domain].clone()
+            };
+            if let Some(reason) = repeated_post_admission_reason(&attempt, index) {
+                no_reconstruction_reason = reason;
+            }
+            attempts.push(attempt);
+            incidence_core_unchanged.push(true);
+            continue;
+        }
         let run = run_candidate(
             candidate_workspace,
             config,
@@ -131,14 +172,20 @@ where
             },
             rotation_preparation,
             runtime,
+            pair_parallax,
             events,
-        );
+        )?;
         match run {
-            CandidateRun::Accepted { report, workspace } => {
+            CandidateRun::Accepted {
+                report,
+                workspace,
+                incidence_core_unchanged: unchanged,
+            } => {
+                incidence_core_unchanged.push(unchanged);
                 crate::progress::cancellation_point(events.progress())?;
                 match validate_admitted_candidate(
                     *workspace, *report, index, config, runtime, branch, events,
-                ) {
+                )? {
                     PostAdmissionResult::Accepted { attempt, result } => {
                         attempts.push(attempt);
                         accepted = Some(*result);
@@ -153,7 +200,9 @@ where
             CandidateRun::NotAccepted {
                 report,
                 abort_global,
+                incidence_core_unchanged: unchanged,
             } => {
+                incidence_core_unchanged.push(unchanged);
                 attempts.push(*report);
                 if let Some(reason) = abort_global {
                     no_reconstruction_reason = reason;
@@ -169,6 +218,34 @@ where
         accepted,
         no_reconstruction_reason,
     })
+}
+
+/// Whether `route` solves the translations over every edge the full-domain routes use.
+fn translation_scope_is_exhaustive(
+    workspace: &SfmWorkspace,
+    config: &GlobalSfmConfig,
+    rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
+    route: GlobalCandidateRoute,
+) -> bool {
+    let scope = route.translation_scope();
+    if scope == crate::config::GlobalTranslationScope::AllActiveEdges {
+        return true;
+    }
+    let averaging = config.averaging();
+    rotation_preparation
+        .validate_for(workspace)
+        .and_then(|rotations| {
+            crate::ops::averaging::translation_scope_keeps_every_edge(
+                workspace,
+                rotations,
+                averaging
+                    .min_translation_parallax()
+                    .map(|threshold| threshold.value().to_degrees()),
+                scope,
+                averaging.min_edge_isotropy(),
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn candidate_attempt_order(

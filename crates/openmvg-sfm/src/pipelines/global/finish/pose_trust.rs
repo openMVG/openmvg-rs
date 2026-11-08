@@ -53,13 +53,72 @@ pub(crate) struct GraphConsistencyStats {
 /// the reported sign fraction.
 const TRANSLATION_EVIDENCE_MIN_PARALLAX_DEG: f64 = 5.0;
 
+/// Median parallax of the active verified pairs, measured once.
+///
+/// A pair's parallax depends only on its matches, its verified relative rotation, and the camera
+/// intrinsics. The finish never changes them, so every graph check of a Global run can share one
+/// measurement; only self-calibration, which refines the intrinsics, measures again.
+pub(crate) struct PairParallax {
+    cameras: Vec<crate::Camera>,
+    by_pair: Vec<Option<Option<f64>>>,
+}
+
+impl PairParallax {
+    /// Measure every active pair of `workspace`, in parallel when the `parallel` feature is on.
+    pub(crate) fn measure(workspace: &SfmWorkspace) -> Self {
+        let pairs = workspace.pair_graph().active_pair_ids().collect::<Vec<_>>();
+        let measure_one = |pair_id: &crate::PairId| {
+            workspace
+                .geometric_model_store()
+                .get(pair_id.index())
+                .and_then(|model| {
+                    crate::ops::averaging::pair_median_parallax_deg(workspace, *pair_id, model)
+                })
+        };
+        #[cfg(feature = "parallel")]
+        let measured = {
+            use rayon::prelude::*;
+            pairs.par_iter().map(measure_one).collect::<Vec<_>>()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let measured = pairs.iter().map(measure_one).collect::<Vec<_>>();
+        let mut by_pair = vec![None; workspace.pair_graph().len()];
+        for (pair_id, parallax) in pairs.into_iter().zip(measured) {
+            by_pair[pair_id.index()] = Some(parallax);
+        }
+        Self {
+            cameras: workspace.camera_models().to_vec(),
+            by_pair,
+        }
+    }
+
+    /// The pair's median parallax: the stored measurement when it was taken under the current
+    /// intrinsics, otherwise a fresh one.
+    fn get(
+        &self,
+        workspace: &SfmWorkspace,
+        pair_id: crate::PairId,
+        model: &crate::two_view::GeometricModel,
+    ) -> Option<f64> {
+        match self.by_pair.get(pair_id.index()) {
+            Some(Some(parallax)) if workspace.camera_models() == self.cameras.as_slice() => {
+                *parallax
+            }
+            _ => crate::ops::averaging::pair_median_parallax_deg(workspace, pair_id, model),
+        }
+    }
+}
+
 /// Independent angular agreement of the current poses with the active verified graph.
 /// Quantiles protect the bulk while per-camera incident majorities catch a single leaf camera
 /// falling into an otherwise low-reprojection repeated-structure minimum. There is no maximum,
 /// because one two-view measurement (for example an outlier edge kept only as a
 /// connectivity bridge) must not veto a multi-view reprojection refinement, globally or per
 /// camera.
-pub(crate) fn graph_consistency_stats(workspace: &SfmWorkspace) -> GraphConsistencyStats {
+pub(crate) fn graph_consistency_stats(
+    workspace: &SfmWorkspace,
+    parallax: &PairParallax,
+) -> GraphConsistencyStats {
     let mut translation_errors = Vec::new();
     let mut rotation_errors = Vec::new();
     let mut positive_scale_count = 0usize;
@@ -96,9 +155,9 @@ pub(crate) fn graph_consistency_stats(workspace: &SfmWorkspace) -> GraphConsiste
         let Some(relative_pose) = model.relative_pose() else {
             continue;
         };
-        let low_parallax =
-            crate::ops::averaging::pair_median_parallax_deg(workspace, pair_id, model)
-                .is_some_and(|parallax| parallax < TRANSLATION_EVIDENCE_MIN_PARALLAX_DEG);
+        let low_parallax = parallax
+            .get(workspace, pair_id, model)
+            .is_some_and(|parallax| parallax < TRANSLATION_EVIDENCE_MIN_PARALLAX_DEG);
         let predicted = pose_j.pose.center() - pose_i.pose.center();
         if predicted.norm_squared() <= 1e-20 {
             continue;
