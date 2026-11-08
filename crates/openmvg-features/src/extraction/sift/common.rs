@@ -406,45 +406,12 @@ pub(crate) fn compute_sift_descriptor_from_gradients_with_scratch(
     scratch: &mut SiftDescriptorScratch,
 ) -> Option<[f32; SIFT_DESCR_SIZE]> {
     let expected_len = rows.checked_mul(cols)?;
-    if rows == 0 || cols == 0 || ix.len() != expected_len || iy.len() != expected_len {
-        return None;
-    }
-
-    compute_sift_descriptor_from_gradient_sampler_with_scratch(
-        x,
-        y,
-        sigma,
-        orientation,
-        root_sift,
-        rows,
-        cols,
-        scratch,
-        |row, col| {
-            let index = row * cols + col;
-            Some((ix[index], iy[index]))
-        },
-    )
-}
-
-/// Histogram core over gradients read through `gradient_at`, which returns
-/// `None` for a sample outside the gradient domain.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn compute_sift_descriptor_from_gradient_sampler_with_scratch<F>(
-    x: f32,
-    y: f32,
-    sigma: f32,
-    orientation: f32,
-    root_sift: bool,
-    rows: usize,
-    cols: usize,
-    scratch: &mut SiftDescriptorScratch,
-    gradient_at: F,
-) -> Option<[f32; SIFT_DESCR_SIZE]>
-where
-    F: Fn(usize, usize) -> Option<(f32, f32)>,
-{
-    if sigma < 1e-6 || rows == 0 || cols == 0 {
+    if sigma < 1e-6
+        || rows == 0
+        || cols == 0
+        || ix.len() != expected_len
+        || iy.len() != expected_len
+    {
         return None;
     }
 
@@ -505,10 +472,8 @@ where
                 continue;
             }
 
-            let (gx, gy) = match gradient_at(row, col_min + j) {
-                Some(gradient) => gradient,
-                None => continue,
-            };
+            let index = row * cols + col_min + j;
+            let (gx, gy) = (ix[index], iy[index]);
             let mag_sq = gx * gx + gy * gy;
             if mag_sq < 1e-12 {
                 continue;

@@ -209,7 +209,7 @@ impl ScaleSpace {
         let samples = |row: usize, col: usize| -> [f32; 4] {
             core::array::from_fn(|level| self.log_response_at(level, row, col))
         };
-        let (low, high) = params.sigma_window;
+        let (low, high) = SCALE_WINDOW;
         for row in border..rows - border {
             for col in border..cols - border {
                 let center = samples(row, col);
@@ -453,7 +453,6 @@ pub(crate) fn downsample(img: &GrayImage) -> GrayImage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scale_fit::get_nearest_scale_index;
     use super::super::stream::{DescribeRequest, describe_octave, detect_octave};
     use super::*;
     use crate::extraction::sift::canonical_descriptor::{CanonicalKernel, Frame, LevelWindow};
@@ -702,7 +701,7 @@ mod tests {
                 orientation: 0.0,
                 peak: 1.0,
                 octave: 0,
-                scale_index: get_nearest_scale_index(sigma),
+                scale_index: 0,
                 is_max: true,
             };
             let gradient = scale_space.orientation_gradient_sampler(sigma);
@@ -791,7 +790,6 @@ mod tests {
             peak_threshold: 5.0,
             sigma_threshold: 0.0,
             curv_ratio_threshold: 12.1,
-            sigma_window: SCALE_WINDOW,
         }
     }
 
@@ -823,7 +821,7 @@ mod tests {
             for octave in 0..3 {
                 let reference = ScaleSpace::from_column_blur(&base, octave);
                 let expected = reference.detect_candidates(octave, &params());
-                let streamed = detect_octave(base_of(&base), octave, Some(&params()), true);
+                let streamed = detect_octave(base_of(&base), octave, &params(), true);
                 assert_eq!(streamed.candidates.len(), expected.len(), "octave {octave}");
                 for (actual, expected) in streamed.candidates.iter().zip(&expected) {
                     assert_eq!(actual.order_key, expected.order_key);
@@ -909,10 +907,9 @@ mod tests {
                 x: c.geometry.x,
                 y: c.geometry.y,
                 sigma: c.geometry.sigma,
-                orientation: None,
             })
             .collect();
-        let streamed = describe_octave(base_of(&image), 0, &requests, true);
+        let streamed = describe_octave(base_of(&image), 0, &requests, true, Some);
         let expected: Vec<(usize, f32)> = candidates
             .iter()
             .enumerate()

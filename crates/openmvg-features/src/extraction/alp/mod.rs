@@ -16,19 +16,16 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
-use super::feature_budget::{FeatureBudget, FeatureBudgetPolicy};
+use super::feature_budget::FeatureBudgetPolicy;
 use super::{ScaleSpaceFeatures, ScaleSpaceKeypoint};
 use nalgebra as na;
-use scale_fit::{SCALE_WINDOW, get_nearest_scale_index, octave_count, octave_scale};
-use tables::SIGMAS;
+use scale_fit::octave_scale;
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)] // Shadowed when std is linked; see `math_compat::FloatExt`.
 use crate::math_compat::FloatExt as _;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-
-use crate::math_compat::log2f;
 
 /// Grayscale image that every detector reads, with intensities in `[0, 255]`.
 ///
@@ -349,21 +346,7 @@ impl AlpExtractor {
             peak_threshold: self.peak_threshold,
             sigma_threshold: self.sigma_threshold,
             curv_ratio_threshold: self.curv_ratio_threshold,
-            sigma_window: SCALE_WINDOW,
         }
-    }
-
-    /// Run the streaming pipeline under an explicit budget; the configuration must be valid.
-    fn run_stream<B>(
-        &self,
-        image: &GrayImage,
-        feature_budget: &B,
-        describe: bool,
-    ) -> Vec<stream::StreamFeature>
-    where
-        B: FeatureBudget + ?Sized,
-    {
-        stream::run(image, &self.detection_params(), feature_budget, describe)
     }
 
     /// Detect oriented keypoint geometry without constructing descriptors.
@@ -397,98 +380,6 @@ impl AlpExtractor {
         geometry.y *= scale;
         geometry.sigma = feature.public_sigma * scale;
         geometry
-    }
-
-    fn typed_result<D: super::storage::DescriptorStorage>(
-        stream: &[stream::StreamFeature],
-    ) -> ScaleSpaceFeatures<D> {
-        let mut features = ScaleSpaceFeatures::default();
-        features.keypoints.reserve(stream.len());
-        features.descriptors.reserve(stream.len());
-        for feature in stream {
-            let Some(descriptor) = feature.descriptor.as_ref() else {
-                continue;
-            };
-            let Ok(descriptor) = D::try_from_finalized(descriptor) else {
-                continue;
-            };
-            features.keypoints.push(Self::public_geometry(feature));
-            features.descriptors.push(descriptor);
-        }
-        features
-    }
-
-    /// Describe keypoints found elsewhere with the ALP descriptor.
-    ///
-    /// `positions` holds `(x, y, sigma, orientation)` in input-image pixels and radians. `sigma`
-    /// sets the descriptor's sampling scale directly; it is not the corrected scale that
-    /// detection reports in [`ScaleSpaceKeypoint::sigma`](super::ScaleSpaceKeypoint::sigma), and
-    /// it is clamped to the range the image's octaves cover. A position with a non-finite value,
-    /// a non-positive scale, or no valid descriptor is dropped. The result is grouped by scale,
-    /// not in input order: read each feature's position and clamped scale from its keypoint.
-    pub fn describe_at_support_scale(
-        &self,
-        image: &GrayImage,
-        positions: &[(f32, f32, f32, f32)],
-    ) -> ScaleSpaceFeatures<super::storage::F32Descriptor> {
-        let max_octaves = octave_count(image);
-        if max_octaves == 0 || positions.is_empty() {
-            return ScaleSpaceFeatures::default();
-        }
-        // Group positions by octave: sigma ≈ SIGMAS[s] * 2^oct. Use the highest
-        // completed octave below the requested scale; rounding would move
-        // half-octave values up and then clamp their local sigma upward.
-        let mut by_octave: Vec<Vec<stream::DescribeRequest>> =
-            (0..max_octaves).map(|_| Vec::new()).collect();
-        for &(x, y, sigma, orientation) in positions {
-            if !x.is_finite()
-                || !y.is_finite()
-                || !sigma.is_finite()
-                || !orientation.is_finite()
-                || sigma <= 0.0
-            {
-                continue;
-            }
-            let sigma_clamped = sigma.max(SIGMAS[0]);
-            let oct = (log2f(sigma_clamped / SIGMAS[0]).floor() as usize).min(max_octaves - 1);
-            let scale = octave_scale(oct);
-            by_octave[oct].push(stream::DescribeRequest {
-                x: x / scale,
-                y: y / scale,
-                sigma: (sigma_clamped / scale).clamp(SIGMAS[0], SIGMAS[3]),
-                orientation: Some(orientation),
-            });
-        }
-        let Some(last_used) = by_octave.iter().rposition(|requests| !requests.is_empty()) else {
-            return ScaleSpaceFeatures::default();
-        };
-        // Group indices were assigned against the full sampled octave range.
-        by_octave.truncate(last_used + 1);
-        let described = stream::describe_requests(image, &by_octave);
-        let mut features = ScaleSpaceFeatures::default();
-        for (oct, (requests, described)) in by_octave.iter().zip(described).enumerate() {
-            let scale = octave_scale(oct);
-            for item in described {
-                let Some(descriptor) = item.descriptor else {
-                    continue;
-                };
-                let request = requests[item.request];
-                features.keypoints.push(ScaleSpaceKeypoint {
-                    x: request.x * scale,
-                    y: request.y * scale,
-                    sigma: request.sigma * scale,
-                    orientation: item.orientation,
-                    peak: 0.0,
-                    octave: oct,
-                    scale_index: get_nearest_scale_index(request.sigma),
-                    is_max: true,
-                });
-                features
-                    .descriptors
-                    .push(super::storage::F32Descriptor::new(descriptor));
-            }
-        }
-        features
     }
 
     /// Detect keypoints and return typed descriptors.
@@ -526,27 +417,25 @@ impl AlpExtractor {
         &self,
         image: &GrayImage,
     ) -> Result<ScaleSpaceFeatures<D>, AlpError> {
-        self.extract_typed_with_budget(image, &self.feature_budget)
-    }
-
-    /// Detect typed descriptors with an explicit budget policy.
-    ///
-    /// An image smaller than 10 pixels in either dimension yields no features.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AlpError::InvalidConfig`] when [`Self::validate`] rejects the configuration.
-    fn extract_typed_with_budget<D: super::storage::DescriptorStorage>(
-        &self,
-        image: &GrayImage,
-        feature_budget: &FeatureBudgetPolicy,
-    ) -> Result<ScaleSpaceFeatures<D>, AlpError> {
         self.validate()?;
-        Ok(Self::typed_result(&self.run_stream(
+        let stream = stream::run_stored(
             image,
-            feature_budget,
+            &self.detection_params(),
+            &self.feature_budget,
             true,
-        )))
+            |descriptor| D::try_from_finalized(&descriptor).ok(),
+        );
+        let mut features = ScaleSpaceFeatures::default();
+        features.keypoints.reserve(stream.len());
+        features.descriptors.reserve(stream.len());
+        for feature in stream {
+            let geometry = Self::public_geometry(&feature);
+            if let Some(descriptor) = feature.descriptor {
+                features.keypoints.push(geometry);
+                features.descriptors.push(descriptor);
+            }
+        }
+        Ok(features)
     }
 
     /// Shorthand for [`extract_typed::<F32Descriptor>`](Self::extract_typed).
@@ -578,25 +467,7 @@ impl AlpExtractor {
         &self,
         image: &GrayImage,
     ) -> Result<ScaleSpaceFeatures<super::storage::U8Descriptor>, AlpError> {
-        self.validate()?;
-        let stream = stream::run_stored(
-            image,
-            &self.detection_params(),
-            &self.feature_budget,
-            true,
-            |descriptor| super::storage::U8Descriptor::try_from_finalized(&descriptor).ok(),
-        );
-        let mut features = ScaleSpaceFeatures::default();
-        features.keypoints.reserve(stream.len());
-        features.descriptors.reserve(stream.len());
-        for feature in stream {
-            let geometry = Self::public_geometry(&feature);
-            if let Some(descriptor) = feature.descriptor {
-                features.keypoints.push(geometry);
-                features.descriptors.push(descriptor);
-            }
-        }
-        Ok(features)
+        self.extract_typed(image)
     }
 }
 

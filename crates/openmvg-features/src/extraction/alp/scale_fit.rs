@@ -112,21 +112,6 @@ pub(super) fn octave_count(image: &GrayImage) -> usize {
     (log2f(smallest_dimension as f32 / OCTAVE_REFERENCE_SIZE).ceil() as usize).clamp(1, MAX_OCTAVES)
 }
 
-/// Returns the index of the closest entry in [`SIGMAS`] to `sigma`.
-pub(super) fn get_nearest_scale_index(sigma: f32) -> usize {
-    let mut min_diff = f32::MAX;
-    let mut best_idx = 0;
-
-    for (i, &s) in SIGMAS.iter().enumerate() {
-        let diff = (sigma - s).abs();
-        if diff < min_diff {
-            min_diff = diff;
-            best_idx = i;
-        }
-    }
-    best_idx
-}
-
 /// Route the Q fit to one of the two central ALP levels.
 #[inline]
 pub(super) fn get_q_scale_index(sigma: f32) -> usize {
@@ -200,16 +185,7 @@ pub(super) fn band_extreme(coeffs: CubicCoefficients, low: f32, high: f32, is_ma
 /// Cubic approximation `P(σ) = aσ³ + bσ² + cσ + d` from four level responses.
 #[inline]
 pub(super) fn compute_poly_coeffs(l0: f32, l1: f32, l2: f32, l3: f32) -> CubicCoefficients {
-    let differences = [l0 - l3, l1 - l3, l2 - l3];
-    let mut coefficients = core::array::from_fn(|row_index| {
-        let row = &ALP_SCALE_CUBIC_BASE[row_index];
-        let mut value = row[0] * differences[0];
-        value += row[1] * differences[1];
-        value += row[2] * differences[2];
-        value
-    });
-    coefficients[3] += l3;
-    coefficients
+    apply_cubic_transform(&ALP_SCALE_CUBIC_BASE, &[l0, l1, l2, l3])
 }
 
 /// Cubic in `log2 σ` used only for the corrected public scale.
@@ -259,18 +235,11 @@ pub(super) fn profile_compatibility_statistic(samples: &[f32; 4]) -> Option<f32>
     {
         return None;
     }
+    // Square roots of finite positive quotients, and their ratios to the
+    // largest one, stay finite and positive: z lies in (0, 1].
     let root = quotient.map(|value| value.sqrt());
-    if !root.iter().all(|&value| value.is_finite() && value > 0.0) {
-        return None;
-    }
     let maximum_root = root[0].max(root[1]).max(root[2].max(root[3]));
-    if !maximum_root.is_finite() || maximum_root <= 0.0 {
-        return None;
-    }
     let z = root.map(|value| value / maximum_root);
-    if !z.iter().all(|&value| value.is_finite() && value > 0.0) {
-        return None;
-    }
     let mean_z = profile_sum4(z) * 0.25;
     let dy = z.map(|value| value - mean_z);
     let numerator = profile_sum4(core::array::from_fn(|index| PROFILE_DX[index] * dy[index]));
@@ -303,11 +272,9 @@ pub(super) fn profile_beta_from_statistic(statistic: Option<f32>) -> f32 {
     let Some(statistic) = statistic else {
         return ALP_GEOMETRY_BLEND_BETA;
     };
+    // Generated constants: `0 < lower < upper`, checked by the profile damping test.
     let lower = ALP_GEOMETRY_COMPATIBILITY_LOWER;
     let upper = ALP_GEOMETRY_COMPATIBILITY_UPPER;
-    if !lower.is_finite() || lower <= 0.0 || !upper.is_finite() || upper <= lower {
-        return ALP_GEOMETRY_BLEND_BETA;
-    }
     if statistic <= lower {
         return ALP_GEOMETRY_BLEND_BOOST;
     }

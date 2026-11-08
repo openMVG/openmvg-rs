@@ -38,9 +38,9 @@ use crate::math_compat::FloatExt as _;
 
 use super::GrayImage;
 use super::blur::{BaseImage, ColumnBlur, HalfKernel, LEVELS, octave_kernels};
-use super::octave_dedup::{AdjacentOctavePreference, remove_adjacent_octave_duplicates_by};
+use super::octave_dedup::remove_adjacent_octave_duplicates_by;
 use super::scale_fit::{
-    CubicCoefficients, ORIENTATION_SCALE_SNAP, band_extreme, compute_poly_coeffs,
+    CubicCoefficients, ORIENTATION_SCALE_SNAP, SCALE_WINDOW, band_extreme, compute_poly_coeffs,
     corrected_sigma_from_anchor, horner, neighbor_scale_band, octave_count, octave_scale,
     orientation_histogram_bin, owns_scale_extremum, refine_keypoint_2d,
 };
@@ -59,14 +59,13 @@ use crate::math_compat::expf;
 /// Spatial border (octave pixels) excluded from detection.
 const DETECTION_BORDER: usize = 4;
 
-/// Thresholds and scale window for pass 1, all in octave-local units.
+/// Thresholds for pass 1, in octave-local units; the accepted scales are
+/// [`SCALE_WINDOW`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DetectionParams {
     pub(super) peak_threshold: f32,
     pub(super) sigma_threshold: f32,
     pub(super) curv_ratio_threshold: f32,
-    /// Accepted fitted scale `[low, high]` (octave-local σ).
-    pub(super) sigma_window: (f32, f32),
 }
 
 /// One detected extremum before orientation (octave-local coordinates).
@@ -175,12 +174,10 @@ pub(super) struct OctaveDetection {
 ///
 /// Filtering scratch is `O(rows)` apart from the requested next-octave base;
 /// candidate records grow with the number of accepted extrema.
-///
-/// With `params == None` only the next-octave base is produced.
 pub(super) fn detect_octave(
     base: BaseImage<'_>,
     octave: usize,
-    params: Option<&DetectionParams>,
+    params: &DetectionParams,
     want_next: bool,
 ) -> OctaveDetection {
     let (rows, cols) = (base.rows, base.cols);
@@ -191,7 +188,9 @@ pub(super) fn detect_octave(
     };
     let mut next_base = vec![0.0f32; next_rows * next_cols];
     let border = DETECTION_BORDER;
-    let detect = params.is_some() && rows > 2 * border && cols > 2 * border;
+    // `octave_count` keeps every octave at least 10 pixels wide, so `detect` holds on the
+    // pipeline path; a smaller base still yields its next-octave base.
+    let detect = rows > 2 * border && cols > 2 * border;
     let mut candidates = Vec::new();
     if rows == 0 || cols == 0 || (!detect && next_base.is_empty()) {
         return OctaveDetection {
@@ -203,48 +202,18 @@ pub(super) fn detect_octave(
     }
 
     let kernels = octave_kernels(octave);
-    if !detect {
-        let mut blur = ColumnBlur::new(rows);
-        let mut level2 = vec![0.0f32; rows];
-        for next_column in 0..next_cols {
-            // Decimation selects outputs, not inputs: keep the full base image.
-            let column = 2 * next_column;
-            blur.blur_column_into(
-                base,
-                column,
-                &kernels,
-                [None, None, Some(level2.as_mut_slice()), None],
-            );
-            let start = next_column * next_rows;
-            for (row, value) in next_base[start..start + next_rows].iter_mut().enumerate() {
-                *value = level2[2 * row];
-            }
-        }
-        return OctaveDetection {
-            candidates,
-            next_base,
-            next_rows,
-            next_cols,
-        };
-    }
-
     let mut blur = ColumnBlur::new(rows);
     let mut gauss = LineRing3::new(rows);
     let mut log = LineRing3::new(rows);
     // Envelope levels: 0 = emin, 1 = emax, 2 = smin, 3 = smax.
     let mut envelope = LineRing3::new(rows);
-    let levels = if detect {
-        [true; LEVELS]
-    } else {
-        [false, false, true, false]
-    };
 
     for column in 0..cols {
         blur.blur_column(
             base,
             column,
             &kernels,
-            levels,
+            [true; LEVELS],
             &mut gauss.lines,
             (column % 3) * rows,
         );
@@ -265,7 +234,7 @@ pub(super) fn detect_octave(
             continue;
         }
         let scan = center - 1;
-        if let Some(params) = params.filter(|_| (border..cols - border).contains(&scan)) {
+        if (border..cols - border).contains(&scan) {
             scan_column(&log, &envelope, scan, cols, octave, params, &mut candidates);
         }
     }
@@ -333,7 +302,7 @@ fn scan_column(
 ) {
     let rows = log.rows;
     let border = DETECTION_BORDER;
-    let (low, high) = params.sigma_window;
+    let (low, high) = SCALE_WINDOW;
     let peak = params.peak_threshold;
     let emin = envelope.line(0, scan);
     let emax = envelope.line(1, scan);
@@ -646,12 +615,10 @@ pub(super) struct DescribeRequest {
     pub(super) y: f32,
     /// Support σ for orientation and description.
     pub(super) sigma: f32,
-    /// `Some` describes at this orientation; `None` assigns orientations.
-    pub(super) orientation: Option<f32>,
 }
 
 /// Pass-2 output: at most one per request, ordered by `request`.
-pub(super) struct Described<D = [f32; SIFT_DESCR_SIZE]> {
+pub(super) struct Described<D> {
     pub(super) request: usize,
     pub(super) orientation: f32,
     /// `None` when descriptors were not requested or the support is invalid.
@@ -672,7 +639,7 @@ fn support_columns(
         levels[blend.low] = true;
         levels[blend.high] = true;
     };
-    if request.orientation.is_none() && request.sigma >= 1e-6 {
+    if request.sigma >= 1e-6 {
         let radius = ((3.0 * ORI_SCALE * request.sigma).ceil() as i32)
             .min((MAX_ORIENTATION_DIAMETER as i32 - 1) / 2);
         let center = request.x.round() as i32;
@@ -704,23 +671,14 @@ fn support_columns(
 /// blurs and the requests are independent and run in parallel.
 const DESCRIBE_STEP_COLUMNS: usize = 64;
 
-/// Pass 2 over one octave: orientation and/or descriptors for `requests`.
+/// Pass 2 over one octave: orientation and, with `describe`, descriptors for
+/// `requests`, each finalized by `store` before it is retained.
 ///
 /// Only columns covered by some request are blurred, and only at the levels
 /// their gradient blends read. Every column and every request is computed
 /// from the base image alone, so the output does not depend on the step
 /// width or on the thread count.
-pub(super) fn describe_octave(
-    base: BaseImage<'_>,
-    octave: usize,
-    requests: &[DescribeRequest],
-    describe: bool,
-) -> Vec<Described> {
-    describe_octave_stored(base, octave, requests, describe, Some)
-}
-
-/// Finalize built-in descriptor storage before retaining pass-2 results.
-fn describe_octave_stored<D: Send>(
+pub(super) fn describe_octave<D: Send>(
     base: BaseImage<'_>,
     octave: usize,
     requests: &[DescribeRequest],
@@ -924,8 +882,8 @@ fn describe_batch<D: Send>(
     }
 }
 
-/// Result of request `index`: its orientation (the requested one, or else the
-/// dominant peak of its histogram) and, with a `kernel`, its descriptor.
+/// Result of request `index`: its orientation (the dominant peak of its
+/// histogram) and, with a `kernel`, its descriptor.
 /// A request without an orientation peak has no result.
 fn process_request<D>(
     ring: &ColumnRing,
@@ -937,11 +895,9 @@ fn process_request<D>(
     store: fn([f32; SIFT_DESCR_SIZE]) -> Option<D>,
 ) -> Option<Described<D>> {
     let request = requests[index];
-    let orientation = request.orientation.or_else(|| {
-        let mut histogram = orientation_histogram(ring, request.x, request.y, request.sigma, cols);
-        smooth_orientation_histogram(&mut histogram, ORI_SMOOTH_PASSES);
-        dominant_orientation(&histogram)
-    })?;
+    let mut histogram = orientation_histogram(ring, request.x, request.y, request.sigma, cols);
+    smooth_orientation_histogram(&mut histogram, ORI_SMOOTH_PASSES);
+    let orientation = dominant_orientation(&histogram)?;
     let descriptor = kernel
         .and_then(|kernel| describe_from_ring(kernel, window, ring, &request, orientation, cols))
         .and_then(store);
@@ -957,7 +913,7 @@ fn process_request<D>(
 // ============================================================================
 
 /// One output feature (octave-local anchor geometry).
-pub(super) struct StreamFeature<D = [f32; SIFT_DESCR_SIZE]> {
+pub(super) struct StreamFeature<D> {
     /// Anchor geometry carrying the assigned orientation.
     pub(super) anchor: ScaleSpaceKeypoint,
     /// Corrected public σ (octave-local).
@@ -993,25 +949,11 @@ fn budget_candidate(geometry: &ScaleSpaceKeypoint) -> FeatureCandidate {
 
 /// Full pipeline: pass 1 per octave, adjacent-octave deduplication, budget on
 /// anchors, pass 2 on kept anchors (one dominant orientation each), and
-/// descriptor-failure removal.
+/// descriptor-failure removal; `store` finalizes each descriptor in pass 2.
 ///
 /// Every kept anchor yields at most one feature, so the output never exceeds
 /// the budget; an anchor without an orientation peak or a descriptor is
 /// dropped, not replaced.
-pub(super) fn run<B>(
-    image: &GrayImage,
-    params: &DetectionParams,
-    budget: &B,
-    describe: bool,
-) -> Vec<StreamFeature>
-where
-    B: FeatureBudget + ?Sized,
-{
-    run_stored(image, params, budget, describe, Some)
-}
-
-/// Stored descriptors are built-in, thread-safe values; public custom storage
-/// conversion remains in final anchor order after the float pipeline.
 pub(super) fn run_stored<B, D: Send>(
     image: &GrayImage,
     params: &DetectionParams,
@@ -1029,7 +971,7 @@ where
         let detection = detect_octave(
             base_image(image, &bases, octave),
             octave,
-            Some(params),
+            params,
             octave + 1 < octaves,
         );
         candidates.push(detection.candidates);
@@ -1046,7 +988,6 @@ where
         remove_adjacent_octave_duplicates_by(
             &mut previous[octave - 1],
             &mut current[0],
-            AdjacentOctavePreference::StrongestSignedResponse,
             |candidate| &candidate.geometry,
         );
     }
@@ -1063,8 +1004,8 @@ where
         }
     }
 
-    // Supports at σ ≥ SIGMAS[2] are read from the next octave (half the
-    // samples, the same σ range per octave as `describe_at_support_scale`).
+    // Supports at σ ≥ SIGMAS[2] are read from the next octave when there is
+    // one, where they cover half as many samples.
     let mut requests: Vec<Vec<DescribeRequest>> = (0..octaves).map(|_| Vec::new()).collect();
     let mut origins: Vec<Vec<(usize, usize)>> = (0..octaves).map(|_| Vec::new()).collect();
     for (octave, list) in candidates.iter().enumerate() {
@@ -1076,7 +1017,6 @@ where
                 x: geometry.x * factor,
                 y: geometry.y * factor,
                 sigma: geometry.sigma * factor,
-                orientation: None,
             });
             origins[target].push((octave, index));
         }
@@ -1087,7 +1027,7 @@ where
         if requests.is_empty() {
             continue;
         }
-        let described = describe_octave_stored(
+        let described = describe_octave(
             base_image(image, &bases, octave),
             octave,
             requests,
@@ -1133,52 +1073,6 @@ where
 }
 
 #[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    static OCTAVE_BASE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(all(test, feature = "std"))]
-pub(super) fn reset_octave_base_rebuilds() {
-    OCTAVE_BASE_REBUILDS.with(|calls| calls.set(0));
-}
-
-#[cfg(all(test, feature = "std"))]
-pub(super) fn octave_base_rebuilds() -> usize {
-    OCTAVE_BASE_REBUILDS.with(std::cell::Cell::get)
-}
-
-/// Decimated bases of octaves `1..octaves` without detection.
-pub(super) fn octave_bases(image: &GrayImage, octaves: usize) -> OctaveBases {
-    let mut bases: OctaveBases = Vec::with_capacity(octaves);
-    for octave in 0..octaves.saturating_sub(1) {
-        #[cfg(all(test, feature = "std"))]
-        OCTAVE_BASE_REBUILDS.with(|calls| calls.set(calls.get() + 1));
-        let detection = detect_octave(base_image(image, &bases, octave), octave, None, true);
-        bases.push((
-            detection.next_base,
-            detection.next_rows,
-            detection.next_cols,
-        ));
-    }
-    bases
-}
-
-/// Descriptors at caller-supplied octave-local requests, grouped by octave.
-pub(super) fn describe_requests(
-    image: &GrayImage,
-    by_octave: &[Vec<DescribeRequest>],
-) -> Vec<Vec<Described>> {
-    let bases = octave_bases(image, by_octave.len());
-    by_octave
-        .iter()
-        .enumerate()
-        .map(|(octave, requests)| {
-            describe_octave(base_image(image, &bases, octave), octave, requests, true)
-        })
-        .collect()
-}
-
-#[cfg(all(test, feature = "std"))]
 mod spatial_cache_tests {
     use super::*;
 
@@ -1195,7 +1089,6 @@ mod spatial_cache_tests {
             peak_threshold: 0.0,
             sigma_threshold: 0.0,
             curv_ratio_threshold: 12.1,
-            sigma_window: (1.9027314, 4.1498866),
         };
         let mut out = Vec::new();
         SPATIAL_NEIGHBOR_CUBICS.with(|count| count.set(0));
@@ -1234,141 +1127,6 @@ mod spatial_cache_tests {
 }
 
 #[cfg(test)]
-mod base_only_tests {
-    use super::*;
-    use nalgebra::DMatrix;
-
-    fn image(rows: usize, cols: usize) -> DMatrix<f32> {
-        DMatrix::from_fn(rows, cols, |row, col| {
-            ((row * 37 + col * 17 + row * col) % 251) as f32 - 117.0
-        })
-    }
-
-    fn base(image: &DMatrix<f32>) -> BaseImage<'_> {
-        BaseImage {
-            pixels: image.as_slice(),
-            rows: image.nrows(),
-            cols: image.ncols(),
-        }
-    }
-
-    // Independent eager streaming materialization, followed by exact even sampling.
-    fn materialized_next(
-        base: BaseImage<'_>,
-        octave: usize,
-        want_next: bool,
-    ) -> (Vec<f32>, usize, usize) {
-        let (next_rows, next_cols) = if want_next {
-            (base.rows / 2, base.cols / 2)
-        } else {
-            (0, 0)
-        };
-        let mut next = vec![0.0; next_rows * next_cols];
-        if next.is_empty() {
-            return (next, next_rows, next_cols);
-        }
-        let kernels = octave_kernels(octave);
-        let mut blur = ColumnBlur::new(base.rows);
-        let mut levels: [Vec<f32>; LEVELS] =
-            core::array::from_fn(|_| vec![0.0; base.rows * base.cols]);
-        for column in 0..base.cols {
-            blur.blur_column(
-                base,
-                column,
-                &kernels,
-                [true; LEVELS],
-                &mut levels,
-                column * base.rows,
-            );
-        }
-        for column in 0..next_cols {
-            for row in 0..next_rows {
-                next[column * next_rows + row] = levels[2][2 * column * base.rows + 2 * row];
-            }
-        }
-        (next, next_rows, next_cols)
-    }
-
-    #[test]
-    fn base_only_rebuild_matches_materialized_even_sampling_bits_and_shapes() {
-        let tiny_params = DetectionParams {
-            peak_threshold: 0.0,
-            sigma_threshold: 0.0,
-            curv_ratio_threshold: 12.1,
-            sigma_window: (1.9027314, 4.1498866),
-        };
-        for rows in [0, 1, 2, 3, 7, 8, 9, 16, 17, 37] {
-            for cols in [0, 1, 2, 3, 4, 7, 8, 9, 16, 17, 37] {
-                let image = image(rows, cols);
-                for octave in [0, 1] {
-                    for want_next in [false, true] {
-                        let (expected, next_rows, next_cols) =
-                            materialized_next(base(&image), octave, want_next);
-                        for params in [None, Some(&tiny_params)] {
-                            if params.is_some()
-                                && rows > 2 * DETECTION_BORDER
-                                && cols > 2 * DETECTION_BORDER
-                            {
-                                continue;
-                            }
-                            let actual = detect_octave(base(&image), octave, params, want_next);
-                            assert!(actual.candidates.is_empty());
-                            assert_eq!(
-                                (actual.next_rows, actual.next_cols),
-                                (next_rows, next_cols)
-                            );
-                            assert_eq!(
-                                actual
-                                    .next_base
-                                    .iter()
-                                    .map(|v| v.to_bits())
-                                    .collect::<Vec<_>>(),
-                                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                "rows={rows} cols={cols} octave={octave} want_next={want_next}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Odd input pixels must still influence selected even outputs.
-        let mut odd_impulse = DMatrix::zeros(9, 9);
-        odd_impulse[(1, 1)] = 255.0;
-        let (expected, _, _) = materialized_next(base(&odd_impulse), 0, true);
-        assert!(expected[0] > 0.0);
-        let actual = detect_octave(base(&odd_impulse), 0, None, true);
-        assert_eq!(
-            actual
-                .next_base
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn base_only_rebuild_blurs_only_readable_even_output_columns() {
-        use super::super::blur::{column_blur_calls, reset_column_blur_calls};
-        for (rows, cols) in [(0, 9), (9, 0), (1, 9), (9, 1), (2, 2), (9, 9), (16, 17)] {
-            let image = image(rows, cols);
-            for want_next in [false, true] {
-                reset_column_blur_calls();
-                let actual = detect_octave(base(&image), 0, None, want_next);
-                let expected = if want_next && rows / 2 > 0 && cols / 2 > 0 {
-                    cols / 2
-                } else {
-                    0
-                };
-                assert_eq!(column_blur_calls(), expected);
-                assert_eq!(actual.next_base.len(), actual.next_rows * actual.next_cols);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod extremum_type_tests {
     use super::*;
 
@@ -1391,7 +1149,6 @@ mod extremum_type_tests {
             peak_threshold: 30.0,
             sigma_threshold: 0.0,
             curv_ratio_threshold: 12.1,
-            sigma_window: (1.9027314, 4.1498866),
         }
     }
 

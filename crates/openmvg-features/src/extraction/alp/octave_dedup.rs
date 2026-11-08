@@ -11,28 +11,20 @@ use alloc::{vec, vec::Vec};
 
 use crate::extraction::ScaleSpaceKeypoint;
 
-/// Which representative survives when adjacent octaves describe the same site.
-#[derive(Clone, Copy)]
-pub(super) enum AdjacentOctavePreference {
-    /// Use ALP's signed-response comparison.
-    StrongestSignedResponse,
-}
-
 #[cfg(test)]
 pub(super) fn remove_adjacent_octave_duplicates(
     previous: &mut Vec<ScaleSpaceKeypoint>,
     current: &mut Vec<ScaleSpaceKeypoint>,
-    preference: AdjacentOctavePreference,
 ) {
-    remove_adjacent_octave_duplicates_by(previous, current, preference, |keypoint| keypoint);
+    remove_adjacent_octave_duplicates_by(previous, current, |keypoint| keypoint);
 }
 
 /// Remove duplicates while retaining detector-specific metadata alongside the
-/// shared scale-space geometry.
+/// shared scale-space geometry. Of two duplicates, the one with the stronger
+/// signed response survives.
 pub(super) fn remove_adjacent_octave_duplicates_by<T>(
     previous: &mut Vec<T>,
     current: &mut Vec<T>,
-    preference: AdjacentOctavePreference,
     geometry: impl Fn(&T) -> &ScaleSpaceKeypoint,
 ) {
     #[cfg(not(feature = "std"))]
@@ -92,14 +84,10 @@ pub(super) fn remove_adjacent_octave_duplicates_by<T>(
             continue;
         };
         let current_keypoint = geometry(&current[current_index]);
-        let previous_loses = match preference {
-            AdjacentOctavePreference::StrongestSignedResponse => {
-                if previous_keypoint.is_max {
-                    previous_keypoint.peak < current_keypoint.peak
-                } else {
-                    previous_keypoint.peak > current_keypoint.peak
-                }
-            }
+        let previous_loses = if previous_keypoint.is_max {
+            previous_keypoint.peak < current_keypoint.peak
+        } else {
+            previous_keypoint.peak > current_keypoint.peak
         };
         if previous_loses {
             keep_previous[previous_index] = false;

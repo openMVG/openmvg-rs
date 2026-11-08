@@ -72,6 +72,13 @@ solves again instead of rejecting its full bundle adjustment.
   from the normalized coordinate, so it no longer overflows where the projection succeeds, and
   `CameraModel::project_with_jacobian` states that a returned pixel and derivative are finite.
 
+#### `openmvg-features`
+
+- Breaking: `DescriptorStorage` is sealed and requires `Send`: `F32Descriptor` and `U8Descriptor`
+  are its only implementations. ALP `extract_typed` now finalizes each descriptor in the storage
+  type while it describes, the path `extract_u8` already took, so `extract_f32` no longer keeps
+  a second copy of every descriptor. Features are unchanged.
+
 #### `openmvg-ba`
 
 - Breaking: a problem has a table of views. `BundleView::new(pose, intrinsic)` pairs a pose with
@@ -173,6 +180,12 @@ solves again instead of rejecting its full bundle adjustment.
   Reconstructions keep slightly fewer points, at a lower reprojection error.
 
 ### Removed
+
+#### `openmvg-features`
+
+- Breaking: `AlpExtractor::describe_at_support_scale`, which described caller-supplied positions
+  with the ALP descriptor and had no user. Detect and describe with `AlpExtractor::extract_u8` or
+  `extract_typed`.
 
 #### `openmvg-ba`
 
