@@ -28,8 +28,6 @@ struct ColmapCamera {
 
 /// One camera model of the reconstruction as a COLMAP camera.
 struct CameraLine {
-    /// The first registered view that uses it, for error messages.
-    first_view: ViewId,
     width: u32,
     height: u32,
     camera: ColmapCamera,
@@ -81,7 +79,7 @@ struct Point {
 /// - Each camera model that a registered view uses becomes one COLMAP camera, numbered by its
 ///   [`IntrinsicId`] plus one, so views that share a camera model share a COLMAP camera, as
 ///   COLMAP's own reconstructions do. The views of one camera model have one image size, which
-///   `openmvg_sfm::Dataset` checks, and that size is the camera's `WIDTH` and `HEIGHT`.
+///   every `Reconstruction` guarantees, and that size is the camera's `WIDTH` and `HEIGHT`.
 /// - Poses are world to camera, as COLMAP stores them: `QW QX QY QZ` is the rotation `R` and
 ///   `TX TY TZ` is `t = −R·C`, for the camera center `C`.
 /// - Each active point is numbered by its landmark index plus one, so rejected points leave gaps
@@ -124,8 +122,8 @@ struct Point {
 ///
 /// - [`Error::Unsupported`] if a registered view uses a spherical camera, which COLMAP cannot
 ///   model, an ID exceeds COLMAP's range, an image name contains whitespace, a U+001C to
-///   U+001F separator or NUL, the views of one camera model have different image sizes, or
-///   `path/sparse/0` holds a COLMAP binary model; nothing is created then.
+///   U+001F separator or NUL, or `path/sparse/0` holds a COLMAP binary model; nothing is
+///   created then.
 /// - [`Error::Io`] if a file operation fails; the file being written keeps its previous content.
 /// - [`Error::Unsynced`] if the three files were replaced but their directory could not be
 ///   flushed.
@@ -190,29 +188,15 @@ fn colmap_model(reconstruction: &Reconstruction) -> Result<ColmapModel<'_>> {
                 )));
             }
             let camera_id = camera_id(meta.intrinsic_id)?;
-            let (width, height) = (meta.meta.width, meta.meta.height);
-            match cameras.entry(camera_id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(CameraLine {
-                        first_view: view,
-                        width,
-                        height,
-                        camera: colmap_camera(camera).map_err(|reason| {
-                            Error::Unsupported(format!("view {view} cannot be exported: {reason}"))
-                        })?,
-                    });
-                }
-                Entry::Occupied(entry) => {
-                    // The dataset already gives the views of one camera model one size.
-                    let line = entry.get();
-                    if (line.width, line.height) != (width, height) {
-                        return Err(Error::Unsupported(format!(
-                            "views {} and {view} share camera {} but are {}x{} and {width}x{height} \
-                             pixels, and a COLMAP camera has one image size",
-                            line.first_view, meta.intrinsic_id, line.width, line.height
-                        )));
-                    }
-                }
+            // A reconstruction gives the views of one camera model one size.
+            if let Entry::Vacant(entry) = cameras.entry(camera_id) {
+                entry.insert(CameraLine {
+                    width: meta.meta.width,
+                    height: meta.meta.height,
+                    camera: colmap_camera(camera).map_err(|reason| {
+                        Error::Unsupported(format!("view {view} cannot be exported: {reason}"))
+                    })?,
+                });
             }
             let rotation = UnitQuaternion::from_rotation_matrix(record.pose.rotation());
             Ok(Image {
@@ -329,19 +313,15 @@ fn colmap_camera(camera: &Camera) -> std::result::Result<ColmapCamera, &'static 
         Camera::BrownConrady(camera) => {
             let (fx, fy) = (camera.focal_x(), camera.focal_y());
             let (cx, cy) = (camera.principal_x(), camera.principal_y());
-            let [k1, k2, k3, p1, p2] = if camera.has_distortion() {
-                let (radial, tangential) =
-                    (camera.radial_distortion(), camera.tangential_distortion());
-                [
-                    radial.k1(),
-                    radial.k2(),
-                    radial.k3(),
-                    tangential.p1(),
-                    tangential.p2(),
-                ]
-            } else {
-                [0.0; 5]
-            };
+            // Absent coefficients read as zero.
+            let (radial, tangential) = (camera.radial_distortion(), camera.tangential_distortion());
+            let [k1, k2, k3, p1, p2] = [
+                radial.k1(),
+                radial.k2(),
+                radial.k3(),
+                tangential.p1(),
+                tangential.p2(),
+            ];
             let zero = |values: &[f64]| values.iter().all(|value| *value == 0.0);
             if zero(&[k1, k2, k3, p1, p2]) {
                 return Ok(pinhole(fx, fy, cx, cy));
@@ -371,16 +351,6 @@ fn colmap_camera(camera: &Camera) -> std::result::Result<ColmapCamera, &'static 
         }
         Camera::Fisheye(camera) => {
             let distortion = camera.fisheye_distortion();
-            let [k1, k2, k3, k4] = if camera.has_distortion() {
-                [
-                    distortion.k1(),
-                    distortion.k2(),
-                    distortion.k3(),
-                    distortion.k4(),
-                ]
-            } else {
-                [0.0; 4]
-            };
             ColmapCamera {
                 model: "OPENCV_FISHEYE",
                 parameters: vec![
@@ -388,10 +358,10 @@ fn colmap_camera(camera: &Camera) -> std::result::Result<ColmapCamera, &'static 
                     camera.focal_y(),
                     camera.principal_x() + PIXEL_OFFSET,
                     camera.principal_y() + PIXEL_OFFSET,
-                    k1,
-                    k2,
-                    k3,
-                    k4,
+                    distortion.k1(),
+                    distortion.k2(),
+                    distortion.k3(),
+                    distortion.k4(),
                 ],
             }
         }

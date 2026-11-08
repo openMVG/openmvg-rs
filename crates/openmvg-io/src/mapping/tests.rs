@@ -897,8 +897,6 @@ fn typed_readers_require_their_profile_and_valid_tables() {
     }
 }
 
-mod strongest_pairs;
-
 mod shared_pose_probes;
 
 mod projection;

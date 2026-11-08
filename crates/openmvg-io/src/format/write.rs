@@ -93,7 +93,7 @@ fn manifest_text(manifest: &Manifest, generator: Option<&str>) -> serde_json::Re
         profiles: &manifest.profiles,
         length_unit: manifest.length_unit.name(),
         extensions_used: &manifest.extensions_used,
-        extensions_required: &manifest.extensions_required,
+        extensions_required: &[],
         tables: manifest
             .tables
             .iter()
@@ -120,7 +120,6 @@ fn checked_manifest(tables: &Tables, options: &ManifestFields) -> Result<Manifes
         profiles: distinct(&options.profiles),
         length_unit: options.length_unit,
         extensions_used: distinct(&options.extensions_used),
-        extensions_required: Vec::new(),
         tables: tables
             .iter()
             .map(|(name, table)| TableEntry {

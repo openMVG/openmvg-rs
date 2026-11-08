@@ -37,9 +37,6 @@ use super::rule::{Rule, Violation};
 use super::schema::{self, LType, TableSpec};
 use super::table::{Column, Table, Values};
 
-/// Codecs a table file may use (§8).
-const ALLOWED_CODECS: &[&str] = &["SNAPPY", "UNCOMPRESSED"];
-
 /// How many values one decoded batch holds across all leaves. The decoder reserves a batch for
 /// every leaf before it reads a page, so a batch is this budget divided by the leaf count:
 /// neither a claimed row count nor a column count sizes the reservation (about 24 MiB at most),
@@ -178,8 +175,10 @@ fn footer_checks(out: &mut Vec<Violation>, metadata: &ParquetMetaData, name: &st
     let mut codecs: Vec<&str> = metadata
         .row_groups()
         .iter()
-        .flat_map(|group| group.columns().iter().map(|c| codec_name(c.compression())))
-        .filter(|codec| !ALLOWED_CODECS.contains(codec))
+        .flat_map(|group| group.columns().iter().map(|c| c.compression()))
+        // §8 allows Snappy and no compression.
+        .filter(|codec| !matches!(codec, Compression::SNAPPY | Compression::UNCOMPRESSED))
+        .map(codec_name)
         .collect();
     codecs.sort_unstable();
     codecs.dedup();
@@ -259,7 +258,7 @@ fn column_checks(
                 name,
                 format!("column name {column:?} must use only A-Z a-z 0-9 _"),
             ));
-        } else if let Some(lt) = lt.filter(|lt| c.is_none_or(|c| c.ltype.accepts(*lt))) {
+        } else if let Some(lt) = lt.filter(|lt| c.is_none_or(|c| c.ltype.stored() == *lt)) {
             found.push((column.clone(), lt));
         } else {
             let expected = c

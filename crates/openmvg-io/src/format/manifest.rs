@@ -33,13 +33,13 @@ pub(crate) struct TableEntry {
     pub(crate) hash: Digest32,
 }
 
-/// A manifest that passed every check of §3.
+/// A manifest that passed every check of §3. Its `extensions_required` is not kept: this reader
+/// implements no extension, so the checks leave it empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Manifest {
     pub(crate) profiles: Vec<String>,
     pub(crate) length_unit: LengthUnit,
     pub(crate) extensions_used: Vec<String>,
-    pub(crate) extensions_required: Vec<String>,
     /// Entries in manifest order.
     pub(crate) tables: Vec<TableEntry>,
     pub(crate) content_hash: Digest32,
@@ -57,11 +57,10 @@ impl Manifest {
         }
         format!(
             "{{\"omvg\":\"{FORMAT_VERSION}\",\"profiles\":[{}],\"length_unit\":\"{}\",\
-             \"extensions_used\":[{}],\"extensions_required\":[{}]}}",
+             \"extensions_used\":[{}],\"extensions_required\":[]}}",
             strings(&self.profiles),
             self.length_unit.name(),
             strings(&self.extensions_used),
-            strings(&self.extensions_required),
         )
         .into_bytes()
     }
@@ -282,7 +281,7 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
     let (
         Some(profiles),
         Some(length_unit),
-        Some((extensions_used, extensions_required)),
+        Some((extensions_used, _)),
         Some(tables),
         Some(content_hash),
     ) = (profiles, length_unit, extensions, entries, content_hash)
@@ -325,7 +324,6 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
         profiles,
         length_unit,
         extensions_used,
-        extensions_required,
         tables,
         content_hash,
     })

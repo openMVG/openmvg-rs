@@ -58,11 +58,6 @@ impl LType {
         }
     }
 
-    /// Whether a column read as `found` from its Parquet type stores a §5 column of this type.
-    pub(crate) fn accepts(self, found: LType) -> bool {
-        self.stored() == found
-    }
-
     /// The type of the column as stored, which §7.3 hashes: a fixed-size list is a `LIST<T>`.
     pub(crate) const fn stored(self) -> LType {
         match self {
