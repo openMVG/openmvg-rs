@@ -53,6 +53,9 @@ solves again instead of rejecting its full bundle adjustment.
 
 #### `openmvg-sfm`
 
+- `Frontend::with_skip_undecodable_images` leaves an image whose pixels cannot be decoded without
+  features, instead of failing the build, and `FrontendReport::skipped_images` lists it; its view
+  still counts in `FrontendReport::view_count`. It is off by default.
 - An Incremental run whose best-ranked initial pair fails tries the next pairs of the ranking,
   each with a view that no failed attempt used, where it failed with that pair's error; it still
   returns that error when no pair seeds it. `IncrementalInitializationReport::rejected_seeds`
@@ -297,6 +300,10 @@ solves again instead of rejecting its full bundle adjustment.
   recorded the error as the attempt's failure and could end with `NoReconstruction`. Invalid
   input, a missing prerequisite and the bundle adjustment failures the finish rolls back are
   still recorded, and the next attempt runs.
+- With `unstable-internals`, `PairMatcherAdapter` rejects packed binary descriptors with
+  `SfmError::UnsupportedBinaryDescriptors`: its brute-force backend matched their 64-bit words as
+  floats by L2 distance, and its HNSW backend returned `InvalidInput`. The built-in extractors
+  produce `u8` descriptors, which match as before.
 - Incremental registration of a view with lens distortion drops an observation whose pixel has
   no bearing, such as a corner past the fold of a strong barrel distortion, and counts it as an
   outlier, where the whole run failed with `InvalidInput`.
@@ -310,6 +317,50 @@ solves again instead of rejecting its full bundle adjustment.
   available memory and the headroom under the process's cgroup memory limits (v2 `memory.max`,
   v1 `memory.limit_in_bytes`), where they read only the system's and could start more workers
   than a container holds. Results do not depend on the worker count.
+- With `image-io`, an image decodes by the format its bytes declare, as `image_size` reads it, so a
+  PNG saved under a `.jpg` name decodes where it passed the size check and then failed to decode.
+  The extension decides only when the bytes match no format.
+- A `Frontend` or `IncrementalSfmConfig` read from JSON gives each missing field its `default()`
+  value. A front-end file without `extraction_method` loaded as SIFT without radial
+  pre-calibration, and an Incremental file without `bundle_adjust_initial_pair` or
+  `bundle_adjust_growth_ratio` turned off the initial-pair or growth bundle adjustment; an
+  Incremental file that omitted any other field failed to load.
+- A partial `sift` block of a `Frontend` read from JSON takes its missing fields from the
+  `Frontend::default()` block, `High` density on at most 1600 pixels per edge, where it fell back
+  to `Normal` density at native resolution, and its `preset` may be left out. With
+  `unstable-internals`, `SiftFrontendConfig::default()` is that block.
+- With `image-io`, the focal length of an `ImageIntrinsicPolicy::Shared` camera, such as one
+  read from a `K.txt`, and of an `ImageProject` group must be a 3 mm to 3000 mm full-frame
+  equivalent for the size of each image it applies to, the range the EXIF reader accepts. A focal
+  length outside it returns `SfmError::InvalidInput`, naming the image and its size, where it
+  started the reconstruction from a camera that could not fit the images.
+- With `image-io`, reading the EXIF of a TIFF reads its header, its first and EXIF directories and
+  the values of the tags the focal estimate uses, instead of loading the whole file, so a large or
+  crafted TIFF no longer fills the memory.
+- With `image-io`, the EXIF of a JPEG is read from its APP1 `Exif` segment alone, at most 64 KiB,
+  found among the segments before the scan, and that of a PNG from an `eXIf` chunk before the
+  image data, when at most 64 KiB; the other segments and chunks are skipped without being read.
+  A crafted JPEG or PNG could make the EXIF lookup buffer up to the size of the file. A longer or
+  malformed block, an `eXIf` chunk after the image data, or a format other than JPEG, PNG and
+  TIFF counts as no EXIF.
+
+#### `openmvg-cli`
+
+- `openmvg-sfm` on a plain folder skips an image whose header reads but whose pixels cannot be
+  decoded and lists it in `skipped_images`, where the reconstruction failed; the images a project
+  file names must still decode. The summary line counts the registered images out of those that
+  decode and the skipped ones apart, such as `3 of 4 decodable images registered, 1 skipped
+  (undecodable)`, where it printed `3/5 cameras`.
+- `openmvg-sfm` writes `sfm_report.json` and `intrinsic_report.json` to a new file renamed over
+  the old one, so a symlink planted at either path is replaced instead of written through, and a
+  failed write keeps the previous report.
+- `openmvg-sfm` refuses to write into its default output directory, `images/sfm_output`, when it
+  is a symbolic link, which sent every output wherever the link pointed; an explicit `--output`
+  may still be one.
+- `openmvg-sfm-configure` looks for an embedded EXIF thumbnail in JPEG files only. For a TIFF it
+  loaded the whole file into memory to read the EXIF; a TIFF preview now comes from the regular
+  decode. It reads only the JPEG's APP1 `Exif` segment, at most 64 KiB, where a crafted JPEG could
+  make it buffer up to the size of the file.
 
 ## [0.1.0] - 2026-10-24
 

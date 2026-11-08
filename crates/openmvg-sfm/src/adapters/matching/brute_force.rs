@@ -8,11 +8,17 @@ use openmvg_features::matching::BruteForceMatcher;
 use openmvg_features::matching::{DistanceMetric, FilteredMatch, MatchAcceptance};
 use openmvg_features::matching::{SquaredL2Distance, SquaredL2DistanceU8};
 
-use super::{descriptor_slices_u8, descriptors_to_f32_vecs, filtered_matches_to_pipeline};
+use super::{
+    descriptor_slices_u8, descriptors_to_f32_vecs, filtered_matches_to_pipeline,
+    reject_binary_descriptors,
+};
 use crate::backends::{PairContext, PairMatcher};
 use crate::two_view::PairMatches;
 use crate::{Result, SfmError};
 use openmvg_features::model::ExtractedFeatures;
+
+/// Name of the adapter's brute-force backend in errors.
+pub(super) const MATCHER_NAME: &str = "brute-force matching";
 
 pub(super) fn match_brute_force_features(
     fi: &ExtractedFeatures,
@@ -20,6 +26,8 @@ pub(super) fn match_brute_force_features(
     ratio_threshold: f32,
     acceptance: MatchAcceptance,
 ) -> Result<Vec<FilteredMatch>> {
+    reject_binary_descriptors(fi.descriptors(), MATCHER_NAME)?;
+    reject_binary_descriptors(fj.descriptors(), MATCHER_NAME)?;
     if !acceptance.can_match(fi.len(), fj.len()) {
         return Ok(Vec::new());
     }

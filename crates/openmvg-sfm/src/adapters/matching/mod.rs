@@ -251,27 +251,30 @@ fn filtered_matches_to_pipeline(
     PairMatches::try_new(pair, matches?)
 }
 
+/// Rejects packed binary descriptors: the adapter's backends compare numeric `u8` or `f32`
+/// descriptors by squared L2, and binary descriptors need Hamming distance.
+fn reject_binary_descriptors(descriptors: &DescriptorSet, matcher: &'static str) -> Result<()> {
+    if descriptors.as_binary().is_some() {
+        return Err(SfmError::UnsupportedBinaryDescriptors { matcher });
+    }
+    Ok(())
+}
+
+/// Numeric descriptors as `f32` rows; packed binary storage is rejected.
 fn descriptors_to_f32_vecs(descriptors: &DescriptorSet) -> Result<Vec<Vec<f32>>> {
     if let Some((data, dimension)) = descriptors.as_f32() {
         return dense_chunks(data, dimension, "f32 descriptor");
     }
-    if let Some((data, dimension)) = descriptors.as_u8() {
-        let chunks = dense_chunks(data, dimension, "u8 descriptor")?;
-        return Ok(chunks
-            .into_iter()
-            .map(|descriptor| descriptor.into_iter().map(f32::from).collect())
-            .collect());
-    }
-    let (data, dimension_bits) = descriptors.as_binary().ok_or_else(|| {
-        SfmError::InvariantViolation("unknown descriptor storage kind".to_owned())
-    })?;
-    let words_per_descriptor = dimension_bits.div_ceil(64);
-    dense_chunks(data, words_per_descriptor, "binary descriptor").map(|chunks| {
-        chunks
-            .into_iter()
-            .map(|descriptor| descriptor.into_iter().map(|word| word as f32).collect())
-            .collect()
-    })
+    let (data, dimension) = descriptors
+        .as_u8()
+        .ok_or(SfmError::UnsupportedBinaryDescriptors {
+            matcher: brute_force::MATCHER_NAME,
+        })?;
+    let chunks = dense_chunks(data, dimension, "u8 descriptor")?;
+    Ok(chunks
+        .into_iter()
+        .map(|descriptor| descriptor.into_iter().map(f32::from).collect())
+        .collect())
 }
 
 fn descriptor_slices_u8(data: &[u8], dim: usize) -> Result<Vec<&[u8]>> {
@@ -320,8 +323,62 @@ mod adapter_tests {
         );
     }
 
+    fn pair_context() -> PairContext {
+        let pair = crate::ViewPair::new(crate::ViewId::new(0), crate::ViewId::new(1));
+        PairContext {
+            pair,
+            view_i: pair.first(),
+            view_j: pair.second(),
+            root_seed: crate::RunSeed::ZERO,
+            seed: 0.into(),
+        }
+    }
+
+    fn features(descriptors: DescriptorSet) -> ExtractedFeatures {
+        let keypoints = (0..descriptors.len())
+            .map(|index| {
+                openmvg_features::model::Keypoint::try_new(index as f32, 0.0, 1.0, 0.0).unwrap()
+            })
+            .collect();
+        ExtractedFeatures::try_new(keypoints, descriptors).unwrap()
+    }
+
     #[test]
-    fn direct_and_prepared_hnsw_reject_unsupported_degenerate_storage() {
+    fn brute_force_rejects_binary_descriptors_and_keeps_numeric_l2() {
+        let adapter =
+            PairMatcherAdapter::new(MatcherType::BruteForce, 0.8, MatchAcceptance::Reciprocal);
+        // 2^24 and 2^24 + 1 differ by one bit but round to the same f32: binary words must not
+        // be matched as numbers.
+        let binary =
+            features(DescriptorSet::try_binary(vec![1 << 24, (1 << 24) + 1], 64, 2).unwrap());
+        let error = adapter
+            .match_features(&pair_context(), &binary, &binary)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SfmError::UnsupportedBinaryDescriptors {
+                matcher: "brute-force matching"
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "brute-force matching does not support packed binary descriptors"
+        );
+
+        let numeric = features(DescriptorSet::try_u8(vec![0, 0, 200, 200], 2).unwrap());
+        let matches = adapter
+            .match_features(&pair_context(), &numeric, &numeric)
+            .unwrap();
+        let pairs: Vec<_> = matches
+            .as_slice()
+            .iter()
+            .map(|matched| (matched.first().index(), matched.second().index()))
+            .collect();
+        assert_eq!(pairs, [(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn direct_and_prepared_hnsw_reject_binary_descriptors() {
         let feature = ExtractedFeatures::try_new(
             vec![openmvg_features::model::Keypoint::try_new(0.0, 0.0, 1.0, 0.0).unwrap()],
             DescriptorSet::try_binary(vec![0; 4], 256, 1).unwrap(),
@@ -359,6 +416,12 @@ mod adapter_tests {
             panic!("unsupported descriptors must fail during HNSW preparation");
         };
 
+        assert!(matches!(
+            direct_error,
+            SfmError::UnsupportedBinaryDescriptors {
+                matcher: "HNSW matching"
+            }
+        ));
         assert_eq!(direct_error.to_string(), prepared_error.to_string());
         // Both images fail, so preparation is begun but never advanced or finished.
         assert_eq!(

@@ -32,12 +32,24 @@ pub enum SiftFrontendPreset {
 }
 
 /// Fully resolved SIFT extraction and descriptor-matching policy.
+///
+/// In its JSON form, a missing field takes its [`SiftFrontendConfig::default`] value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SiftFrontendConfig {
     preset: SiftFrontendPreset,
-    #[serde(default)]
     density: DetectorDensity,
     max_dimension: Option<u32>,
+}
+
+impl Default for SiftFrontendConfig {
+    /// The block of `Frontend::default()`: the `Quality` preset at [`DetectorDensity::High`] on
+    /// at most 1600 pixels per image edge.
+    fn default() -> Self {
+        Self::new(SiftFrontendPreset::Quality)
+            .with_density(DetectorDensity::High)
+            .with_max_dimension(1600)
+    }
 }
 
 config_accessors!(SiftFrontendConfig {
@@ -85,12 +97,6 @@ impl SiftFrontendConfig {
             Some(max_dimension) => extractor.with_max_dimension(max_dimension),
             None => extractor,
         }
-    }
-}
-
-impl Default for SiftFrontendConfig {
-    fn default() -> Self {
-        Self::new(SiftFrontendPreset::Quality)
     }
 }
 
@@ -233,15 +239,18 @@ mod tests {
     }
 
     #[test]
-    fn density_is_explicit_and_partial_config_defaults_to_normal() {
-        let high = SiftFrontendConfig::new(SiftFrontendPreset::Quality)
-            .with_density(DetectorDensity::High)
+    fn density_is_explicit_and_partial_config_takes_the_default_block() {
+        let normal = SiftFrontendConfig::default()
+            .with_density(DetectorDensity::Normal)
             .extractor();
-        assert_eq!(high.density, DetectorDensity::High);
+        assert_eq!(normal.density, DetectorDensity::Normal);
 
         let partial: SiftFrontendConfig =
             serde_json::from_str(r#"{"preset":"quality","max_dimension":1368}"#).unwrap();
-        assert_eq!(partial.density, DetectorDensity::Normal);
+        assert_eq!(
+            partial,
+            SiftFrontendConfig::default().with_max_dimension(1368)
+        );
     }
 
     #[test]

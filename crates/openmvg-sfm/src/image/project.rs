@@ -29,7 +29,7 @@ use openmvg_core::camera::{CameraModelType, RadialDistortion};
 
 use crate::image::prepare::{
     ImageIntrinsicReport, ImageIntrinsicSource, PreparedImageDataset, camera_focal_px,
-    equirectangular_camera, image_size, initial_camera,
+    check_given_focal, equirectangular_camera, image_size, initial_camera,
 };
 use crate::model::ImageMeta;
 use crate::{Camera, IntrinsicId, Result, SfmError};
@@ -209,12 +209,17 @@ impl ImageProjectGroup {
     fn camera(&self, example: &Path, width: u32, height: u32) -> Result<Camera> {
         match (self.camera_model, self.focal_px) {
             (CameraModelType::Spherical, _) => equirectangular_camera(example, width, height),
-            (model, Some(focal)) => initial_camera(
-                model,
-                focal,
-                f64::from(width) / 2.0,
-                f64::from(height) / 2.0,
-            ),
+            (model, Some(focal)) => {
+                check_given_focal(focal, width, height).map_err(|detail| {
+                    invalid(format!("group of {}: {detail}", example.display()))
+                })?;
+                initial_camera(
+                    model,
+                    focal,
+                    f64::from(width) / 2.0,
+                    f64::from(height) / 2.0,
+                )
+            }
             (_, None) => Err(invalid("a pinhole group needs a focal length".to_owned())),
         }
     }
@@ -233,8 +238,9 @@ fn invalid(detail: String) -> SfmError {
 /// # Errors
 ///
 /// Returns an `SfmError` when the project is invalid (see [`ImageProject::load`]), names an image
-/// that is not in `paths`, leaves fewer than two images, has a group whose images differ in size,
-/// or an image cannot be read.
+/// that is not in `paths`, leaves fewer than two images, has a group whose images differ in size
+/// or whose focal length is not a 3 mm to 3000 mm full-frame equivalent for that size, or an image
+/// cannot be read.
 pub fn prepare_image_project(
     paths: &[PathBuf],
     project: &ImageProject,
@@ -548,6 +554,23 @@ mod tests {
         assert!(reject(project(vec![pinhole(900.0, &[0, 1, 7])])).contains("not found"));
         assert!(reject(project(vec![pinhole(900.0, &[0, 1, 2])])).contains("mixes image sizes"));
         assert!(reject(project(vec![pinhole(900.0, &[0])])).contains("at least two"));
+    }
+
+    /// A group's focal length is checked against its image size with the plausibility rule of
+    /// the EXIF focal lengths: a 3 mm to 3000 mm full-frame equivalent.
+    #[test]
+    fn a_focal_length_absurd_for_the_image_size_is_rejected() {
+        let root = tempfile::TempDir::new().unwrap();
+        let paths = images(root.path(), &[(64, 48), (64, 48)]);
+
+        for focal in [1.0e6, 2.0] {
+            let error = prepare_image_project(&paths, &project(vec![pinhole(focal, &[0, 1])]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("focal length"), "{focal}: {error}");
+            assert!(error.contains("64x48"), "{focal}: {error}");
+        }
+        assert!(prepare_image_project(&paths, &project(vec![pinhole(60.0, &[0, 1])])).is_ok());
     }
 
     #[test]

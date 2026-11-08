@@ -510,13 +510,17 @@ pub fn image_size(path: &Path) -> Result<(u32, u32)> {
     if let Some(size) = from_start() {
         return Ok(size);
     }
-    image::image_dimensions(path).map_err(|error| match error {
-        image::ImageError::IoError(source) => SfmError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        },
-        error => SfmError::InvalidInput(format!("failed to read {}: {error}", path.display())),
-    })
+    image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .map_err(image::ImageError::IoError)
+        .and_then(image::ImageReader::into_dimensions)
+        .map_err(|error| match error {
+            image::ImageError::IoError(source) => SfmError::ReadFile {
+                path: path.to_path_buf(),
+                source,
+            },
+            error => SfmError::InvalidInput(format!("failed to read {}: {error}", path.display())),
+        })
 }
 
 /// The spherical camera of a 2:1 equirectangular image.
@@ -598,6 +602,23 @@ pub(super) fn camera_focal_px(camera: &Camera) -> Result<f64> {
     }
 }
 
+/// Rejects a focal length given by the caller, in a `K.txt` or a project, that the EXIF reader
+/// would not accept for a `width` x `height` image either: not finite and positive, or not a
+/// 3 mm to 3000 mm full-frame equivalent.
+pub(super) fn check_given_focal(
+    focal_px: f64,
+    width: u32,
+    height: u32,
+) -> std::result::Result<(), String> {
+    if plausible_focal(focal_px, width, height) {
+        return Ok(());
+    }
+    Err(format!(
+        "the focal length {focal_px} px is not a 3 mm to 3000 mm full-frame equivalent for a \
+         {width}x{height} image"
+    ))
+}
+
 /// Reads image dimensions and EXIF metadata and assigns initial intrinsics to `paths`.
 ///
 /// Under [`ImageIntrinsicPolicy::ExifGrouped`], images share an intrinsic only when their
@@ -609,7 +630,8 @@ pub(super) fn camera_focal_px(camera: &Camera) -> Result<f64> {
 /// # Errors
 ///
 /// Returns an `SfmError` for fewer than two images, a non-positive focal scale or multiplier,
-/// an unsupported camera model, or an image whose dimensions cannot be read.
+/// an unsupported camera model, an image whose dimensions cannot be read, or a shared camera
+/// whose focal length is not a 3 mm to 3000 mm full-frame equivalent for an image's size.
 pub fn prepare_image_paths(
     paths: &[PathBuf],
     config: &ImageDatasetConfig,
@@ -656,6 +678,16 @@ pub fn prepare_image_paths(
 
         let (focal_px, source, camera, warning, intrinsic_id) = match &config.intrinsic_policy {
             ImageIntrinsicPolicy::Shared { camera: shared } => {
+                if !matches!(shared, Camera::Spherical(_)) {
+                    check_given_focal(camera_focal_px(shared)?, width, height).map_err(
+                        |detail| {
+                            SfmError::InvalidInput(format!(
+                                "shared calibration for {}: {detail}",
+                                path.display()
+                            ))
+                        },
+                    )?;
+                }
                 let id = if camera_models.is_empty() {
                     camera_models.push(shared.clone());
                     IntrinsicId::new(0)
@@ -1228,6 +1260,36 @@ mod tests {
             load_pinhole_intrinsics_matrix(&file).unwrap(),
             Camera::try_pinhole(700.0, 710.0, 400.0, 300.0).unwrap()
         );
+    }
+
+    /// A K.txt focal length is checked against each image's size with the plausibility rule of
+    /// the EXIF focal lengths: a 3 mm to 3000 mm full-frame equivalent.
+    #[test]
+    fn a_shared_focal_length_absurd_for_the_image_size_is_rejected() {
+        let root = tempfile::TempDir::new().unwrap();
+        let paths: Vec<_> = (0..2)
+            .map(|index| {
+                let path = root.path().join(format!("view-{index}.png"));
+                image::GrayImage::new(64, 48).save(&path).unwrap();
+                path
+            })
+            .collect();
+        let prepare = |k: &str| {
+            let camera = parse_pinhole_intrinsics_matrix(k, Path::new("K.txt"))?;
+            let config = ImageDatasetConfig::default()
+                .with_intrinsic_policy(ImageIntrinsicPolicy::Shared { camera });
+            prepare_image_paths(&paths, &config)
+        };
+
+        assert!(prepare("60 0 32 0 60 24 0 0 1").is_ok());
+        for k in ["1000000 0 32 0 1000000 24 0 0 1", "2 0 32 0 2 24 0 0 1"] {
+            let error = prepare(k).unwrap_err().to_string();
+            assert!(error.contains("focal length"), "{k}: {error}");
+            assert!(error.contains("64x48"), "{k}: {error}");
+        }
+        for k in ["-60 0 32 0 60 24 0 0 1", "NaN 0 32 0 60 24 0 0 1"] {
+            assert!(prepare(k).is_err(), "{k}");
+        }
     }
 
     /// A JPEG whose metadata, ahead of the picture, is larger than [`HEADER_BYTES`].

@@ -340,11 +340,11 @@ fn frontend_extracts_with_alp_by_default_and_serializes_the_choice() {
     let restored: Frontend = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(restored, sift);
 
-    // Front-end JSON written before the key existed selects SIFT.
-    let mut legacy = json;
-    legacy.as_object_mut().unwrap().remove("extraction_method");
-    let restored: Frontend = serde_json::from_value(legacy).unwrap();
-    assert_eq!(restored.extraction_method(), ExtractionMethod::Sift);
+    // Front-end JSON without the key selects the default, ALP.
+    let mut missing = json;
+    missing.as_object_mut().unwrap().remove("extraction_method");
+    let restored: Frontend = serde_json::from_value(missing).unwrap();
+    assert_eq!(restored.extraction_method(), ExtractionMethod::Alp);
 }
 
 #[test]
@@ -587,6 +587,86 @@ fn frontend_rejects_images_without_verified_pairs() {
             .to_string()
             .contains("none of the 3 image pairs passed geometric verification"),
         "{error}"
+    );
+}
+
+/// One view of a camera translating sideways past two interleaved bands of a textured scene at
+/// different depths, so that every pair verifies.
+fn save_banded_view(path: &std::path::Path, view: u32) {
+    let mut state = 7_u32;
+    let texture = image::GrayImage::from_fn(320, 192, |_, _| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Luma([(state >> 24) as u8])
+    });
+    let texture = image::imageops::blur(&texture, 1.2);
+    image::GrayImage::from_fn(256, 192, |x, y| {
+        let disparity = if (y / 32) % 2 == 0 { 8 } else { 20 };
+        *texture.get_pixel(x + disparity * view, y)
+    })
+    .save(path)
+    .unwrap();
+}
+
+/// A JPEG whose header reads but whose pixels do not decode: a marker inside its entropy-coded
+/// data. (A JPEG cut short still decodes, its missing blocks filled in.)
+fn save_undecodable_jpeg(path: &std::path::Path) {
+    let pattern = image::GrayImage::from_fn(64, 48, |x, y| image::Luma([(x * 7 + y * 13) as u8]));
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+        .encode_image(&pattern)
+        .unwrap();
+    // The scan marker and the 8-byte header of a one-component scan precede the data.
+    let data = bytes
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xda])
+        .unwrap()
+        + 10;
+    bytes[data + 5..data + 7].copy_from_slice(&[0xff, 0xc4]);
+    std::fs::write(path, bytes).unwrap();
+    assert_eq!(crate::image::image_size(path).unwrap(), (64, 48));
+    assert!(image::open(path).is_err());
+}
+
+#[test]
+fn frontend_skips_undecodable_images_only_when_asked() {
+    let root = tempfile::TempDir::new().unwrap();
+    let corrupt = root.path().join("corrupt.jpg");
+    save_undecodable_jpeg(&corrupt);
+    let mut paths = vec![corrupt.clone()];
+    for view in 0..2 {
+        let path = root.path().join(format!("view-{view}.png"));
+        save_banded_view(&path, view);
+        paths.push(path);
+    }
+    let dataset = |paths: &[std::path::PathBuf]| {
+        prepare_image_paths(paths, &ImageDatasetConfig::default())
+            .unwrap()
+            .build_dataset(3)
+            .unwrap()
+    };
+    let skipping = Frontend::default().with_skip_undecodable_images(true);
+
+    let strict = Frontend::default().build(&dataset(&paths)).unwrap_err();
+    assert!(matches!(strict, crate::SfmError::Image(_)), "{strict}");
+
+    let (graph, report) = skipping.build_with_report(&dataset(&paths), &()).unwrap();
+    let skipped: Vec<_> = report
+        .skipped_images
+        .iter()
+        .map(|image| image.view)
+        .collect();
+    assert_eq!(skipped, [crate::ViewId::new(0)]);
+    assert_eq!(report.skipped_images[0].reason, strict.to_string());
+    // The skipped view stays counted, with an empty feature record.
+    assert_eq!((report.view_count, report.extracted_view_count), (3, 3));
+    assert_eq!(graph.views().len(), 3);
+    assert_eq!(graph.features(crate::ViewId::new(0)).unwrap().len(), 0);
+    assert!(report.verified_pair_count > 0);
+
+    let error = skipping.build(&dataset(&paths[..2])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid input: SfM requires at least two images; 1 could be decoded and 1 could not"
     );
 }
 

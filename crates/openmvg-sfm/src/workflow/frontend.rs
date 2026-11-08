@@ -4,13 +4,12 @@
 //! Standard image front end that turns a dataset into a verified view graph.
 
 use super::{Dataset, ExtractionMethod, ViewGraph};
-use crate::{Result, SfmWorkspace};
+use crate::backends::{FeatureContext, FeatureExtractor};
+use crate::model::ImageMeta;
+use crate::reports::SkippedImage;
+use crate::{Result, SfmError, SfmWorkspace};
 use openmvg_features::extraction::FeatureBudgetPolicy;
-
-/// Front-end JSON written before the field existed always extracted SIFT.
-fn legacy_extraction_method() -> ExtractionMethod {
-    ExtractionMethod::Sift
-}
+use openmvg_features::model::{DescriptorSet, ExtractedFeatures};
 
 fn is_unlimited_budget(budget: &FeatureBudgetPolicy) -> bool {
     matches!(budget, FeatureBudgetPolicy::Unlimited)
@@ -30,19 +29,20 @@ fn is_unlimited_budget(budget: &FeatureBudgetPolicy) -> bool {
 /// keeps the matches that pass Lowe's ratio test in both directions, and pre-calibrates radial
 /// distortion. The `with_*` knobs adjust it, and [`Frontend::with_extraction_method`] selects
 /// [`ExtractionMethod::Sift`] at the same density instead.
+///
+/// In its JSON form, a missing field takes its [`Frontend::default`] value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Frontend {
     pub(super) sift: crate::adapters::features::SiftFrontendConfig,
-    #[serde(default = "legacy_extraction_method")]
     pub(super) extraction_method: ExtractionMethod,
-    #[serde(default, skip_serializing_if = "is_unlimited_budget")]
+    #[serde(skip_serializing_if = "is_unlimited_budget")]
     pub(super) feature_budget: FeatureBudgetPolicy,
-    #[serde(default)]
     pub(super) matching_method: MatchingMethod,
-    #[serde(default)]
     pub(super) radial_calibration: bool,
-    #[serde(default)]
     pub(super) max_pairs_per_view: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skip_undecodable_images: bool,
 }
 
 /// How a [`Frontend`] finds descriptor correspondences between two images.
@@ -64,30 +64,19 @@ impl Default for Frontend {
     /// ALP keypoints at [`DetectorDensity::High`](crate::DetectorDensity::High), RootSIFT
     /// descriptors stored as bytes, and HNSW matching with Lowe's ratio 0.8 in both directions.
     fn default() -> Self {
-        Self::profile(
-            crate::adapters::features::SiftFrontendPreset::Quality,
-            crate::DetectorDensity::High,
-        )
-    }
-}
-
-impl Frontend {
-    const fn profile(
-        preset: crate::adapters::features::SiftFrontendPreset,
-        density: crate::DetectorDensity,
-    ) -> Self {
         Self {
-            sift: crate::adapters::features::SiftFrontendConfig::new(preset)
-                .with_density(density)
-                .with_max_dimension(1600),
+            sift: crate::adapters::features::SiftFrontendConfig::default(),
             extraction_method: ExtractionMethod::Alp,
             feature_budget: FeatureBudgetPolicy::Unlimited,
             matching_method: MatchingMethod::Hnsw,
             radial_calibration: true,
             max_pairs_per_view: None,
+            skip_undecodable_images: false,
         }
     }
+}
 
+impl Frontend {
     /// Feature extraction method; both emit the descriptors the profile's matching expects.
     #[must_use]
     pub const fn with_extraction_method(mut self, extraction_method: ExtractionMethod) -> Self {
@@ -196,6 +185,26 @@ impl Frontend {
     #[must_use]
     pub const fn max_pairs_per_view(&self) -> Option<usize> {
         self.max_pairs_per_view
+    }
+
+    /// Leave an image whose pixels cannot be decoded, such as a corrupt file, without features
+    /// instead of failing the build. The image keeps its view, so no engine registers it, and
+    /// [`FrontendReport::skipped_images`](crate::reports::FrontendReport::skipped_images) lists
+    /// it. Building still fails when fewer than two images decode, and on any other extraction
+    /// error, such as an image whose decoded size disagrees with the dataset.
+    ///
+    /// Off by default, so that every image of a curated dataset is accounted for. Turn it on for
+    /// a folder that may hold the leftovers of a failed copy or download.
+    #[must_use]
+    pub const fn with_skip_undecodable_images(mut self, skip: bool) -> Self {
+        self.skip_undecodable_images = skip;
+        self
+    }
+
+    /// Whether an image whose pixels cannot be decoded is left without features.
+    #[must_use]
+    pub const fn skips_undecodable_images(&self) -> bool {
+        self.skip_undecodable_images
     }
 
     /// SIFT descriptor encoding, detector density and resolution settings.
@@ -311,6 +320,12 @@ impl Frontend {
                     (&alp, Some(ExtractionMethod::Alp))
                 }
             };
+        // Only the built-in extractors, whose featureless images carry RootSIFT bytes, skip.
+        let skipping = (self.skip_undecodable_images && extraction_method.is_some())
+            .then(|| SkipUndecodable::new(extractor));
+        let extractor = skipping
+            .as_ref()
+            .map_or(extractor, |skipping| skipping as &dyn FeatureExtractor);
         let mut report = crate::ops::frontend::run_frontend(
             workspace,
             extractor,
@@ -321,7 +336,17 @@ impl Frontend {
             progress,
         )?;
         report.extraction_method = extraction_method;
+        if let Some(skipping) = skipping {
+            report.skipped_images = skipping.into_skipped()?;
+        }
         crate::progress::cancellation_point(progress)?;
+        let decoded = report.view_count - report.skipped_images.len();
+        if !report.skipped_images.is_empty() && decoded < 2 {
+            return Err(SfmError::InvalidInput(format!(
+                "SfM requires at least two images; {decoded} could be decoded and {} could not",
+                report.skipped_images.len()
+            )));
+        }
         if report.verified_pair_count == 0 {
             return Err(crate::SfmError::InvalidInput(format!(
                 "none of the {} image pairs passed geometric verification",
@@ -334,6 +359,60 @@ impl Frontend {
             ));
         }
         Ok(report)
+    }
+}
+
+/// Extractor that leaves an image without features when its pixels cannot be decoded, and
+/// records why.
+struct SkipUndecodable<'a> {
+    extractor: &'a dyn FeatureExtractor,
+    skipped: std::sync::Mutex<Vec<SkippedImage>>,
+}
+
+impl<'a> SkipUndecodable<'a> {
+    fn new(extractor: &'a dyn FeatureExtractor) -> Self {
+        Self {
+            extractor,
+            skipped: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The skipped images in view order, whatever order the workers recorded them in.
+    fn into_skipped(self) -> Result<Vec<SkippedImage>> {
+        let mut skipped = self
+            .skipped
+            .into_inner()
+            .map_err(|_| SfmError::InvariantViolation("a feature worker panicked".to_owned()))?;
+        skipped.sort_by_key(|image| image.view);
+        Ok(skipped)
+    }
+}
+
+impl FeatureExtractor for SkipUndecodable<'_> {
+    fn extract(&self, ctx: &FeatureContext, meta: &ImageMeta) -> Result<ExtractedFeatures> {
+        match self.extractor.extract(ctx, meta) {
+            Err(error @ (SfmError::Image(_) | SfmError::ImageRead { .. })) => {
+                self.skipped
+                    .lock()
+                    .map_err(|_| {
+                        SfmError::InvariantViolation("a feature worker panicked".to_owned())
+                    })?
+                    .push(SkippedImage {
+                        view: ctx.view,
+                        reason: error.to_string(),
+                    });
+                // What the built-in extractors return for an image without keypoints.
+                Ok(ExtractedFeatures::try_new(
+                    Vec::new(),
+                    DescriptorSet::try_u8(Vec::new(), 128)?,
+                )?)
+            }
+            result => result,
+        }
+    }
+
+    fn worker_memory_gib(&self) -> f64 {
+        self.extractor.worker_memory_gib()
     }
 }
 
@@ -390,14 +469,45 @@ mod tests {
         assert_eq!(sift.extraction_method(), ExtractionMethod::Sift);
     }
 
+    /// A front-end file that omits a field gets the field's `Frontend::default` value: ALP
+    /// extraction and radial pre-calibration, not SIFT and none.
     #[test]
-    fn legacy_serde_without_method_keeps_sift_and_unlimited() {
-        let legacy = serde_json::json!({
-            "sift": {"preset": "quality", "max_dimension": 1600},
-        });
-        let restored: Frontend = serde_json::from_value(legacy).unwrap();
-        assert_eq!(restored.extraction_method(), ExtractionMethod::Sift);
-        assert_eq!(restored.feature_budget(), FeatureBudgetPolicy::Unlimited);
-        assert_eq!(restored.density(), crate::DetectorDensity::Normal);
+    fn missing_fields_take_the_default_profile() {
+        let mut wire = serde_json::to_value(Frontend::default()).unwrap();
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("extraction_method");
+        fields.remove("radial_calibration");
+        fields.remove("matching_method");
+        assert_eq!(
+            serde_json::from_value::<Frontend>(wire).unwrap(),
+            Frontend::default()
+        );
+
+        // A partial `sift` block takes the rest of the default profile's block too.
+        for sift in [
+            serde_json::json!({ "preset": "quality" }),
+            serde_json::json!({}),
+        ] {
+            let partial = serde_json::json!({ "sift": sift });
+            assert_eq!(
+                serde_json::from_value::<Frontend>(partial).unwrap(),
+                Frontend::default(),
+                "{sift}"
+            );
+        }
+        let native = serde_json::json!({ "sift": { "max_dimension": null } });
+        assert_eq!(
+            serde_json::from_value::<Frontend>(native)
+                .unwrap()
+                .sift
+                .max_dimension(),
+            None
+        );
+
+        let partial = serde_json::json!({ "matching_method": "brute_force" });
+        assert_eq!(
+            serde_json::from_value::<Frontend>(partial).unwrap(),
+            Frontend::default().with_matching_method(MatchingMethod::BruteForce)
+        );
     }
 }

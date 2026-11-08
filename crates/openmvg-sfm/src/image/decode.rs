@@ -223,8 +223,13 @@ pub fn load_gray_image_downsampled(
     prepare_gray_image(gray, width, height)
 }
 
+/// Decode `path` by the format its bytes declare, as `image_size` reads it, so a PNG saved under a
+/// `.jpg` name decodes; the extension decides only when the bytes match no format.
 fn decode_gray_image(path: &Path) -> Result<image::GrayImage> {
-    image::open(path)
+    image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .map_err(image::ImageError::IoError)
+        .and_then(image::ImageReader::decode)
         .map_err(|error| match error {
             image::ImageError::IoError(source) => SfmError::ImageRead {
                 path: path.to_path_buf(),
@@ -480,6 +485,20 @@ mod tests {
     fn zero_downsample_factor_is_rejected() {
         let error = load_gray_image_downsampled(Path::new("unused.png"), 0).unwrap_err();
         assert!(matches!(error, SfmError::InvalidConfig(_)));
+    }
+
+    /// A PNG saved under a `.jpg` name decodes by its bytes, as `image_size` reads it.
+    #[test]
+    fn a_misnamed_image_decodes_by_its_content() {
+        let root = TempDir::new().unwrap();
+        let png = root.path().join("source.png");
+        write_image(&png, 6, 4);
+        let misnamed = root.path().join("photo.jpg");
+        std::fs::rename(&png, &misnamed).unwrap();
+
+        assert_eq!(super::super::image_size(&misnamed).unwrap(), (6, 4));
+        let (gray, _) = load_gray_image_max_dimension(&misnamed, None).unwrap();
+        assert_eq!((gray.ncols(), gray.nrows()), (6, 4));
     }
 
     #[test]

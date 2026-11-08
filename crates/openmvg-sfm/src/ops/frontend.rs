@@ -87,6 +87,7 @@ pub fn run_frontend(
         track_count: tracks.track_count,
         extraction_method: None,
         radial_calibration,
+        skipped_images: Vec::new(),
     })
 }
 

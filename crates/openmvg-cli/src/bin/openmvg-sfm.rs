@@ -54,7 +54,8 @@ const REPORT_SCHEMA_VERSION: u32 = 1;
 )]
 struct Cli {
     /// Image directory, or a dataset root containing images/. Without --project, an image that
-    /// cannot be read, such as an empty or truncated file, is skipped with a warning.
+    /// cannot be read or decoded, such as an empty, truncated or corrupt file, is skipped with a
+    /// warning.
     images: PathBuf,
 
     /// Reconstruction strategy. Global returns only a reconstruction that passes its rotation
@@ -62,7 +63,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Engine::Incremental)]
     engine: Engine,
 
-    /// Output directory (default: `images/sfm_output`).
+    /// Output directory (default: `images/sfm_output`, which must not be a symbolic link).
     #[arg(long)]
     output: Option<PathBuf>,
 
@@ -236,7 +237,7 @@ enum Grouping {
     Project(ImageProject),
 }
 
-/// An image of the folder that could not be read and was left out.
+/// An image of the folder that could not be read or decoded and was left out.
 #[derive(Serialize)]
 struct SkippedImage {
     path: PathBuf,
@@ -255,6 +256,7 @@ struct SfmReport<'a> {
     frontend: Frontend,
     frontend_report: &'a FrontendReport,
     final_route: FinalRoute,
+    /// Views of the graph, including those of the images the front end could not decode.
     view_count: usize,
     registered_view_count: usize,
     point_count: usize,
@@ -308,9 +310,33 @@ fn describe_camera(camera: &Camera) -> String {
     }
 }
 
+/// Write `value` as pretty JSON to a new sibling file and rename it over `path`, as the library's
+/// PLY and project writers do. The rename replaces a symlink planted at `path` instead of writing
+/// through it, and a failed write leaves the previous report in place.
 fn write_json(path: &Path, value: &impl Serialize) -> DynResult<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", path.display()))?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary_name);
+    let result = (|| -> std::io::Result<()> {
+        // `create_new` refuses any existing entry, a symlink included.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    Ok(result?)
 }
 
 /// Outputs a run writes into its output directory; finding any of them means a previous run
@@ -328,6 +354,37 @@ fn holds_previous_run(output_dir: &Path) -> bool {
     RUN_OUTPUTS
         .iter()
         .any(|name| output_dir.join(name).exists())
+}
+
+/// Create the output directory, `output` or else `images/sfm_output`, and return it.
+///
+/// The default lies inside the image folder, which may come from a download: when it is a
+/// symlink, it would send every output wherever it points, so it is refused. An explicit
+/// `--output` is the user's own path and may be one.
+fn create_output_dir(output: Option<&Path>, images: &Path) -> DynResult<PathBuf> {
+    let output_dir = match output {
+        Some(output) => output.to_path_buf(),
+        None => {
+            let default = images.join("sfm_output");
+            if std::fs::symlink_metadata(&default).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(format!(
+                    "{} is a symbolic link; refusing to write the outputs through it. Remove it, \
+                     or choose a directory with --output",
+                    default.display()
+                )
+                .into());
+            }
+            default
+        }
+    };
+    if holds_previous_run(&output_dir) {
+        eprintln!(
+            "note: replacing the outputs of a previous run in {}",
+            output_dir.display()
+        );
+    }
+    std::fs::create_dir_all(&output_dir)?;
+    Ok(output_dir)
 }
 
 /// Write `reconstruction` as an OMVG dataset at `path`, replacing the OMVG dataset a previous run
@@ -372,15 +429,60 @@ fn readable_images(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<SkippedImage>) {
     (readable, skipped)
 }
 
+/// The images the front end could not decode, in view order, warning about each; `image_paths`
+/// are the dataset's images in view order.
+fn undecodable_images(report: &FrontendReport, image_paths: &[PathBuf]) -> Vec<SkippedImage> {
+    report
+        .skipped_images
+        .iter()
+        .filter_map(|image| {
+            eprintln!(
+                "warning: skipping an image that cannot be decoded: {}",
+                image.reason
+            );
+            let path = image_paths.get(image.view.index())?.clone();
+            Some(SkippedImage {
+                path,
+                reason: image.reason.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The registered images out of those that decode, and the skipped images, for the summary line:
+/// `view_count` includes the `undecodable` views, which cannot register, and the `unreadable`
+/// images never became views.
+fn image_summary(
+    registered: usize,
+    view_count: usize,
+    unreadable: usize,
+    undecodable: usize,
+) -> String {
+    let decodable = view_count.saturating_sub(undecodable);
+    let skipped = match (unreadable, undecodable) {
+        (0, 0) => return format!("{registered} of {decodable} images registered"),
+        (_, 0) => "unreadable".to_owned(),
+        (0, _) => "undecodable".to_owned(),
+        _ => format!("{unreadable} unreadable, {undecodable} undecodable"),
+    };
+    format!(
+        "{registered} of {decodable} decodable images registered, {} skipped ({skipped})",
+        unreadable + undecodable
+    )
+}
+
 fn run(cli: Cli) -> DynResult<()> {
     if !cli.focal_scale.is_finite() || cli.focal_scale <= 0.0 {
         return Err("--focal-scale must be finite and positive".into());
     }
-    let frontend = cli.frontend()?;
+    // A project names its images, and one it names must be readable and decodable; a plain
+    // folder leaves out the files a failed copy or download left behind. Headers are checked
+    // here, and pixels once, by the front end.
+    let frontend = cli
+        .frontend()?
+        .with_skip_undecodable_images(cli.project.is_none());
     let total_started = Instant::now();
     let mut image_paths = discover_dataset_images(&cli.images)?;
-    // A project names its images, and one it names must be readable; a plain folder leaves out
-    // the files a failed copy or download left behind.
     let mut skipped_images = Vec::new();
     if cli.project.is_none() {
         (image_paths, skipped_images) = readable_images(image_paths);
@@ -459,6 +561,10 @@ fn run(cli: Cli) -> DynResult<()> {
     let (graph, frontend_report) = frontend.build_with_report(&dataset, progress)?;
     let frontend_seconds = frontend_started.elapsed().as_secs_f64();
     drop(dataset);
+    let unreadable_count = skipped_images.len();
+    skipped_images.extend(undecodable_images(&frontend_report, &image_paths));
+    // Folder order, which is path order, whichever check left an image out.
+    skipped_images.sort_by(|a, b| a.path.cmp(&b.path));
     // The cameras entering reconstruction, after radial pre-calibration.
     let input_cameras = graph.camera_models().to_vec();
 
@@ -469,17 +575,7 @@ fn run(cli: Cli) -> DynResult<()> {
     let final_route = run_report.final_route();
     let has_reconstruction = run_report.has_reconstruction();
 
-    let output_dir = cli
-        .output
-        .clone()
-        .unwrap_or_else(|| cli.images.join("sfm_output"));
-    if holds_previous_run(&output_dir) {
-        eprintln!(
-            "note: replacing the outputs of a previous run in {}",
-            output_dir.display()
-        );
-    }
-    std::fs::create_dir_all(&output_dir)?;
+    let output_dir = create_output_dir(cli.output.as_deref(), &cli.images)?;
     if has_reconstruction {
         let image_root = image_paths[0].parent().unwrap_or(cli.images.as_path());
         reconstruction.write_ply(output_dir.join("reconstruction.ply"))?;
@@ -522,10 +618,14 @@ fn run(cli: Cli) -> DynResult<()> {
     }
 
     println!(
-        "{}: {}/{} cameras, {} landmarks, {:.2}s frontend + {:.2}s reconstruction",
+        "{}: {}, {} landmarks, {:.2}s frontend + {:.2}s reconstruction",
         final_route.as_str(),
-        report.registered_view_count,
-        report.view_count,
+        image_summary(
+            report.registered_view_count,
+            report.view_count,
+            unreadable_count,
+            frontend_report.skipped_images.len(),
+        ),
         report.point_count,
         frontend_seconds,
         reconstruction_seconds,
@@ -634,6 +734,114 @@ mod tests {
         Ok(())
     }
 
+    /// One view of a camera translating sideways past two interleaved bands of a textured scene
+    /// at different depths.
+    fn save_banded_view(path: &Path, view: u32) -> image::ImageResult<()> {
+        let mut state = 7_u32;
+        let texture = image::GrayImage::from_fn(320, 192, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Luma([(state >> 24) as u8])
+        });
+        let texture = image::imageops::blur(&texture, 1.2);
+        image::GrayImage::from_fn(256, 192, |x, y| {
+            let disparity = if (y / 32) % 2 == 0 { 8 } else { 20 };
+            *texture.get_pixel(x + disparity * view, y)
+        })
+        .save(path)
+    }
+
+    #[test]
+    fn undecodable_images_of_a_folder_are_skipped_and_reported() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view-{view}.png")), view)?;
+        }
+        // A JPEG whose header reads but whose entropy-coded data holds a marker, so its pixels
+        // do not decode (a JPEG cut short still decodes, its missing blocks filled in), and a
+        // PNG cut short, which does not decode either.
+        let pattern =
+            image::GrayImage::from_fn(64, 48, |x, y| image::Luma([(x * 7 + y * 13) as u8]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&pattern)?;
+        let data = jpeg
+            .windows(2)
+            .position(|pair| pair == [0xff, 0xda])
+            .ok_or("no scan")?
+            + 10;
+        jpeg[data + 5..data + 7].copy_from_slice(&[0xff, 0xc4]);
+        let corrupt = images.join("corrupt.jpg");
+        std::fs::write(&corrupt, jpeg)?;
+        let truncated = images.join("truncated.png");
+        pattern.save(&truncated)?;
+        let png = std::fs::read(&truncated)?;
+        std::fs::write(&truncated, &png[..png.len() / 2])?;
+        // An empty file fails the header check instead.
+        let empty = images.join("empty.jpg");
+        std::fs::write(&empty, b"")?;
+
+        let output = root.path().join("output");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--no-progress".as_ref(),
+        ])?)?;
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("sfm_report.json"))?)?;
+        let skipped: Vec<PathBuf> = report["skipped_images"]
+            .as_array()
+            .ok_or("no skipped images")?
+            .iter()
+            .map(|image| PathBuf::from(image["path"].as_str().unwrap_or_default()))
+            .collect();
+        assert_eq!(skipped, [corrupt, empty, truncated]);
+        // The two undecodable images keep a view without features, which the summary leaves
+        // out of the images that could register.
+        assert_eq!(report["view_count"], 5);
+        assert_eq!(report["frontend_report"]["skipped_images"][0]["view"], 0);
+        assert_eq!(report["frontend_report"]["skipped_images"][1]["view"], 1);
+        let count = |key: &str| -> DynResult<usize> {
+            Ok(usize::try_from(report[key].as_u64().ok_or("no count")?)?)
+        };
+        let registered = count("registered_view_count")?;
+        let undecodable = report["frontend_report"]["skipped_images"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(
+            image_summary(
+                registered,
+                count("view_count")?,
+                skipped.len() - undecodable,
+                undecodable
+            ),
+            format!(
+                "{registered} of 3 decodable images registered, 3 skipped (1 unreadable, 2 undecodable)"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn summary_counts_registered_images_out_of_those_that_decode() {
+        assert_eq!(image_summary(3, 5, 0, 0), "3 of 5 images registered");
+        assert_eq!(
+            image_summary(3, 5, 0, 1),
+            "3 of 4 decodable images registered, 1 skipped (undecodable)"
+        );
+        assert_eq!(
+            image_summary(3, 4, 2, 0),
+            "3 of 4 decodable images registered, 2 skipped (unreadable)"
+        );
+        assert_eq!(
+            image_summary(3, 5, 1, 2),
+            "3 of 3 decodable images registered, 3 skipped (1 unreadable, 2 undecodable)"
+        );
+    }
+
     #[test]
     fn previous_run_outputs_are_detected() -> DynResult<()> {
         let root = tempfile::TempDir::new()?;
@@ -645,6 +853,52 @@ mod tests {
         assert!(!holds_previous_run(&output));
         std::fs::write(output.join("sfm_report.json"), b"{}")?;
         assert!(holds_previous_run(&output));
+        Ok(())
+    }
+
+    /// A downloaded dataset can ship a symlink where a report goes; writing the report replaces
+    /// the link and leaves its target alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_report_replaces_a_planted_symlink_instead_of_its_target() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, b"keep me")?;
+        let output = root.path().join("sfm_output");
+        std::fs::create_dir_all(&output)?;
+        let report = output.join("sfm_report.json");
+        std::os::unix::fs::symlink(&outside, &report)?;
+
+        write_json(&report, &serde_json::json!({ "schema_version": 1 }))?;
+
+        assert_eq!(std::fs::read(&outside)?, b"keep me");
+        assert!(std::fs::symlink_metadata(&report)?.is_file());
+        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&report)?)?;
+        assert_eq!(written["schema_version"], 1);
+        Ok(())
+    }
+
+    /// A downloaded image folder can ship `sfm_output` as a symlink, which would send every
+    /// output wherever it points; the default output directory refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_default_output_directory_that_is_a_symlink_is_refused() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&images)?;
+        std::fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, images.join("sfm_output"))?;
+
+        let Err(error) = create_output_dir(None, &images) else {
+            return Err("an output directory that is a symlink was accepted".into());
+        };
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        // A real directory, existing or not, is used as before.
+        std::fs::remove_file(images.join("sfm_output"))?;
+        assert_eq!(create_output_dir(None, &images)?, images.join("sfm_output"));
+        assert!(images.join("sfm_output").is_dir());
         Ok(())
     }
 

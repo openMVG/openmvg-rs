@@ -197,8 +197,8 @@ def test_two_view_reconstruction_registers_both_images(scene: Path, engine: str)
 def test_global_without_a_core_raises_no_reconstruction(scene: Path) -> None:
     for png in sorted(scene.glob("*.png"))[2:]:
         png.unlink()
-    # Nearly parallel bearings under this wrong calibration cannot establish a metric core.
-    (scene / "K.txt").write_text(k_matrix(1_000_000.0))
+    # Bearings bent by a principal point far outside the image cannot establish a metric core.
+    (scene / "K.txt").write_text(f"{FOCAL} 0 {50 * WIDTH}\n0 {FOCAL} {50 * HEIGHT}\n0 0 1\n")
     with pytest.raises(NoReconstructionError):
         reconstruct(scene, engine="global", progress=False)
 

@@ -76,6 +76,13 @@ pub enum SfmError {
         /// Physical pose assigned to more than one input view.
         pose: PoseId,
     },
+    /// A matcher received packed binary descriptors. The built-in matchers compare numeric
+    /// `u8` or `f32` descriptors by L2 distance, and binary descriptors need Hamming distance.
+    #[error("{matcher} does not support packed binary descriptors")]
+    UnsupportedBinaryDescriptors {
+        /// Matcher that rejected the descriptors.
+        matcher: &'static str,
+    },
     /// A filesystem operation (dataset discovery, checkpoint I/O) failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

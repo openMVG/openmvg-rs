@@ -48,16 +48,19 @@ the stable API of `openmvg-sfm` and `openmvg-io`, so a library user can reproduc
 | `--detector alp` (default), `sift`; `--matcher hnsw` (default), `brute-force` | Feature detector and descriptor matcher |
 | `--density` (both detectors; `ultra` is SIFT only), `--max-dimension`, `--max-pairs-per-view`, `--no-radial-calibration` | The front-end settings of `openmvg_sfm::Frontend` |
 | `--seed` | Deterministic seed; the same inputs and seed give the same reconstruction |
-| `--output DIR`, `--colmap`, `--no-progress` | Output directory (default `images/sfm_output`), COLMAP text model, progress bars |
+| `--output DIR`, `--colmap`, `--no-progress` | Output directory (default `images/sfm_output`, refused when it is a symbolic link), COLMAP text model, progress bars |
 
 The output directory receives `reconstruction.ply`, `reconstruction.omvg` (an OMVG dataset folder
 that `omvg validate` checks; the format is a 0.1 draft and may change before 1.0), `colmap/sparse/0`
 with `--colmap`, `intrinsic_report.json` (how each image got its initial camera), and
 `sfm_report.json` (schema version 1: the grouping, the images skipped because they could not be
-read, front end, seed, the engine's `RunReport`, counts, and timings). A run that writes into the
-same directory again replaces the previous outputs and prints a note that it does. The command
-prints one line per refined camera group and exits with 1, after writing the reports, when the
-Global engine finds no reconstruction.
+read or decoded, front end, seed, the engine's `RunReport`, counts, and timings; `view_count`
+includes the views of the images that could not be decoded). A run that writes into the same
+directory again replaces the previous outputs and prints a note that it does. The command prints
+how many images it registered out of those that decode, and how many it skipped, such as
+`3 of 4 decodable images registered, 1 skipped (undecodable)`, then one line per refined camera
+group, and exits with 1, after writing the reports, when the Global engine finds no
+reconstruction.
 
 ## openmvg-sfm-configure
 
@@ -141,7 +144,10 @@ list each file with the reason. A project names only the images it includes, so 
 --project` never reads the others. A project that names an unreadable image is refused, and a folder
 with fewer than two readable images says how many it could read. Plain `openmvg-sfm` without a
 project skips such an image too: it prints a warning naming the file and the reason, lists it under
-`skipped_images` in `sfm_report.json`, and reconstructs the others.
+`skipped_images` in `sfm_report.json`, and reconstructs the others. It also skips, in the same way,
+an image whose header reads but whose pixels cannot be decoded, such as a corrupt file, which keeps
+a view without features in the reports. With `--project`, an image the project names that cannot be
+decoded stops the run.
 
 ### Checking a project
 

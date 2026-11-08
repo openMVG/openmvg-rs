@@ -7,7 +7,7 @@
 //! photographer saw it. The sizes the interface lists are the stored pixel sizes, which `openmvg-sfm` reads.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use exif::{In, Tag};
@@ -22,8 +22,18 @@ pub const PREVIEW_EDGE: u32 = 1024;
 /// Cameras do not agree on its shape: a Canon thumbnail is a 4:3 canvas with black bars around a
 /// 3:2 picture, which is drawn as it is. The full decode replaces it within a moment.
 pub fn exif_thumbnail(path: &Path) -> Option<DynamicImage> {
-    let mut reader = BufReader::new(File::open(path).ok()?);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    exif_thumbnail_from(&mut BufReader::new(File::open(path).ok()?))
+}
+
+/// Only a JPEG is read, and only its APP1 `Exif` segment, at most 64 KiB by its 16-bit length:
+/// `kamadak-exif` reads containers without a bound, loading a TIFF whole and buffering a JPEG up
+/// to each `0xFF` byte, so a large or crafted file would fill the memory. Other files get the full
+/// decode, which the `image` limits bound.
+fn exif_thumbnail_from<R: BufRead + Seek>(reader: &mut R) -> Option<DynamicImage> {
+    if !reader.fill_buf().ok()?.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let exif = exif::Reader::new().read_raw(jpeg_exif(reader)?).ok()?;
     let thumbnail = |tag| exif.get_field(tag, In::THUMBNAIL)?.value.get_uint(0);
     let offset = usize::try_from(thumbnail(Tag::JPEGInterchangeFormat)?).ok()?;
     let length = usize::try_from(thumbnail(Tag::JPEGInterchangeFormatLength)?).ok()?;
@@ -59,6 +69,35 @@ pub fn decode_preview(path: &Path) -> Result<DynamicImage, String> {
     } else {
         image
     })
+}
+
+/// The TIFF data of a JPEG's APP1 `Exif` segment. It walks the segments after SOI by their
+/// lengths up to the scan, reading only APP1 segments, and stops at anything that is not a
+/// segment marker.
+fn jpeg_exif<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    const APP1: u8 = 0xE1;
+    const START_OF_SCAN: u8 = 0xDA;
+    reader.seek(SeekFrom::Start(2)).ok()?;
+    loop {
+        let mut marker = [0_u8; 4];
+        reader.read_exact(&mut marker).ok()?;
+        // A marker with a length: not a fill byte, SOI, EOI, TEM, or RSTn.
+        if marker[0] != 0xFF
+            || matches!(marker[1], 0x00 | 0x01 | 0xD0..=0xD9 | START_OF_SCAN | 0xFF)
+        {
+            return None;
+        }
+        let length = u16::from_be_bytes([marker[2], marker[3]]).checked_sub(2)?;
+        if marker[1] == APP1 {
+            let mut segment = vec![0_u8; usize::from(length)];
+            reader.read_exact(&mut segment).ok()?;
+            if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
+                return Some(tiff.to_vec());
+            }
+        } else {
+            reader.seek(SeekFrom::Current(i64::from(length))).ok()?;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +183,65 @@ pub mod tests {
         assert!(exif_thumbnail(&png).is_none());
         assert!(exif_thumbnail(&plain).is_none());
         assert!(exif_thumbnail(&dir.path().join("absent.jpg")).is_none());
+    }
+
+    /// Reads `inner`, counting the bytes read.
+    struct Counted<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: std::io::Read> std::io::Read for Counted<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.read += count as u64;
+            Ok(count)
+        }
+    }
+
+    impl<R: Seek> Seek for Counted<R> {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    /// A TIFF, here 1 GiB and stored sparse, is not read whole to look for a thumbnail.
+    #[test]
+    fn a_large_tiff_is_not_read_whole_for_a_thumbnail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("large.tif");
+        let file = File::create(&path).unwrap();
+        std::io::Write::write_all(&mut &file, b"II*\0\x08\0\0\0").unwrap();
+        file.set_len(1 << 30).unwrap();
+        drop(file);
+
+        let mut reader = BufReader::new(Counted {
+            inner: File::open(&path).unwrap(),
+            read: 0,
+        });
+
+        assert!(exif_thumbnail_from(&mut reader).is_none());
+        assert!(reader.get_ref().read < 1 << 20);
+    }
+
+    /// A JPEG whose bytes after SOI are no segment, here 1 GiB of zeros stored sparse, has no
+    /// thumbnail and is not read on.
+    #[test]
+    fn a_jpeg_without_segments_is_not_read_whole_for_a_thumbnail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("large.jpg");
+        let file = File::create(&path).unwrap();
+        std::io::Write::write_all(&mut &file, &[0xFF, 0xD8]).unwrap();
+        file.set_len(1 << 30).unwrap();
+        drop(file);
+
+        let mut reader = BufReader::new(Counted {
+            inner: File::open(&path).unwrap(),
+            read: 0,
+        });
+
+        assert!(exif_thumbnail_from(&mut reader).is_none());
+        assert!(reader.get_ref().read < 1 << 20);
     }
 
     #[test]

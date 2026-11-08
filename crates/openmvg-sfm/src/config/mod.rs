@@ -135,24 +135,21 @@ pub(crate) const DEFAULT_INCREMENTAL_REGISTRATION_SUPPORT: usize = 6;
 /// Incremental SfM policy: initial-pair selection, registration thresholds, triangulation, and
 /// bundle adjustment (BA) cadence.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-// Removed experimental controls must fail loudly instead of becoming accepted no-ops.
-#[serde(deny_unknown_fields)]
+// A missing field takes its `Default` value; removed experimental controls must fail loudly
+// instead of becoming accepted no-ops.
+#[serde(default, deny_unknown_fields)]
 pub struct IncrementalSfmConfig {
     initial_pair: InitialPairPolicy,
     min_registration_support: usize,
     registration_min_inliers: usize,
     registration_min_inlier_ratio: f64,
-    #[serde(default = "default_registration_min_verified_neighbors")]
     registration_min_verified_neighbors: usize,
     triangulation_min_observations: usize,
     retriangulate: bool,
     max_reprojection_error: Option<PixelThreshold>,
-    #[serde(default)]
     bundle_adjust_initial_pair: bool,
     bundle_adjust_every: usize,
-    #[serde(default)]
     pub(crate) periodic_ba_max_iterations: usize,
-    #[serde(default)]
     bundle_adjust_growth_ratio: f64,
     self_calibrate_intrinsics: bool,
     max_iterations: usize,
@@ -267,7 +264,7 @@ impl Default for IncrementalSfmConfig {
             // itself, a view-graph anchor. Requiring one active verified edge prevents
             // locally plausible but globally floating tails. Callers can set zero for a
             // coverage-first policy.
-            registration_min_verified_neighbors: default_registration_min_verified_neighbors(),
+            registration_min_verified_neighbors: 1,
             triangulation_min_observations: 2,
             retriangulate: true,
             max_reprojection_error: Some(PixelThreshold::FOUR_PIXELS),
@@ -356,10 +353,6 @@ impl IncrementalSfmConfig {
     }
 }
 
-const fn default_registration_min_verified_neighbors() -> usize {
-    1
-}
-
 mod optional_angular_threshold_degrees {
     use openmvg_core::AngularThreshold;
 
@@ -439,5 +432,31 @@ config_accessors!(InitialPairConfig {
 impl Default for InitialPairConfig {
     fn default() -> Self {
         Self { min_inliers: 8 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Incremental config file that omits a field gets the field's
+    /// `IncrementalSfmConfig::default` value, so a short file keeps the initial-pair and growth
+    /// bundle adjustments on.
+    #[test]
+    fn missing_incremental_fields_take_the_default_policy() {
+        let mut wire = serde_json::to_value(IncrementalSfmConfig::default()).unwrap();
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("bundle_adjust_initial_pair");
+        fields.remove("bundle_adjust_growth_ratio");
+        assert_eq!(
+            serde_json::from_value::<IncrementalSfmConfig>(wire).unwrap(),
+            IncrementalSfmConfig::default()
+        );
+
+        let partial = serde_json::json!({ "min_registration_support": 20 });
+        assert_eq!(
+            serde_json::from_value::<IncrementalSfmConfig>(partial).unwrap(),
+            IncrementalSfmConfig::default().with_min_registration_support(20)
+        );
     }
 }

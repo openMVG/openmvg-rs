@@ -9,13 +9,16 @@ use openmvg_features::matching::{SquaredL2Distance, SquaredL2DistanceU8};
 
 use super::{
     descriptor_slices_f32, descriptor_slices_u8, filtered_matches_to_pipeline, prepare_pair_views,
-    prepared_view,
+    prepared_view, reject_binary_descriptors,
 };
 use crate::backends::PairContext;
 use crate::backends::{PairMatcherPreparation, PreparedPairMatcher};
 use crate::two_view::PairMatches;
 use crate::{Result, SfmError};
 use openmvg_features::model::ExtractedFeatures;
+
+/// Name of the adapter's HNSW backend in errors.
+const MATCHER_NAME: &str = "HNSW matching";
 
 const HNSW_INDEX_SEED_DOMAIN: &str = "pipeline/pair-matcher-preparation/v1";
 
@@ -89,9 +92,9 @@ impl<'a> PreparedHnswMatcher<'a> {
                     .flatten();
                 Ok(PreparedHnswImage::F32 { descriptors, index })
             } else {
-                Err(SfmError::InvalidInput(
-                    "HNSW requires matching u8 or f32 descriptor storage".to_owned(),
-                ))
+                Err(SfmError::UnsupportedBinaryDescriptors {
+                    matcher: MATCHER_NAME,
+                })
             }
         })?;
 
@@ -266,6 +269,8 @@ pub(super) fn match_hnsw_features(
     root_seed: crate::RunSeed,
     options: HnswOptions,
 ) -> Result<Vec<FilteredMatch>> {
+    reject_binary_descriptors(fi.descriptors(), MATCHER_NAME)?;
+    reject_binary_descriptors(fj.descriptors(), MATCHER_NAME)?;
     match (fi.descriptors().as_u8(), fj.descriptors().as_u8()) {
         (Some((data_i, dim_i)), Some((data_j, dim_j))) => query_hnsw::<u8, SquaredL2DistanceU8>(
             &descriptor_slices_u8(data_i, dim_i)?,

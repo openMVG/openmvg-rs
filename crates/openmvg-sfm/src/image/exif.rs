@@ -7,7 +7,7 @@
 //! loader can fall back to a focal length derived from the image size when EXIF gives none.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const FULL_FRAME_WIDTH_MM: f64 = 36.0;
@@ -151,8 +151,7 @@ pub fn exif_image_metadata(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut reader = BufReader::new(file);
-    let exif = match exif::Reader::new().read_from_container(&mut reader) {
+    let exif = match read_exif(&mut BufReader::new(file)) {
         Ok(exif) => exif,
         Err(exif::Error::NotFound(_)) | Err(exif::Error::BlankValue(_)) => return Ok(None),
         Err(source) => {
@@ -181,7 +180,272 @@ pub fn exif_image_metadata(
     }))
 }
 
-/// The EXIF values the focal estimate reads.
+/// The tags [`exif_image_metadata`] reads, all from the primary image: the camera identity and
+/// [`FocalFields::read`] read nothing else.
+const READ_TAGS: [exif::Tag; 12] = [
+    exif::Tag::Make,
+    exif::Tag::Model,
+    exif::Tag::BodySerialNumber,
+    exif::Tag::LensModel,
+    exif::Tag::LensSerialNumber,
+    exif::Tag::FocalLength,
+    exif::Tag::FocalLengthIn35mmFilm,
+    exif::Tag::FocalPlaneXResolution,
+    exif::Tag::FocalPlaneYResolution,
+    exif::Tag::FocalPlaneResolutionUnit,
+    exif::Tag::PixelXDimension,
+    exif::Tag::PixelYDimension,
+];
+
+/// Largest EXIF block a JPEG can hold, its APP1 segment length being 16 bits: a longer PNG `eXIf`
+/// chunk or TIFF tag value is not camera metadata.
+const MAX_EXIF_BYTES: u64 = 0xFFFF;
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Parse the EXIF of a JPEG, PNG or TIFF file.
+///
+/// `kamadak-exif` reads containers without a bound: it loads a TIFF whole, buffers a JPEG up to
+/// each `0xFF` byte, and reads a PNG `eXIf` chunk of any length. Here each format's EXIF block is
+/// located and read with a bound, then parsed by [`exif::Reader::read_raw`]:
+///
+/// - JPEG: the APP1 `Exif` segment, among the segments before the scan, at most 64 KiB by its
+///   16-bit length; the other segments are skipped, not read.
+/// - PNG: the `eXIf` chunk before the image data, when at most [`MAX_EXIF_BYTES`] long; the
+///   other chunks are skipped, not read.
+/// - TIFF: the tags the focal estimate reads, through [`compact_tiff_exif`].
+///
+/// A JPEG or PNG without such a block, a malformed one, or another format has no EXIF:
+/// [`exif::Error::NotFound`].
+fn read_exif<R: BufRead + Seek>(reader: &mut R) -> Result<exif::Exif, exif::Error> {
+    let head = reader.fill_buf()?;
+    let block = if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
+        Some(compact_tiff_exif(reader)?)
+    } else if head.starts_with(&[0xFF, 0xD8]) {
+        jpeg_exif(reader)
+    } else if head.starts_with(&PNG_SIGNATURE) {
+        png_exif(reader)
+    } else {
+        None
+    };
+    match block {
+        Some(block) => exif::Reader::new().read_raw(block),
+        None => Err(exif::Error::NotFound("no EXIF block")),
+    }
+}
+
+/// The TIFF data of a JPEG's APP1 `Exif` segment. It walks the segments after SOI by their
+/// lengths up to the scan, reading only APP1 segments, and stops at anything that is not a
+/// segment marker.
+fn jpeg_exif<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    const APP1: u8 = 0xE1;
+    const START_OF_SCAN: u8 = 0xDA;
+    reader.seek(SeekFrom::Start(2)).ok()?;
+    loop {
+        let mut marker = [0_u8; 4];
+        reader.read_exact(&mut marker).ok()?;
+        // A marker with a length: not a fill byte, SOI, EOI, TEM, or RSTn.
+        if marker[0] != 0xFF
+            || matches!(marker[1], 0x00 | 0x01 | 0xD0..=0xD9 | START_OF_SCAN | 0xFF)
+        {
+            return None;
+        }
+        let length = u16::from_be_bytes([marker[2], marker[3]]).checked_sub(2)?;
+        if marker[1] == APP1 {
+            let mut segment = vec![0_u8; usize::from(length)];
+            reader.read_exact(&mut segment).ok()?;
+            if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
+                return Some(tiff.to_vec());
+            }
+        } else {
+            reader.seek(SeekFrom::Current(i64::from(length))).ok()?;
+        }
+    }
+}
+
+/// The data of a PNG's `eXIf` chunk. It walks the chunks by their lengths up to the image data,
+/// reading only an `eXIf` chunk of at most [`MAX_EXIF_BYTES`].
+fn png_exif<R: Read + Seek>(reader: &mut R) -> Option<Vec<u8>> {
+    reader
+        .seek(SeekFrom::Start(PNG_SIGNATURE.len() as u64))
+        .ok()?;
+    loop {
+        let mut header = [0_u8; 8];
+        reader.read_exact(&mut header).ok()?;
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..] {
+            b"eXIf" if u64::from(length) <= MAX_EXIF_BYTES => {
+                let mut data = vec![0_u8; usize::try_from(length).ok()?];
+                reader.read_exact(&mut data).ok()?;
+                return Some(data);
+            }
+            b"eXIf" | b"IDAT" | b"IEND" => return None,
+            // The chunk data, then its CRC.
+            _ => {
+                reader.seek(SeekFrom::Current(i64::from(length) + 4)).ok()?;
+            }
+        }
+    }
+}
+
+/// The byte order of a TIFF file.
+#[derive(Clone, Copy)]
+struct ByteOrder {
+    little: bool,
+}
+
+impl ByteOrder {
+    fn u16(self, bytes: &[u8]) -> u16 {
+        let bytes = [bytes[0], bytes[1]];
+        if self.little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    }
+
+    fn u32(self, bytes: &[u8]) -> u32 {
+        let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if self.little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    }
+
+    fn bytes16(self, value: u16) -> [u8; 2] {
+        if self.little {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    }
+
+    fn bytes(self, value: u32) -> [u8; 4] {
+        if self.little {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    }
+}
+
+/// A 12-byte TIFF directory entry, and its value when the value lies outside the entry.
+type TiffEntry = ([u8; 12], Vec<u8>);
+
+/// A small TIFF holding only the [`READ_TAGS`] of a TIFF's IFD0 and of its EXIF directory.
+///
+/// It reads the header, the two directories, and the values of the kept entries, the first of
+/// each tag and at most [`MAX_EXIF_BYTES`] long, and never the pixels.
+fn compact_tiff_exif<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    const EXIF_POINTER: u16 = 0x8769;
+    let mut header = [0_u8; 8];
+    reader.seek(SeekFrom::Start(0))?;
+    reader.read_exact(&mut header)?;
+    let order = ByteOrder {
+        little: header[0] == b'I',
+    };
+    let ifd0 = tiff_directory(reader, order, order.u32(&header[4..]))?;
+    let exif = match ifd0
+        .iter()
+        .find(|entry| order.u16(&entry[..2]) == EXIF_POINTER)
+    {
+        Some(pointer) => tiff_directory(reader, order, order.u32(&pointer[8..]))?,
+        None => Vec::new(),
+    };
+    let ifd0 = read_tag_entries(reader, order, ifd0)?;
+    let exif = read_tag_entries(reader, order, exif)?;
+
+    // Header, IFD0 with the EXIF pointer last, the EXIF directory, then the values.
+    let directory_len = |count: usize| 2 + 12 * count + 4;
+    let exif_offset = 8 + directory_len(ifd0.len() + 1);
+    let mut value_offset = exif_offset + directory_len(exif.len());
+    let to_u32 = |value: usize| u32::try_from(value).map_err(std::io::Error::other);
+    // The EXIF pointer: one LONG (type 4), its offset filled below.
+    let mut pointer = [0_u8; 12];
+    pointer[..2].copy_from_slice(&order.bytes16(EXIF_POINTER));
+    pointer[2..4].copy_from_slice(&order.bytes16(4));
+    pointer[4..8].copy_from_slice(&order.bytes(1));
+    let mut out = header[..4].to_vec();
+    out.extend(order.bytes(8));
+    let mut values = Vec::new();
+    for (entries, extra) in [(ifd0, Some(pointer)), (exif, None)] {
+        let count = entries.len() + usize::from(extra.is_some());
+        out.extend(order.bytes16(u16::try_from(count).map_err(std::io::Error::other)?));
+        for (mut entry, value) in entries {
+            if !value.is_empty() {
+                entry[8..].copy_from_slice(&order.bytes(to_u32(value_offset)?));
+                value_offset += value.len();
+                values.extend(value);
+            }
+            out.extend(entry);
+        }
+        if let Some(mut pointer) = extra {
+            pointer[8..].copy_from_slice(&order.bytes(to_u32(exif_offset)?));
+            out.extend(pointer);
+        }
+        out.extend([0_u8; 4]);
+    }
+    out.extend(values);
+    Ok(out)
+}
+
+/// The 12-byte entries of the TIFF directory at `offset`.
+fn tiff_directory<R: Read + Seek>(
+    reader: &mut R,
+    order: ByteOrder,
+    offset: u32,
+) -> std::io::Result<Vec<[u8; 12]>> {
+    reader.seek(SeekFrom::Start(u64::from(offset)))?;
+    let mut count = [0_u8; 2];
+    reader.read_exact(&mut count)?;
+    let mut entries = vec![[0_u8; 12]; usize::from(order.u16(&count))];
+    for entry in &mut entries {
+        reader.read_exact(entry)?;
+    }
+    Ok(entries)
+}
+
+/// The first entry of each [`READ_TAGS`] tag among `entries`, with its value read when it lies
+/// outside the entry; a value longer than [`MAX_EXIF_BYTES`] or of an unknown type is
+/// dropped.
+fn read_tag_entries<R: Read + Seek>(
+    reader: &mut R,
+    order: ByteOrder,
+    entries: Vec<[u8; 12]>,
+) -> std::io::Result<Vec<TiffEntry>> {
+    let mut kept: Vec<TiffEntry> = Vec::new();
+    for entry in entries {
+        let tag = order.u16(&entry[..2]);
+        if !READ_TAGS.iter().any(|read| read.number() == tag)
+            || kept.iter().any(|(other, _)| order.u16(&other[..2]) == tag)
+        {
+            continue;
+        }
+        let unit: u64 = match order.u16(&entry[2..4]) {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => continue,
+        };
+        let length = u64::from(order.u32(&entry[4..8])) * unit;
+        if length > MAX_EXIF_BYTES {
+            continue;
+        }
+        let mut value = Vec::new();
+        if length > 4 {
+            value = vec![0_u8; usize::try_from(length).map_err(std::io::Error::other)?];
+            reader.seek(SeekFrom::Start(u64::from(order.u32(&entry[8..]))))?;
+            reader.read_exact(&mut value)?;
+        }
+        kept.push((entry, value));
+    }
+    Ok(kept)
+}
+
+/// The EXIF values the focal estimate reads; a tag read here must be in [`READ_TAGS`], or a TIFF
+/// never provides it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct FocalFields {
     focal_mm: Option<f64>,
@@ -503,6 +767,187 @@ mod tests {
             .unwrap();
 
         assert_eq!(exif_focal_estimate(&path, 32, 24).unwrap(), None);
+    }
+
+    /// A classic little-endian TIFF whose IFD0, with `Make` and the EXIF pointer, and EXIF
+    /// directory, with `FocalLength` and `FocalLengthIn35mmFilm`, lie after `pixel_bytes` bytes
+    /// of image data, as libtiff writes them: the header, then what follows the image data.
+    fn tiff_with_exif_after(pixel_bytes: u64) -> (Vec<u8>, Vec<u8>) {
+        let ifd0 = u32::try_from(8 + pixel_bytes).unwrap();
+        let entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            [
+                &tag.to_le_bytes()[..],
+                &kind.to_le_bytes(),
+                &count.to_le_bytes(),
+                &value.to_le_bytes(),
+            ]
+            .concat()
+        };
+        // IFD0: 2 entries; EXIF IFD: 2 entries; then "Acme\0" and the 35/1 rational.
+        let exif_ifd = ifd0 + 2 + 2 * 12 + 4;
+        let make = exif_ifd + 2 + 2 * 12 + 4;
+        let focal = make + 5;
+        let mut tail = Vec::new();
+        tail.extend(2_u16.to_le_bytes());
+        tail.extend(entry(0x010f, 2, 5, make));
+        tail.extend(entry(0x8769, 4, 1, exif_ifd));
+        tail.extend(0_u32.to_le_bytes());
+        tail.extend(2_u16.to_le_bytes());
+        tail.extend(entry(0x920a, 5, 1, focal));
+        tail.extend(entry(0xa405, 3, 1, 50));
+        tail.extend(0_u32.to_le_bytes());
+        tail.extend(b"Acme\0");
+        tail.extend(35_u32.to_le_bytes());
+        tail.extend(1_u32.to_le_bytes());
+        let mut header = b"II*\0".to_vec();
+        header.extend(ifd0.to_le_bytes());
+        (header, tail)
+    }
+
+    /// Reads `inner`, counting the bytes read and failing past `limit`.
+    struct Bounded<R> {
+        inner: R,
+        read: u64,
+        limit: u64,
+    }
+
+    impl<R: std::io::Read> std::io::Read for Bounded<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.read += count as u64;
+            if self.read > self.limit {
+                return Err(std::io::Error::other("read past the limit"));
+            }
+            Ok(count)
+        }
+    }
+
+    impl<R: Seek> Seek for Bounded<R> {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    /// The EXIF of a 1 GiB TIFF, stored sparse, is read without reading its pixels.
+    #[test]
+    fn tiff_exif_is_read_without_reading_the_whole_file() {
+        use std::io::Write;
+        const PIXEL_BYTES: u64 = 1 << 30;
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("large.tif");
+        let (header, tail) = tiff_with_exif_after(PIXEL_BYTES);
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&header).unwrap();
+        file.set_len(8 + PIXEL_BYTES).unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(&tail).unwrap();
+        drop(file);
+
+        let mut reader = BufReader::new(Bounded {
+            inner: File::open(&path).unwrap(),
+            read: 0,
+            limit: 1 << 20,
+        });
+        let exif = read_exif(&mut reader).unwrap();
+
+        // The same fields as `kamadak-exif` reads from the whole file, here a small one.
+        let (header, tail) = tiff_with_exif_after(16);
+        let whole = exif::Reader::new()
+            .read_raw([header, vec![0; 16], tail].concat())
+            .unwrap();
+        for exif in [exif, whole] {
+            assert_eq!(exif_ascii(&exif, exif::Tag::Make).as_deref(), Some("Acme"));
+            let fields = FocalFields::read(&exif, &ExifCameraIdentity::default());
+            assert_eq!(fields.focal_mm, Some(35.0));
+            assert_eq!(fields.focal_35mm, Some(50.0));
+        }
+    }
+
+    /// A sparse file of `gap` zero bytes between `head` and `tail`, read through a [`Bounded`]
+    /// reader that fails past 1 MiB.
+    fn bounded_sparse(root: &Path, head: &[u8], gap: u64, tail: &[u8]) -> BufReader<Bounded<File>> {
+        use std::io::Write;
+        let path = root.join("sparse");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(head).unwrap();
+        file.set_len(head.len() as u64 + gap).unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(tail).unwrap();
+        BufReader::new(Bounded {
+            inner: File::open(&path).unwrap(),
+            read: 0,
+            limit: 1 << 20,
+        })
+    }
+
+    /// The TIFF payload of [`tiff_with_exif_after`], with no image data.
+    fn exif_payload() -> Vec<u8> {
+        let (header, tail) = tiff_with_exif_after(0);
+        [header, tail].concat()
+    }
+
+    fn assert_acme(exif: &exif::Exif) {
+        assert_eq!(exif_ascii(exif, exif::Tag::Make).as_deref(), Some("Acme"));
+        let fields = FocalFields::read(exif, &ExifCameraIdentity::default());
+        assert_eq!(fields.focal_mm, Some(35.0));
+    }
+
+    /// A JPEG is read segment by segment up to its scan: its APP1 `Exif` segment is found, and a
+    /// file whose bytes after SOI are no segment, here 1 GiB of zeros, has no EXIF and is not read
+    /// on.
+    #[test]
+    fn jpeg_exif_is_read_from_its_segments_only() {
+        let root = TempDir::new().unwrap();
+        let payload = exif_payload();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        jpeg.extend([0xFF, 0xE1]);
+        jpeg.extend(u16::try_from(2 + 6 + payload.len()).unwrap().to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(&payload);
+        jpeg.extend([0xFF, 0xDA, 0x00, 0x02]);
+        let mut reader = bounded_sparse(root.path(), &jpeg, 1 << 30, &[0xFF, 0xD9]);
+        assert_acme(&read_exif(&mut reader).unwrap());
+
+        let mut reader = bounded_sparse(root.path(), &[0xFF, 0xD8], 1 << 30, &[0xFF, 0xD9]);
+        let result = read_exif(&mut reader).err();
+        assert!(
+            matches!(result, Some(exif::Error::NotFound(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A PNG is read chunk by chunk up to its image data: its `eXIf` chunk is found, and one longer
+    /// than an EXIF block, here 1 GiB, counts as no EXIF and is not read.
+    #[test]
+    fn png_exif_is_read_from_a_bounded_chunk_only() {
+        const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let root = TempDir::new().unwrap();
+        let chunk = |kind: &[u8], data: &[u8]| {
+            let mut chunk = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+            chunk.extend(kind);
+            chunk.extend(data);
+            chunk.extend([0; 4]);
+            chunk
+        };
+        let png = [
+            SIGNATURE.to_vec(),
+            chunk(b"tEXt", b"Comment\0large file"),
+            chunk(b"eXIf", &exif_payload()),
+            chunk(b"IDAT", &[]),
+        ]
+        .concat();
+        let mut reader = bounded_sparse(root.path(), &png, 1 << 30, &chunk(b"IEND", &[]));
+        assert_acme(&read_exif(&mut reader).unwrap());
+
+        let mut huge = SIGNATURE.to_vec();
+        huge.extend((1_u32 << 30).to_be_bytes());
+        huge.extend(b"eXIf");
+        let mut reader = bounded_sparse(root.path(), &huge, 1 << 30, &[0; 4]);
+        let result = read_exif(&mut reader).err();
+        assert!(
+            matches!(result, Some(exif::Error::NotFound(_))),
+            "{result:?}"
+        );
     }
 
     #[test]
