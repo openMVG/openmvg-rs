@@ -202,7 +202,9 @@ impl WorkspacePolicy {
         if iterative && policy.iterative_maximum_iterations == 0 {
             return Err(SparseBundleAdjustmentError::IterativeSchurIterationsMustBePositive);
         }
-        if iterative
+        // Auto may select retained Schur once it has seen the topology: its tolerance is checked
+        // here, whatever backend it then selects.
+        if (iterative || policy.auto_memory_budget.is_some())
             && !(policy.iterative_relative_tolerance.is_finite()
                 && policy.iterative_relative_tolerance > 0.0
                 && policy.iterative_relative_tolerance < 1.0)
@@ -436,8 +438,8 @@ impl<'a> SparseTopology<'a> {
 }
 
 /// Rank-certificate scratch for a reduced system of `dimension` coordinates: its saved diagonal,
-/// its Jacobi scaling, and two vectors that hold the row sums of the certificate's bound, then
-/// the iterate and the block energies of the near-null search.
+/// its Jacobi scaling, and two vectors that hold the Lanczos vectors of the largest-eigenvalue
+/// estimate, then the iterate and the block energies of the near-null search.
 pub(super) const fn rank_certificate_len(dimension: usize) -> usize {
     dimension.saturating_mul(4)
 }

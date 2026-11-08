@@ -334,7 +334,7 @@ fn refine_in_place(
     let mut initial_metrics = None;
     if !reuse_initial_assembly {
         let (observation_cost, initial_rmse) =
-            schur::metrics(model, poses, points, options.loss, noise);
+            schur::metrics(model, poses, points, options.loss, noise, &[]);
         let initial_cost = observation_cost
             + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
         initial_metrics = Some((initial_cost, initial_rmse));
@@ -463,7 +463,8 @@ fn refine_in_place(
                     workspace,
                 );
                 if initial_metrics.is_none() {
-                    initial_metrics = assembly.objective_metrics(model.observation_count());
+                    initial_metrics = assembly
+                        .objective_metrics(schur::active_observation_count(model, &inactive));
                 }
                 if !assembly.valid {
                     run.reject_failure(StepRejection::Linearization);
@@ -957,14 +958,15 @@ fn refine_in_place(
     };
     let status = run.status(diagnostics.is_well_constrained());
     // A singular undamped point or camera block invalidates observability, not necessarily the
-    // objective at the accepted state.
+    // objective at the accepted state. Both branches measure the points still active, the
+    // domain the final assembly sums.
     let (final_cost, final_rmse) = if final_assembly.valid {
         final_assembly
-            .objective_metrics(model.observation_count())
+            .objective_metrics(schur::active_observation_count(model, &inactive))
             .unwrap_or((f64::INFINITY, f64::INFINITY))
     } else {
         let (observation_cost, final_rmse) =
-            schur::metrics(model, poses, points, options.loss, noise);
+            schur::metrics(model, poses, points, options.loss, noise, &inactive);
         let final_cost = observation_cost
             + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
         (final_cost, final_rmse)

@@ -258,16 +258,28 @@ impl NativeBundleAdjuster {
             || matches!(problem.residual_space(), ResidualSpace::Angular)
             || problem.points().iter().any(|point| point.is_fixed())
         {
-            return Ok(NativePreflight {
-                status: NativePreflightStatus::Proceed,
-                pose_dimension: None,
-                covered_free_pose_count: None,
-                weak_point_count: None,
-                dense_observability_escalation: false,
-            });
+            return Ok(NativePreflight::UNCHECKED);
         }
-        preflight_calibrated(problem)
+        // The probe checks the problem the solve adjusts: the input without the points the solve
+        // sets aside first. An input the solve refuses is not one the probe covers; the solve
+        // reports why.
+        match input_restriction(problem) {
+            Ok((restricted, _)) => preflight_calibrated(restricted.as_ref().unwrap_or(problem)),
+            Err(SolveError::Unsupported(_)) => Ok(NativePreflight::UNCHECKED),
+            Err(error) => Err(error),
+        }
     }
+}
+
+impl NativePreflight {
+    /// The report of a problem the check does not cover: proceed, every count unset.
+    const UNCHECKED: Self = Self {
+        status: NativePreflightStatus::Proceed,
+        pose_dimension: None,
+        covered_free_pose_count: None,
+        weak_point_count: None,
+        dense_observability_escalation: false,
+    };
 }
 
 // The documented automatic budget is the one the sparse workspace plans against.
@@ -284,13 +296,7 @@ fn preflight_calibrated(problem: &BundleProblem) -> Result<NativePreflight, Solv
         || has_wide_angle_camera(&lowered.cameras)
         || !can_probe_scale_representative(problem)
     {
-        return Ok(NativePreflight {
-            status: NativePreflightStatus::Proceed,
-            pose_dimension: None,
-            covered_free_pose_count: None,
-            weak_point_count: None,
-            dense_observability_escalation: false,
-        });
+        return Ok(NativePreflight::UNCHECKED);
     }
     probe_lowered(problem, &lowered)
 }
@@ -373,6 +379,45 @@ fn changes_physical_scale(problem: &BundleProblem) -> Result<bool, SolveError> {
     )
 }
 
+/// The input the first round of [`solve_with_quarantine`] adjusts: `problem` without its free
+/// points seen fewer than twice, on a camera center, or without parallax, `None` when it keeps
+/// every point, and the index in `problem` of each point kept. The preflight probes the same
+/// input.
+///
+/// [`SolveError::Unsupported`] when no point is left, or when the solve would change the physical
+/// scale while holding points out.
+fn input_restriction(
+    problem: &BundleProblem,
+) -> Result<(Option<BundleProblem>, Vec<usize>), SolveError> {
+    let input_view_poses = problem.input_view_poses().map_err(|view| {
+        SolveError::Unsupported(format!(
+            "view {view}'s composed camera center is not finite"
+        ))
+    })?;
+    let degenerate: BTreeSet<usize> =
+        quarantine::degenerate_input_points(problem, &input_view_poses)
+            .into_iter()
+            .collect();
+    if degenerate.len() == problem.points().len() {
+        return Err(SolveError::Unsupported(
+            "no point can be adjusted: every point is seen fewer than twice or without parallax"
+                .to_owned(),
+        ));
+    }
+    if degenerate.is_empty() {
+        return Ok((None, (0..problem.points().len()).collect()));
+    }
+    let (restricted, kept) = problem
+        .without_points(None, &degenerate)
+        .map_err(|error| SolveError::Internal(error.to_string()))?;
+    if changes_physical_scale(problem)? {
+        return Err(SolveError::Unsupported(
+            "native BA cannot change its physical baseline while holding out points".to_owned(),
+        ));
+    }
+    Ok((Some(restricted), kept))
+}
+
 /// One round of [`solve_with_quarantine`]: the solve of a problem with the held intrinsic groups
 /// fixed at their values in it, its report counting the earlier work of discarded rounds.
 type SolveRound<'a> = dyn Fn(
@@ -413,38 +458,11 @@ fn solve_with_quarantine(
 ) -> Result<Solution, SolveError> {
     config.validate()?;
     validate_sensors(problem)?;
-    let input_view_poses = problem.input_view_poses().map_err(|view| {
-        SolveError::Unsupported(format!(
-            "view {view}'s composed camera center is not finite"
-        ))
-    })?;
-    let input_degenerate: BTreeSet<usize> =
-        quarantine::degenerate_input_points(problem, &input_view_poses)
-            .into_iter()
-            .collect();
-    if input_degenerate.len() == problem.points().len() {
-        return Err(SolveError::Unsupported(
-            "no point can be adjusted: every point is seen fewer than twice or without parallax"
-                .to_owned(),
-        ));
-    }
     // The input without its degenerate points, until a round's problem replaces it: at most one
     // restricted copy of `problem` stays alive across rounds.
-    let (mut input_restriction, mut kept) = if input_degenerate.is_empty() {
-        (None, (0..problem.points().len()).collect())
-    } else {
-        let (restricted, kept) = problem
-            .without_points(None, &input_degenerate)
-            .map_err(|error| SolveError::Internal(error.to_string()))?;
-        (Some(restricted), kept)
-    };
-    let mut quarantined = input_degenerate.len();
+    let (mut input_restriction, mut kept) = input_restriction(problem)?;
+    let mut quarantined = problem.points().len() - kept.len();
     let changes_physical_scale = changes_physical_scale(problem)?;
-    if changes_physical_scale && quarantined > 0 {
-        return Err(SolveError::Unsupported(
-            "native BA cannot change its physical baseline while holding out points".to_owned(),
-        ));
-    }
     // A re-solve after a quarantine warm-starts from the round before it, so a short budget
     // suffices unless that round rejected a trial state.
     let short =

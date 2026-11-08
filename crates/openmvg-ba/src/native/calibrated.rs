@@ -85,6 +85,7 @@ pub(super) fn solve_angular(
         workspace_options(config),
     )
     .map_err(map_native_error)?
+    .single_use()
     .resuming(config.resumes());
     let options = solver_options(problem, config)?;
     workspace = workspace.with_input_copy_for(options);
@@ -106,6 +107,11 @@ pub(super) fn solve_angular(
         crate::numerics::refine::NoiseModel::Unit,
     )
     .map_err(map_native_error)?;
+    // The solve's final rank certificate is the last to read the workspace storage: keep what the
+    // solution reads from it and release the workspace before the solution is built.
+    let rank_deficient_poses = rank_deficient_poses(&lowered, &workspace);
+    let sensor_certificate = sensor_certificate(problem, &lowered, &workspace);
+    drop(workspace);
     let solution = raise(
         problem,
         &lowered,
@@ -113,11 +119,8 @@ pub(super) fn solve_angular(
         None,
         super::unobserved_free_intrinsics(problem),
     )?
-    .with_rank_deficient_poses(rank_deficient_poses(&lowered, &workspace));
-    Ok(with_sensor_certificate(
-        solution,
-        sensor_certificate(problem, &lowered, &workspace),
-    ))
+    .with_rank_deficient_poses(rank_deficient_poses);
+    Ok(with_sensor_certificate(solution, sensor_certificate))
 }
 
 impl Lowered {

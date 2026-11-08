@@ -952,7 +952,7 @@ fn check_assembled_gradient(
         DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
     let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
     let total_cost = |poses: &[RelativePose], points: &[[f64; 3]]| -> f64 {
-        let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit);
+        let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit, &[]);
         observation_cost + prior_cost(model, poses, points, priors).expect("prior camera exists")
     };
 

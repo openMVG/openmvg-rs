@@ -327,7 +327,8 @@ pub(super) struct SensorEdgesMut<'a> {
 }
 
 impl SensorEdgesMut<'_> {
-    /// The edge between `block` and sensor block `sensor_block`, if any.
+    /// The edge between `block` and sensor block `sensor_block`, if any. A sensor's edges are
+    /// unique and ascending by block, so a binary search finds it in the log of its degree.
     #[inline]
     fn edge(&mut self, block: usize, sensor_block: usize) -> Option<&mut SensorEdge> {
         let sensor = sensor_block.checked_sub(self.first_block)?;
@@ -337,10 +338,11 @@ impl SensorEdgesMut<'_> {
             .get(sensor + 1)
             .copied()
             .unwrap_or(self.edges.len());
-        self.edges
-            .get_mut(start..end)?
-            .iter_mut()
-            .find(|edge| edge.row_block == block)
+        let edges = self.edges.get_mut(start..end)?;
+        let index = edges
+            .binary_search_by_key(&block, |edge| edge.row_block)
+            .ok()?;
+        edges.get_mut(index)
     }
 }
 

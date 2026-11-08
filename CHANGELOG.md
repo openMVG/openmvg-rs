@@ -127,6 +127,10 @@ solves again instead of rejecting its full bundle adjustment.
   reconstruction, on the multi-view solver, with its stop tests, weak-point handling and rank
   certificate; their results change slightly, and their `SolveDiagnostics::linear_solver` names
   the solver that ran instead of always `Direct`.
+- The iterative camera solver assembles a rig with free sensors in time logarithmic, not
+  linear, in the number of body poses each sensor is seen at; results are unchanged.
+- A native solve with angular residuals no longer holds the iterative solver's retained rows
+  and the final rank check's factor at the same time, which lowers its peak memory.
 
 #### `openmvg-sfm`
 
@@ -197,7 +201,11 @@ solves again instead of rejecting its full bundle adjustment.
 - The rank certificate no longer reports full rank on a camera system with an exact null
   direction, such as a camera that sees too few points for its free intrinsics: such
   self-calibrating solves, and calibrated ones with the iterative solver, end `Degenerate` with
-  `Observability::RankDeficient`, whatever the units of the scene.
+  `Observability::RankDeficient`, whatever the units of the scene. The certificate counts an
+  eigenvalue of the system scaled to a unit diagonal as zero at or below 64·ε·D·λmax, with λmax
+  estimated, not bounded, by a Lanczos iteration from a fixed pseudo-random start: the estimate
+  falls more than 13% short only for a start that a random draw picks with probability below
+  10⁻⁶.
 - Self-calibration certifies every required intrinsic block at the state it returns, with every
   refined camera valid and without the points it quarantines, and a block held in a re-solve
   keeps its input values, as `IntrinsicCertification::Required` documents.
@@ -221,6 +229,19 @@ solves again instead of rejecting its full bundle adjustment.
 - With `unstable-internals`, a sparse `Auto` workspace whose recomputed rows exceed its budget
   still takes them and reports `SparseExecutionReason::LowestMemoryBackend` instead of
   `CachedRetainedExceedsBudget`, which says they fit.
+- The native preflight probes the problem the solve adjusts, without the free points the solve
+  sets aside, so a free point seen once no longer fails the preflight of a problem the solve
+  accepts. When the solve would refuse the input, the preflight reports `Proceed` without counts.
+- A solve whose post-solve observability probe does not certify its subset takes its
+  `ObservabilityDiagnostics` from the final rank check, or reports none, where it gave a pose
+  rank of zero, even next to `Observability::FullRank`.
+- With `unstable-internals`, a fixed-baseline gauge camera out of range returns
+  `MultiViewBundleAdjustmentError::InvalidGaugeCamera` from the fixed-block validation instead of
+  panicking.
+- With `unstable-internals`, a sparse `Auto` workspace refuses a malformed iterative tolerance
+  with `SparseBundleAdjustmentError::IterativeSchurToleranceInvalid` whatever solver it selects.
+- With `unstable-internals`, the final cost and RMSE of a sparse solve with point deactivation
+  cover the observations of the points still active, where the RMSE divided by every observation.
 
 ## [0.1.0] - 2026-10-24
 

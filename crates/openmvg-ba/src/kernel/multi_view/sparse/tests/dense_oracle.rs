@@ -2684,6 +2684,92 @@ fn a_deactivated_point_the_final_cameras_place_comes_back() {
     }
 }
 
+/// The final cost and RMSE measure the observations of the points still in the objective: a
+/// point out at the end leaves both the sum and the count of the RMSE, whose four observations,
+/// 40 px off, would otherwise dominate it. The residuals of the other points carry
+/// deterministic noise up to 0.1 px, so the RMSE is not zero and dividing by the 256
+/// observations instead of the 252 active would show.
+#[test]
+fn the_final_metrics_measure_the_points_still_active() {
+    let mut fixture = fixture(8, 64, 4);
+    let point = 7;
+    let out = fixture.offsets[point]..fixture.offsets[point + 1];
+    for (index, observation) in fixture.observations.iter_mut().enumerate() {
+        let shift = if out.contains(&index) { 40.0 } else { 0.1 };
+        observation.point[0] += shift * (0.37 * index as f64).sin();
+        observation.point[1] += shift * (0.41 * index as f64).cos();
+    }
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let gauge = ScaleGauge::FixedBaseline { camera: 1 };
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.poses.len(), measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the fixture topology is valid")
+    .with_point_deactivation()
+    .with_points_deactivated_for_test(&[point]);
+    let (mut poses, mut points) = (fixture.poses.clone(), fixture.points.clone());
+    let report = refine_ba_multi_view_sparse_with_factors(
+        &mut poses,
+        &mut points,
+        &mut [],
+        measurements,
+        gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
+        &mut workspace,
+        Options::l2(100),
+        NoiseModel::Unit,
+    )
+    .expect("the fixture is a valid problem");
+    assert_eq!(workspace.deactivated_points(), [point], "{report:#?}");
+    let (mut squared, mut count) = (0.0, 0usize);
+    for (index, observation) in fixture.observations.iter().enumerate() {
+        if out.contains(&index) {
+            continue;
+        }
+        let track = fixture.offsets.partition_point(|&start| start <= index) - 1;
+        let seen = transform(&poses[observation.camera], &points[track]);
+        let pixel = [
+            FOCAL[0] * seen[0] / seen[2] + PRINCIPAL[0],
+            FOCAL[1] * seen[1] / seen[2] + PRINCIPAL[1],
+        ];
+        squared +=
+            (pixel[0] - observation.point[0]).powi(2) + (pixel[1] - observation.point[1]).powi(2);
+        count += 1;
+    }
+    assert_eq!(count, 252);
+    let rmse = (squared / (2 * count) as f64).sqrt();
+    assert!(
+        (report.final_rmse - rmse).abs() <= 1e-9 * rmse,
+        "{} != {rmse}",
+        report.final_rmse
+    );
+    assert!(
+        (report.final_cost - 0.5 * squared).abs() <= 1e-9 * squared,
+        "{} != {}",
+        report.final_cost,
+        0.5 * squared
+    );
+    // The fallback of an invalid final assembly measures the same domain.
+    let mut inactive = vec![false; points.len()];
+    inactive[point] = true;
+    let (cost, fallback_rmse) = crate::kernel::multi_view::schur::metrics(
+        ObservationModel::from(measurements),
+        &poses,
+        &points,
+        Loss::L2,
+        NoiseModel::Unit,
+        &inactive,
+    );
+    assert!((fallback_rmse - rmse).abs() <= 1e-9 * rmse);
+    assert!((cost - 0.5 * squared).abs() <= 1e-9 * squared);
+}
+
 /// A solve never returns a state that costs more than its input in its own loss. The L2 warm-up
 /// before the Cauchy stage pulls the cameras towards the outliers, and descent bounds nothing
 /// across stages: warm-started at the Cauchy minimum (256.00) of a scene with outliers on every

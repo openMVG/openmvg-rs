@@ -44,28 +44,12 @@ pub(super) fn solve_report(
     )
     .with_step_rejections(report.step_rejections)
     .with_linear_solver(linear_solver(report.execution_decision.selected_backend()));
-    if let Some(preflight) = preflight {
-        let pose_dimension = preflight.pose_dimension.ok_or_else(|| {
-            SolveError::Internal("fixed-rotation probe omitted pose dimension".to_owned())
-        })?;
-        let weak_point_count = preflight.weak_point_count.ok_or_else(|| {
-            SolveError::Internal("fixed-rotation probe omitted weak-point count".to_owned())
-        })?;
-        let pose_rank = if matches!(preflight.status, NativePreflightStatus::Proceed)
-            && (!preflight.dense_observability_escalation
-                || matches!(
-                    observability,
-                    Observability::FullRank | Observability::OnlyExpectedGauge
-                )) {
-            pose_dimension
-        } else {
-            0
-        };
-        let details =
-            ObservabilityDiagnostics::try_new(pose_rank, pose_dimension, weak_point_count)
-                .map_err(|error| SolveError::Internal(error.to_string()))?;
-        diagnostics = diagnostics.with_observability_details(details);
-    } else if let Some(details) = assessed_observability_details(report, observability) {
+    if let Some(details) = observability_details(
+        preflight,
+        observability,
+        report.diagnostics.pose_dimension,
+        report.diagnostics.weak_point_count,
+    )? {
         diagnostics = diagnostics.with_observability_details(details);
     }
     // The kernel's RMSE averages over residual components, two per observation; the report's
@@ -82,23 +66,65 @@ pub(super) fn solve_report(
     .map_err(|error| SolveError::Internal(error.to_string()))
 }
 
-/// Observability details for a solve that ran no fixed-rotation probe, such as one over angular
-/// residuals, from the exact rank assessment of its final reduced camera system.
+/// The observability details of a solve whose certified `observability` is known: those of the
+/// post-solve `preflight` when it ran and certified its track subset, else those of the exact
+/// rank assessment of the final reduced camera system, of `reduced_dimension` coordinates with
+/// `weak_point_count` weak points. A probe that did not certify its subset measured no rank: its
+/// details are not reported, and the solve's own assessment supplies them when it ran.
+pub(super) fn observability_details(
+    preflight: Option<NativePreflight>,
+    observability: Observability,
+    reduced_dimension: usize,
+    weak_point_count: usize,
+) -> Result<Option<ObservabilityDiagnostics>, SolveError> {
+    if let Some(preflight) = preflight {
+        let pose_dimension = preflight.pose_dimension.ok_or_else(|| {
+            SolveError::Internal("fixed-rotation probe omitted pose dimension".to_owned())
+        })?;
+        let probe_weak_point_count = preflight.weak_point_count.ok_or_else(|| {
+            SolveError::Internal("fixed-rotation probe omitted weak-point count".to_owned())
+        })?;
+        let subset_certified = matches!(preflight.status, NativePreflightStatus::Proceed)
+            && (!preflight.dense_observability_escalation
+                || matches!(
+                    observability,
+                    Observability::FullRank | Observability::OnlyExpectedGauge
+                ));
+        if subset_certified {
+            return ObservabilityDiagnostics::try_new(
+                pose_dimension,
+                pose_dimension,
+                probe_weak_point_count,
+            )
+            .map(Some)
+            .map_err(|error| SolveError::Internal(error.to_string()));
+        }
+    }
+    Ok(assessed_observability_details(
+        observability,
+        reduced_dimension,
+        weak_point_count,
+    ))
+}
+
+/// Observability details from the exact rank assessment of a final reduced camera system of
+/// `reduced` coordinates, for a solve that ran no fixed-rotation probe, such as one over angular
+/// residuals, or whose probe did not certify its subset.
 ///
 /// The reduced dimension drops the independent scale null that a free gauge leaves. `None` when
 /// the assessment was disabled or the system is empty.
 fn assessed_observability_details(
-    report: &SparseBundleAdjustmentReport,
     observability: Observability,
+    reduced: usize,
+    weak_point_count: usize,
 ) -> Option<ObservabilityDiagnostics> {
-    let reduced = report.diagnostics.pose_dimension;
     let (rank, dimension) = match observability {
         Observability::FullRank => (reduced, reduced),
         Observability::OnlyExpectedGauge => (reduced.checked_sub(1)?, reduced.checked_sub(1)?),
         Observability::RankDeficient => (0, reduced),
         Observability::NotAssessed => return None,
     };
-    ObservabilityDiagnostics::try_new(rank, dimension, report.diagnostics.weak_point_count).ok()
+    ObservabilityDiagnostics::try_new(rank, dimension, weak_point_count).ok()
 }
 
 /// The observability of a solve whose exact rank assessment is `rank`, or, when that did not run,

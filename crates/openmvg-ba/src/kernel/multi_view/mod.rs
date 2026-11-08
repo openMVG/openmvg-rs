@@ -109,7 +109,9 @@
 //! differ in their variable layout, their execution estimates and the point work
 //! their shards balance. Both certify the final rank by one test: the undamped
 //! reduced system, scaled to a unit diagonal, must factor after a shift of
-//! `64 ε D R`, with `R` its largest absolute row sum, an upper bound on `λmax`.
+//! `64 ε D λmax`. `λmax` is an estimate, not a bound: a Lanczos iteration from a
+//! fixed pseudo-random start approaches it from below, and falls more than 13%
+//! short only for a start that a random draw picks with probability below 10⁻⁶.
 //!
 //! The retained solver applies `S x = U x − Σᵢ Wᵢ V̂ᵢ⁻¹ Wᵢᵀ x` point by point,
 //! from cached `V̂ᵢ⁻¹ Wᵢᵀ` rows (`f64` or `f32`) or rows recomputed per

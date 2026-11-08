@@ -771,6 +771,51 @@ fn fixing_one_point_keeps_the_point_steps_of_the_self_calibrating_direct_estimat
     assert!(free - fixed < point_count * point_step_bytes);
 }
 
+/// Auto checks the tolerance of retained Schur before it selects a backend: a malformed one is
+/// refused even by a small topology, whose valid workspace selects the direct solver.
+#[test]
+fn auto_rejects_a_malformed_iterative_tolerance_whatever_backend_it_selects() {
+    use crate::kernel::multi_view::sparse::api::{
+        SparseExecutionBackend, SparseWorkspaceMemoryBudget,
+    };
+    let observations: Vec<_> = (0..4)
+        .flat_map(|_| (0..3).map(|camera| PixelObservation::new(camera, [0.0; 2])))
+        .collect();
+    let point_offsets: Vec<_> = (0..=4).map(|point| 3 * point).collect();
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 3];
+    let workspace = |tolerance| {
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(
+                3,
+                MultiViewMeasurements::FixedPerspective {
+                    observations: &observations,
+                    point_offsets: &point_offsets,
+                    cameras: &cameras,
+                },
+                ScaleGauge::FixedBaseline { camera: 1 },
+            ),
+            SparseWorkspaceOptions::auto_with_iterative_relative_tolerance(
+                SparseWorkspaceMemoryBudget::Auto,
+                tolerance,
+            ),
+        )
+    };
+    for tolerance in [f64::NAN, 0.0, -0.1, 1.0, f64::INFINITY] {
+        assert!(
+            matches!(
+                workspace(tolerance),
+                Err(SparseBundleAdjustmentError::IterativeSchurToleranceInvalid)
+            ),
+            "tolerance {tolerance} must be rejected"
+        );
+    }
+    let valid = workspace(0.1).expect("a valid tolerance builds the workspace");
+    assert_eq!(
+        valid.execution_decision().selected_backend(),
+        SparseExecutionBackend::DirectLlt
+    );
+}
+
 fn assert_scatter_matches_pattern(pattern: &SymmetricPattern, scatter: &SparseScatter) {
     let column_pointers = pattern.column_pointers();
     for column in 0..pattern.dimension() {

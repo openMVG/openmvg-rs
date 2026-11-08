@@ -28,7 +28,9 @@ pub(super) use assembly::{assemble_retained_range, assemble_retained_range_trans
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use diagnostics::diagnostics_with_expected_nullity;
 #[cfg(feature = "faer")]
-pub(super) use diagnostics::{expected_gauge_nullity, metrics, observation_cost};
+pub(super) use diagnostics::{
+    active_observation_count, expected_gauge_nullity, metrics, observation_cost,
+};
 #[cfg(feature = "unstable-internals")]
 pub(super) use layout::configure_grouped_layout_with_fixed;
 #[cfg(test)]

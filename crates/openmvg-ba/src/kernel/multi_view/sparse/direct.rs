@@ -6,6 +6,7 @@
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::CameraPoseVariables;
 use crate::numerics::sparse::{SparseCholesky, SymmetricPattern};
+use openmvg_core::{AlgorithmRng, RunSeed};
 
 use super::super::schur::{
     HessianAccumulator, add_block_scalar, add_gram_scalar, add_scaled_pair, parameter_run_end,
@@ -282,22 +283,22 @@ pub(super) fn solve_factored_right_hand_side(workspace: &mut SparseWorkspaceCore
 
 /// The certificate floors each diagonal at `RANK_TOLERANCE_FACTOR * eps` times the unreduced
 /// curvature of its coordinate before scaling, and counts an eigenvalue of the Jacobi-scaled
-/// system as zero at or below `RANK_TOLERANCE_FACTOR * eps * D * R`, `R` the bound of
-/// [`shifted_factorization`] on its largest eigenvalue.
+/// system as zero at or below `RANK_TOLERANCE_FACTOR * eps * D * lambda_max`, with `lambda_max`
+/// the estimate of [`scaled_largest_eigenvalue`].
 const RANK_TOLERANCE_FACTOR: f64 = 64.0;
 
 /// Certify the rank of the assembled reduced camera system against its expected gauge nullity.
 ///
 /// It runs on the final undamped assembly `A` of a direct or retained solve, and on the
 /// assembly of a covariance query. The certificate is an inertia test on the Jacobi-scaled
-/// system `S A S`, whose diagonal is one: it bounds the largest eigenvalue by the largest
-/// absolute row sum `R` of `S A S` and asks whether `S A S − τ I`, with τ = 64·ε·D·max(R, 1), is
-/// positive definite. By Sylvester's law of inertia, that holds exactly when every eigenvalue of
-/// `S A S` exceeds τ. `R` is at least the spectral radius, so τ is at least the cutoff
-/// 64·ε·D·λmax of the dense spectral rank: the certificate never counts an eigenvalue at or below
-/// that cutoff, and counts one as zero up to R / λmax times above it. A bare LLT has no margin:
-/// on a system with an exact null direction its last pivot is rounding of either sign, so it can
-/// report full rank.
+/// system `S A S`, whose diagonal is one: it estimates the largest eigenvalue λmax by a Lanczos
+/// iteration ([`scaled_largest_eigenvalue`]) and asks whether `S A S − τ I`, with
+/// τ = 64·ε·D·max(λmax, 1), is positive definite. By Sylvester's law of inertia, that holds
+/// exactly when every eigenvalue of `S A S` exceeds τ, the cutoff below which the dense spectral
+/// rank counts an eigenvalue as zero. The estimate approaches λmax from below, within 13% as
+/// [`LANCZOS_STEPS`] states, so the certificate can pass an eigenvalue up to 13% below the exact
+/// cutoff, and never one below 0.87 times it. A bare LLT has no margin: on a system with an exact
+/// null direction its last pivot is rounding of either sign, so it can report full rank.
 ///
 /// Each coordinate is scaled by its own diagonal, floored at 64·ε times the coordinate's
 /// unreduced curvature: the workspace's damping diagonal, the curvature before point elimination,
@@ -310,7 +311,7 @@ const RANK_TOLERANCE_FACTOR: f64 = 64.0;
 /// The certificate works on the values in place and restores their diagonal bit for bit; it runs
 /// on one thread, in the scratch reserved at construction. A failed certificate then searches for
 /// its near-null direction ([`near_null_cameras`]) in the same scratch and factor, with the
-/// certificate's scaling and bound; it allocates at most the lists of cameras and free sensors,
+/// certificate's scaling and estimate; it allocates at most the lists of cameras and free sensors,
 /// and leaves the factor discarded, as the failed factorization left it. A certificate that
 /// passes leaves the factor of its shifted system, which [`sensor_marginals`] reads.
 pub(super) fn certify_camera_rank(
@@ -379,7 +380,7 @@ enum RankCutoff {
     /// Some eigenvalue does not. The scratch holds the saved diagonal, then the Jacobi scaling.
     NotExceeded(Cutoff),
     /// The test could not run: the storage does not match the pattern, a diagonal entry is
-    /// missing, a value or the bound is not finite, or an unreduced curvature is not positive
+    /// missing, a value or the estimate is not finite, or an unreduced curvature is not positive
     /// and finite.
     Refused,
 }
@@ -387,15 +388,15 @@ enum RankCutoff {
 /// The numbers a failed inertia test used, which the near-null search reuses.
 #[derive(Clone, Copy)]
 struct Cutoff {
-    /// max(R, 1), with `R` the largest absolute row sum of `S A S`, a bound on its eigenvalues.
+    /// max(λmax, 1), with λmax the estimate of the largest eigenvalue of `S A S`.
     largest_eigenvalue: f64,
-    /// τ = 64·ε·D·max(R, 1).
+    /// τ = 64·ε·D·max(λmax, 1).
     shift: f64,
 }
 
 /// Test whether every eigenvalue of the Jacobi-scaled symmetric matrix `values`, after the
 /// unreduced curvature `curvature[anchor]` is added to the diagonal entry `anchor`, exceeds
-/// 64·ε·D·max(R, 1), `D` being the dimension of `cholesky`'s pattern.
+/// 64·ε·D·max(λmax, 1), `D` being the dimension of `cholesky`'s pattern.
 ///
 /// `curvature` holds the unreduced curvature of each coordinate, against which
 /// [`shifted_factorization`] floors its diagonal. The diagonal of `values` changes during the
@@ -439,15 +440,13 @@ fn rank_cutoff(
 }
 
 /// Test whether `S A S − τ I` is positive definite, for the matrix `A` of `values` on
-/// `cholesky`'s pattern, its Jacobi scaling `S` and τ = 64·ε·D·max(R, 1).
+/// `cholesky`'s pattern, its Jacobi scaling `S` and τ = 64·ε·D·max(λmax, 1).
 ///
-/// `S` scales coordinate i by `1 / sqrt(max(a_ii, 64·ε·curvature[i]))`. `R` is the largest
-/// absolute row sum of `S A S`, which bounds the modulus of every eigenvalue of a symmetric
-/// matrix (Gershgorin), from one pass over the stored entries: an entry below the diagonal
-/// counts in its row and in its column. The factorization takes the congruent `A − τ S⁻²`
-/// instead: congruence by the positive diagonal `S` keeps the inertia, so only the diagonal of
-/// `values` changes. `vectors` holds `3 * D` values of scratch: it keeps the diagonal of `S` in
-/// its first `D`, and the row sums take the next `D`.
+/// `S` scales coordinate i by `1 / sqrt(max(a_ii, 64·ε·curvature[i]))`, and λmax comes from
+/// [`scaled_largest_eigenvalue`] on `S A S`, applied without forming it. The factorization takes
+/// the congruent `A − τ S⁻²` instead: congruence by the positive diagonal `S` keeps the inertia,
+/// so only the diagonal of `values` changes. `vectors` holds `3 * D` values of scratch: it keeps
+/// the diagonal of `S` in its first `D`, and the Lanczos iteration uses the other `2 * D`.
 fn shifted_factorization(
     cholesky: &mut SparseCholesky,
     values: &mut [f64],
@@ -458,7 +457,7 @@ fn shifted_factorization(
     let dimension = pattern.dimension();
     let (column_pointers, row_indices) = (pattern.column_pointers(), pattern.row_indices());
     let (scale, vectors) = vectors.split_at_mut(dimension);
-    let row_sums = &mut vectors[..dimension];
+    let (x, product) = vectors.split_at_mut(dimension);
 
     for ((column, scale), &curvature) in scale.iter_mut().enumerate().zip(curvature) {
         let Some(slot) = sparse_position(pattern, column, column) else {
@@ -474,24 +473,12 @@ fn shifted_factorization(
         }
     }
 
-    row_sums.fill(0.0);
-    for column in 0..dimension {
-        for index in column_pointers[column]..column_pointers[column + 1] {
-            let row = row_indices[index];
-            if row < column {
-                continue;
-            }
-            let magnitude = (values[index] * scale[row] * scale[column]).abs();
-            row_sums[column] += magnitude;
-            if row != column {
-                row_sums[row] += magnitude;
-            }
-        }
-    }
-    if !row_sums.iter().all(|sum| sum.is_finite()) {
+    let estimate =
+        scaled_largest_eigenvalue(column_pointers, row_indices, values, scale, x, product);
+    if !estimate.is_finite() {
         return RankCutoff::Refused;
     }
-    let largest_eigenvalue = row_sums.iter().copied().fold(1.0, f64::max);
+    let largest_eigenvalue = estimate.max(1.0);
     let shift = RANK_TOLERANCE_FACTOR * f64::EPSILON * dimension as f64 * largest_eigenvalue;
     for (column, &curvature) in curvature.iter().enumerate() {
         if let Some(slot) = sparse_position(pattern, column, column) {
@@ -505,6 +492,170 @@ fn shifted_factorization(
             largest_eigenvalue,
             shift,
         })
+    }
+}
+
+/// Lanczos steps of the largest-eigenvalue estimate, the number that reaches its accuracy target.
+///
+/// The target is a relative accuracy of 13%. For a positive semidefinite matrix of `D` coordinates
+/// and a start drawn uniformly from the sphere, the largest Ritz value after k steps lies more
+/// than a fraction ε below λmax with probability at most 1.648·√D·exp(−√ε·(2k − 1)), whatever the
+/// spectrum (Kuczyński and Woźniakowski, 1992). For k = 30 and ε = 13%, that is
+/// 1.648·10³·exp(−59·0.3606) < 10⁻⁶ up to 10⁶ coordinates. A stop on the change of the estimate
+/// has no such guarantee: an iteration whose start barely touches the top eigenvector rests on a
+/// lower eigenvalue first, and changes too little to tell. 13% is ample: an estimate that low
+/// lowers the cutoff by 13%, small beside the factor 64 that puts the cutoff above rounding, and a
+/// system whose smallest eigenvalue lies 23% below the cutoff, such as one that a start vector
+/// orthogonal to the top eigenvector would pass, is still rejected.
+const LANCZOS_STEPS: usize = 30;
+
+/// Seed of the start vector of the largest-eigenvalue estimate.
+const LARGEST_EIGENVALUE_SEED: u64 = 0x6c6d_6178_7374_6172;
+
+/// λmax(S A S) for the symmetric `A` whose lower triangle `values` lies on the compressed columns
+/// `column_pointers` and `row_indices`, and the diagonal `scale` of `S`, by the Lanczos iteration.
+///
+/// The start vector draws each coordinate from a standard normal distribution with
+/// [`AlgorithmRng`] and a fixed seed, so its direction is uniform on the sphere and no structured
+/// direction, such as two alike cameras moving apart, is orthogonal to it. Each step applies
+/// `S A S` without forming it and extends the tridiagonal matrix `T` whose eigenvalues, the Ritz
+/// values, approximate those of `S A S` from within its spectrum; the estimate is the largest
+/// eigenvalue of `T` after [`LANCZOS_STEPS`] steps, `D` steps, or the step whose Krylov space is
+/// invariant, at which `T` holds exact eigenvalues. The largest Ritz value approaches λmax from
+/// below and lies within 13% of it as [`LANCZOS_STEPS`] states. The iteration keeps two vectors
+/// and does not reorthogonalize: rounding then repeats converged Ritz values as copies, which
+/// leaves the largest one in place.
+///
+/// Every product and sum runs serially in a fixed order, so the bits depend on the matrix alone.
+/// `x` and `product` hold `D` values of scratch, and `T` lives on the stack. A value that is not
+/// finite returns NaN.
+fn scaled_largest_eigenvalue(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    scale: &[f64],
+    x: &mut [f64],
+    product: &mut [f64],
+) -> f64 {
+    let norm = |vector: &[f64]| vector.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let mut random = AlgorithmRng::new(RunSeed::from_u64(LARGEST_EIGENVALUE_SEED));
+    for value in x.iter_mut() {
+        *value = f64::from(random.standard_normal_f32());
+    }
+    let start = norm(x);
+    if !(start.is_finite() && start > 0.0) {
+        return 0.0;
+    }
+    for value in x.iter_mut() {
+        *value /= start;
+    }
+    product.fill(0.0);
+    let (mut alphas, mut betas) = ([0.0; LANCZOS_STEPS], [0.0; LANCZOS_STEPS]);
+    let (mut steps, mut beta, mut size) = (0, 0.0, 0.0_f64);
+    while steps < LANCZOS_STEPS.min(x.len()) {
+        // `product` holds the previous Lanczos vector: it becomes S A S x − β · previous.
+        for value in product.iter_mut() {
+            *value *= -beta;
+        }
+        scaled_symmetric_product_add(column_pointers, row_indices, values, scale, x, product);
+        let alpha = x
+            .iter()
+            .zip(product.iter())
+            .map(|(x, p)| x * p)
+            .sum::<f64>();
+        for (value, &x) in product.iter_mut().zip(x.iter()) {
+            *value -= alpha * x;
+        }
+        let next = norm(product);
+        if !(alpha.is_finite() && next.is_finite()) {
+            return f64::NAN;
+        }
+        (alphas[steps], betas[steps]) = (alpha, next);
+        steps += 1;
+        size = size.max(alpha.abs() + beta + next);
+        if next <= f64::EPSILON * size {
+            break;
+        }
+        for (x, product) in x.iter_mut().zip(product.iter_mut()) {
+            (*x, *product) = (*product / next, *x);
+        }
+        beta = next;
+    }
+    largest_tridiagonal_eigenvalue(&alphas[..steps], &betas[..steps.saturating_sub(1)])
+}
+
+/// Add `S A S x` to `y`, for the symmetric `A` whose lower triangle `values` lies on the
+/// compressed columns `column_pointers` and `row_indices` and the diagonal `scale` of `S`;
+/// entries above the diagonal are ignored.
+fn scaled_symmetric_product_add(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    scale: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
+    for column in 0..x.len() {
+        let z_column = scale[column] * x[column];
+        let mut sum = 0.0;
+        for index in column_pointers[column]..column_pointers[column + 1] {
+            let row = row_indices[index];
+            if row > column {
+                y[row] += scale[row] * values[index] * z_column;
+                sum += values[index] * scale[row] * x[row];
+            } else if row == column {
+                sum += values[index] * z_column;
+            }
+        }
+        y[column] += scale[column] * sum;
+    }
+}
+
+/// The largest eigenvalue of the symmetric tridiagonal matrix with diagonal `alphas` and
+/// off-diagonal `betas`, one shorter, or 0 when it is empty.
+///
+/// Bisection on the Sturm count, the number of negative pivots of `T − x I`, which counts the
+/// eigenvalues below `x`, between the largest diagonal entry, which the largest eigenvalue is at
+/// least, and the largest Gershgorin row bound, which it is at most. It returns the lower end of
+/// the final interval, two adjacent floating-point numbers apart.
+fn largest_tridiagonal_eigenvalue(alphas: &[f64], betas: &[f64]) -> f64 {
+    if alphas.is_empty() {
+        return 0.0;
+    }
+    let off_diagonal = |index: usize| {
+        let before = index
+            .checked_sub(1)
+            .map_or(0.0, |before| betas[before].abs());
+        before + betas.get(index).map_or(0.0, |beta| beta.abs())
+    };
+    let (mut lower, mut upper) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (index, &alpha) in alphas.iter().enumerate() {
+        lower = lower.max(alpha);
+        upper = upper.max(alpha + off_diagonal(index));
+    }
+    let below = |x: f64| {
+        let mut pivot = 1.0;
+        let mut count = 0;
+        for (index, &alpha) in alphas.iter().enumerate() {
+            let coupling = index.checked_sub(1).map_or(0.0, |before| betas[before]);
+            pivot = alpha - x - coupling * coupling / pivot;
+            if pivot == 0.0 {
+                pivot = f64::MIN_POSITIVE;
+            }
+            count += usize::from(pivot < 0.0);
+        }
+        count
+    };
+    loop {
+        let middle = 0.5 * (lower + upper);
+        if !(middle > lower && middle < upper) {
+            return lower;
+        }
+        if below(middle) == alphas.len() {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
     }
 }
 
@@ -618,7 +769,7 @@ struct NearNullSystem<'a> {
     anchor: Option<usize>,
     /// The unreduced curvature of each coordinate, the reference of the certificate's floor.
     curvature: &'a [f64],
-    /// The certificate's bound and shift.
+    /// The certificate's estimate and shift.
     cutoff: Cutoff,
     camera_offsets: &'a [usize],
     camera_dimensions: &'a [usize],
@@ -634,13 +785,13 @@ struct NearNullSystem<'a> {
 /// Jacobi-scaled system with its lift added. Inverse iteration finds it on `S A S + μ I`, with
 /// `μ = 10^k τ` for the first `k ≥ 0` that factors, through the congruent `A + μ S⁻²`:
 /// `(S A S + μ I)⁻¹ v = S⁻¹ (A + μ S⁻²)⁻¹ S⁻¹ v`. The search gives up after the first μ above
-/// the certificate's bound `max(R, 1)`: `S A S + μ I` is then positive definite even where
-/// `S A S` is indefinite, whose eigenvalues are at least −R, and a larger shift would no longer
-/// single out the smallest eigenvalue. [`locate_near_null_direction`] says which cameras it
+/// the certificate's estimate `max(λmax, 1)` of the spectral radius: `S A S + μ I` is then
+/// positive definite even where `S A S` is indefinite, and a larger shift would no longer single
+/// out the smallest eigenvalue. [`locate_near_null_direction`] says which cameras it
 /// reports.
 ///
 /// The search starts from what the failed certificate left in `scratch`, the saved diagonal and
-/// the diagonal of `S`, and reuses τ and the bound; the rest of `scratch` holds the iterate and
+/// the diagonal of `S`, and reuses τ and the estimate; the rest of `scratch` holds the iterate and
 /// the camera energies. The diagonal of `values` is restored bit for bit, and the factor is
 /// discarded, as the failed certificate left it. Both lists stay empty when no shift factors.
 fn near_null_cameras(
@@ -932,7 +1083,10 @@ fn positive_definite(block: &[f64; 36]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RANK_TOLERANCE_FACTOR, RankCutoff, positive_definite, rank_cutoff};
+    use super::{
+        RANK_TOLERANCE_FACTOR, RankCutoff, positive_definite, rank_cutoff,
+        scaled_largest_eigenvalue,
+    };
     use crate::numerics::sparse::{SparseCholesky, SymmetricPattern};
     use nalgebra::{DMatrix, DVector};
 
@@ -953,30 +1107,67 @@ mod tests {
             .collect()
     }
 
-    /// The eigenvalues of the matrix the certificate tests, `matrix` scaled as it scales it, and
-    /// the certificate's bound max(R, 1), `R` the largest absolute row sum of that matrix.
-    fn scaled_spectrum(matrix: &DMatrix<f64>) -> (DVector<f64>, f64) {
-        let dimension = matrix.nrows();
+    /// The relative accuracy that `LANCZOS_STEPS` targets for the estimate.
+    const ESTIMATE_ACCURACY: f64 = 0.13;
+
+    /// Whether `estimate` lies within [`ESTIMATE_ACCURACY`] below `largest`, and above it by
+    /// rounding at most.
+    fn within_accuracy(estimate: f64, largest: f64) -> bool {
+        (largest * (1.0 - ESTIMATE_ACCURACY)..=largest * (1.0 + 1e-12)).contains(&estimate)
+    }
+
+    /// The diagonal of the certificate's Jacobi scaling `S` of `matrix`.
+    fn certificate_scale(matrix: &DMatrix<f64>) -> DVector<f64> {
         let curvature = curvature(matrix);
-        let scale = DVector::from_fn(dimension, |index, _| {
+        DVector::from_fn(matrix.nrows(), |index, _| {
             let floor = RANK_TOLERANCE_FACTOR * f64::EPSILON * curvature[index];
             matrix[(index, index)].max(floor).sqrt().recip()
-        });
-        let scaled = DMatrix::from_fn(dimension, dimension, |row, column| {
+        })
+    }
+
+    /// The eigenvalues of the matrix the certificate tests, `matrix` scaled as it scales it.
+    fn scaled_spectrum(matrix: &DMatrix<f64>) -> DVector<f64> {
+        let scale = certificate_scale(matrix);
+        DMatrix::from_fn(matrix.nrows(), matrix.ncols(), |row, column| {
             matrix[(row, column)] * scale[row] * scale[column]
-        });
-        let bound = scaled
-            .row_iter()
-            .map(|row| row.iter().map(|value| value.abs()).sum::<f64>())
-            .fold(1.0, f64::max);
-        (scaled.symmetric_eigenvalues(), bound)
+        })
+        .symmetric_eigenvalues()
+    }
+
+    /// The lower triangle of `matrix` on a dense pattern: column pointers, row indices, values.
+    fn lower_triangle(matrix: &DMatrix<f64>) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let dimension = matrix.nrows();
+        let (mut column_pointers, mut row_indices, mut values) = (vec![0], Vec::new(), Vec::new());
+        for column in 0..dimension {
+            for row in column..dimension {
+                row_indices.push(row);
+                values.push(matrix[(row, column)]);
+            }
+            column_pointers.push(row_indices.len());
+        }
+        (column_pointers, row_indices, values)
+    }
+
+    /// The certificate's estimate of the largest eigenvalue of the scaled `matrix`.
+    fn largest_eigenvalue_estimate(matrix: &DMatrix<f64>) -> f64 {
+        let (column_pointers, row_indices, values) = lower_triangle(matrix);
+        let scale: Vec<f64> = certificate_scale(matrix).iter().copied().collect();
+        let (mut x, mut product) = (vec![0.0; scale.len()], vec![0.0; scale.len()]);
+        scaled_largest_eigenvalue(
+            &column_pointers,
+            &row_indices,
+            &values,
+            &scale,
+            &mut x,
+            &mut product,
+        )
     }
 
     /// The dense spectral rank whose cutoff the certificate keeps, as its oracle: the rank of the
     /// certificate's scaled matrix, counting the eigenvalues above 64·ε·D·λmax, or `None` when
     /// one lies below minus that cutoff.
     fn spectral_rank(matrix: &DMatrix<f64>) -> Option<usize> {
-        let (eigenvalues, _) = scaled_spectrum(matrix);
+        let eigenvalues = scaled_spectrum(matrix);
         let cutoff =
             RANK_TOLERANCE_FACTOR * f64::EPSILON * matrix.nrows() as f64 * eigenvalues.amax();
         if eigenvalues.iter().any(|&value| value < -cutoff) {
@@ -989,14 +1180,7 @@ mod tests {
     /// pattern, which it must leave unchanged.
     fn certifies_full_rank(matrix: &DMatrix<f64>) -> bool {
         let dimension = matrix.nrows();
-        let (mut column_pointers, mut row_indices, mut values) = (vec![0], Vec::new(), Vec::new());
-        for column in 0..dimension {
-            for row in column..dimension {
-                row_indices.push(row);
-                values.push(matrix[(row, column)]);
-            }
-            column_pointers.push(row_indices.len());
-        }
+        let (column_pointers, row_indices, mut values) = lower_triangle(matrix);
         let pattern = SymmetricPattern::new(dimension, column_pointers, row_indices).unwrap();
         let mut cholesky = SparseCholesky::analyze(pattern).unwrap();
         assert!(cholesky.reserve(1));
@@ -1145,10 +1329,10 @@ mod tests {
     /// A unit-diagonal 16 × 16 matrix whose smallest eigenvalue, 7e-13, lies below the cutoff
     /// 64·ε·D·λmax = 9.1e-13, with λmax = 4 along a direction that a start vector of period 7 is
     /// orthogonal to: the first 14 coordinates are correlated by ±3/13, the same sign within each
-    /// half of seven, and the last two by 1 − 7e-13. The row-sum bound is λmax itself here, so the
-    /// certificate gives the oracle's verdict.
+    /// half of seven, and the last two by 1 − 7e-13. The pseudo-random start converges to λmax = 4,
+    /// and the certificate gives the oracle's verdict.
     #[test]
-    fn certificate_cutoff_is_never_below_the_spectral_one() {
+    fn certificate_estimates_a_largest_eigenvalue_that_a_periodic_start_misses() {
         let dimension = 16;
         let mut matrix = DMatrix::identity(dimension, dimension);
         for row in 0..14 {
@@ -1161,18 +1345,20 @@ mod tests {
         }
         matrix[(14, 15)] = 1.0 - 7e-13;
         matrix[(15, 14)] = 1.0 - 7e-13;
-        let (eigenvalues, bound) = scaled_spectrum(&matrix);
-        assert!((eigenvalues.max() - 4.0).abs() < 1e-12 && (bound - 4.0).abs() < 1e-12);
+        assert!((scaled_spectrum(&matrix).max() - 4.0).abs() < 1e-12);
+        let estimate = largest_eigenvalue_estimate(&matrix);
+        assert!(within_accuracy(estimate, 4.0), "{estimate}");
         assert_eq!(spectral_rank(&matrix), Some(dimension - 1));
         assert!(!certifies_full_rank(&matrix));
     }
 
     /// One eigenvalue at `epsilon` times the largest, under a random rotation and optionally a
-    /// diagonal scaling over six orders of magnitude. The certificate never passes a matrix with
-    /// an eigenvalue at or below the oracle's cutoff 64·ε·D·λmax. Its own cutoff,
-    /// 64·ε·D·max(R, 1), is 3.8e-12 to 4.0e-12 for 60 coordinates and 2.5e-11 to 2.7e-11 for 240,
-    /// 2.5 to 4.3 times the oracle's on these dense matrices. It gives the oracle's verdict from
-    /// 1e-10 up and from 1e-14 down, and the exact verdict of its own cutoff away from that cutoff.
+    /// diagonal scaling over six orders of magnitude: the oracle's cutoff 64·ε·D·λmax is 1.5e-12
+    /// for 60 coordinates and 6.0e-12 to 6.3e-12 for 240. The estimate of λmax lies within
+    /// [`ESTIMATE_ACCURACY`] below λmax, so the certificate's cutoff lies at most that fraction
+    /// below the oracle's, and the certificate gives the oracle's verdict outside that band.
+    /// Inside it, where the 240-coordinate cases of epsilon 3e-12 lie, 12% below the cutoff, the
+    /// certificate gives the verdict of its own cutoff 64·ε·D·max(estimate, 1) away from it.
     #[test]
     fn certificate_matches_the_spectral_oracle_across_the_cutoff() {
         let epsilons = [
@@ -1199,19 +1385,30 @@ mod tests {
                         let case = format!(
                             "dimension {dimension}, trial {trial}, epsilon {epsilon:e}, scaled {scaled}"
                         );
+                        let eigenvalues = scaled_spectrum(matrix);
+                        let estimate = largest_eigenvalue_estimate(matrix);
+                        let largest = eigenvalues.max();
+                        assert!(
+                            within_accuracy(estimate, largest),
+                            "{case}: estimate {estimate}, largest {largest}"
+                        );
+                        let cutoff =
+                            RANK_TOLERANCE_FACTOR * f64::EPSILON * dimension as f64 * largest;
+                        let smallest = eigenvalues.min();
                         let oracle = spectral_rank(matrix) == Some(dimension);
                         let certificate = certifies_full_rank(matrix);
-                        assert!(oracle || !certificate, "{case}");
-                        let (eigenvalues, bound) = scaled_spectrum(matrix);
-                        let cutoff =
-                            RANK_TOLERANCE_FACTOR * f64::EPSILON * dimension as f64 * bound;
-                        let smallest = eigenvalues.min();
-                        if smallest > 2.0 * cutoff || smallest < 0.5 * cutoff {
-                            assert_eq!(certificate, smallest > cutoff, "{case}");
+                        if smallest > cutoff || smallest <= (1.0 - ESTIMATE_ACCURACY) * cutoff {
+                            assert_eq!(certificate, oracle, "{case}");
+                        }
+                        let own = RANK_TOLERANCE_FACTOR
+                            * f64::EPSILON
+                            * dimension as f64
+                            * estimate.max(1.0);
+                        if smallest > 1.1 * own || smallest < 0.9 * own {
+                            assert_eq!(certificate, smallest > own, "{case}");
                         }
                         if epsilon >= 1e-10 || epsilon <= 1e-14 {
                             assert_eq!(oracle, epsilon >= 1e-10, "{case}");
-                            assert_eq!(certificate, oracle, "{case}");
                         }
                     }
                 }

@@ -405,14 +405,14 @@ pub(super) fn fixed_topology(
     {
         return Err(MultiViewBundleAdjustmentError::InvalidIntrinsicDimension { block, dimension });
     }
-    let gauge_camera = match gauge {
-        ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera } => Some(camera),
-    };
-    if let Some(camera) = gauge_camera
-        && is_fixed(fixed.camera_poses, camera)
-    {
-        return Err(MultiViewBundleAdjustmentError::GaugeCameraIsFixed { camera });
+    if let ScaleGauge::FixedBaseline { camera } = gauge {
+        // The topology's range rule, so a malformed gauge is a typed error on this path too.
+        if camera == 0 || camera >= camera_count {
+            return Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera });
+        }
+        if is_fixed(fixed.camera_poses, camera) {
+            return Err(MultiViewBundleAdjustmentError::GaugeCameraIsFixed { camera });
+        }
     }
     Ok(())
 }
@@ -436,8 +436,10 @@ fn finite_matrix<const N: usize>(matrix: &[[f64; N]; N]) -> bool {
     matrix.iter().flatten().all(|value| value.is_finite())
 }
 
+/// Whether `mask` holds block `index`: an empty mask holds none. Callers validate the index; one
+/// out of range is not held.
 fn is_fixed(mask: &[bool], index: usize) -> bool {
-    !mask.is_empty() && mask[index]
+    mask.get(index).copied().unwrap_or(false)
 }
 
 fn anchor_is_identity(pose: &RelativePose) -> bool {
@@ -566,6 +568,24 @@ mod tests {
                 previous: 2,
                 current: 1,
             }
+        );
+    }
+    #[test]
+    fn fixed_topology_rejects_an_out_of_range_gauge_camera_with_a_typed_error() {
+        let fixed_poses = [true, false, false];
+        let fixed = FixedVariableBlocks {
+            camera_poses: &fixed_poses,
+            ..FixedVariableBlocks::NONE
+        };
+        for camera in [0, 3, usize::MAX] {
+            assert_eq!(
+                fixed_topology(3, 4, 0, ScaleGauge::FixedBaseline { camera }, fixed),
+                Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera })
+            );
+        }
+        assert_eq!(
+            fixed_topology(3, 4, 0, ScaleGauge::FixedBaseline { camera: 1 }, fixed),
+            Ok(())
         );
     }
 }

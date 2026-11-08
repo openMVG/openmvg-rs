@@ -6,6 +6,8 @@
 #[cfg(any(test, feature = "unstable-internals"))]
 use super::assembly::Assembly;
 #[cfg(feature = "faer")]
+use super::layout::is_inactive;
+#[cfg(feature = "faer")]
 use super::{multiply_matrix_vector, norm, squared_vector_norm};
 #[cfg(feature = "faer")]
 use crate::kernel::RelativePose;
@@ -20,6 +22,9 @@ use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks, Sca
 #[cfg(feature = "faer")]
 use crate::numerics::refine::{Loss, NoiseModel};
 
+/// Robust cost and RMSE per residual component of the observations of the points
+/// `inactive_points` leaves active (an empty slice leaves all active), the domain an assembly
+/// sums. Both are infinite when an observation does not project or no observation is active.
 #[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn metrics(
     model: ObservationModel<'_>,
@@ -27,10 +32,14 @@ pub(in crate::kernel::multi_view) fn metrics(
     points: &[[f64; 3]],
     loss: Loss,
     noise: NoiseModel<'_>,
+    inactive_points: &[bool],
 ) -> (f64, f64) {
     let mut total = 0.0;
     let mut squared = 0.0;
     for (point_index, point) in points.iter().enumerate() {
+        if is_inactive(inactive_points, point_index) {
+            continue;
+        }
         let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
         for observation in track {
             let camera_point = transform(model.observation_pose(observation, poses), point);
@@ -42,10 +51,29 @@ pub(in crate::kernel::multi_view) fn metrics(
             squared += residual_norm * residual_norm;
         }
     }
-    (
-        total,
-        (squared / (2 * model.observation_count()) as f64).sqrt(),
-    )
+    match active_observation_count(model, inactive_points) {
+        0 => (f64::INFINITY, f64::INFINITY),
+        count => (total, (squared / (2 * count) as f64).sqrt()),
+    }
+}
+
+/// The number of observations of the points `inactive_points` leaves active (an empty slice
+/// leaves all active): the denominator of the RMSE over the domain an assembly sums.
+#[cfg(feature = "faer")]
+pub(in crate::kernel::multi_view) fn active_observation_count(
+    model: ObservationModel<'_>,
+    inactive_points: &[bool],
+) -> usize {
+    if inactive_points.is_empty() {
+        return model.observation_count();
+    }
+    model
+        .offsets()
+        .windows(2)
+        .zip(inactive_points)
+        .filter(|&(_, &inactive)| !inactive)
+        .map(|(track, _)| track[1] - track[0])
+        .sum()
 }
 
 /// Robust cost of the observations of the points that `position` places, at `poses`: the sum

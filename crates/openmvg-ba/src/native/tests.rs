@@ -3,7 +3,7 @@
 
 use super::gauge::calibrated_gauge_plan;
 use super::lower::Lowered;
-use super::reporting::certified_observability;
+use super::reporting::{certified_observability, observability_details};
 use super::*;
 use crate::kernel::multi_view::ScaleGauge;
 use crate::kernel::multi_view::sparse::SparseCameraRankAssessment;
@@ -94,6 +94,39 @@ fn subset_certificate_never_overrides_negative_primary_evidence() {
             ScaleGauge::FixedBaseline { camera: 1 },
         ),
         Observability::RankDeficient
+    );
+}
+
+/// A probe that did not certify its subset measured no rank: the details come from the exact
+/// assessment when it ran and are unavailable without it, never a rank of zero next to a
+/// full-rank verdict. A certified probe keeps its own details.
+#[test]
+fn an_uncertified_probe_reports_no_zero_rank_next_to_full_rank() {
+    let uncertified = NativePreflight {
+        status: NativePreflightStatus::ObservabilityNotCertified,
+        ..certified_post_solve_probe(false)
+    };
+    let rank = |probe, observability, reduced| {
+        observability_details(Some(probe), observability, reduced, 0)
+            .expect("the probe reports its counts")
+            .map(|details| (details.pose_rank(), details.pose_dimension()))
+    };
+    assert_eq!(
+        rank(uncertified, Observability::FullRank, 18),
+        Some((18, 18))
+    );
+    assert_eq!(
+        rank(uncertified, Observability::OnlyExpectedGauge, 19),
+        Some((18, 18))
+    );
+    assert_eq!(rank(uncertified, Observability::NotAssessed, 18), None);
+    assert_eq!(
+        rank(
+            certified_post_solve_probe(false),
+            Observability::FullRank,
+            18
+        ),
+        Some((12, 12))
     );
 }
 
@@ -3341,6 +3374,56 @@ fn sparse_preflight_certifies_distorted_translation_only_problems() {
         escalated += usize::from(preflight.dense_observability_escalation);
     }
     assert_eq!(escalated, 3, "the two-view and one-point links escalate");
+}
+
+/// The preflight probes the problem the solve adjusts. A free point seen once, which the solve
+/// sets aside before its first round, leaves the probe of the other tracks unchanged, and the
+/// solve succeeds with that point held out. When no point is left to adjust, the probe defers to
+/// the solve, which refuses the problem.
+#[test]
+fn preflight_probes_the_problem_without_the_points_the_solve_sets_aside() {
+    let camera = Camera::try_pinhole(700.0, 700.0, 320.0, 240.0).unwrap();
+    let free = |_: &[WorldToCameraPose]| Gauge::Free;
+    let squared = crate::RobustLoss::Squared;
+    let single = 63;
+    let problem = fixed_rotation_fixture_observing(
+        &camera,
+        &camera,
+        free,
+        squared,
+        false,
+        false,
+        |pose, point| point != single || pose == 3,
+    );
+    let config = SolveConfig::default();
+    let preflight = NativeBundleAdjuster::new()
+        .preflight(&problem, &config)
+        .expect("the single-observation point is set aside, not malformed");
+    assert_eq!(preflight.status, NativePreflightStatus::Proceed);
+    assert_eq!(preflight.pose_dimension, Some(20));
+    assert_eq!(preflight.covered_free_pose_count, Some(7));
+    assert_eq!(preflight.weak_point_count, Some(0));
+    let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+    assert_eq!(solution.quarantined_points(), [single]);
+    solution.audit_for_commit(&problem, &config).unwrap();
+
+    let seen_once = fixed_rotation_fixture_observing(
+        &camera,
+        &camera,
+        free,
+        squared,
+        false,
+        false,
+        |pose, point| pose == point % 8,
+    );
+    let preflight = NativeBundleAdjuster::new()
+        .preflight(&seen_once, &config)
+        .unwrap();
+    assert_eq!(preflight, NativePreflight::UNCHECKED);
+    assert!(matches!(
+        NativeBundleAdjuster::new().solve(&seen_once, config),
+        Err(SolveError::Unsupported(_))
+    ));
 }
 
 fn two_view_link(pose: usize, point: usize) -> bool {

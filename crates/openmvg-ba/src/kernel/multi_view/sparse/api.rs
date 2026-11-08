@@ -668,9 +668,12 @@ pub enum SparseCameraSolveQuality {
 /// Final rank evidence of the reduced camera system.
 ///
 /// The evidence is an inertia test. The undamped system, scaled to a unit diagonal, is factored
-/// after a downward shift of 64·ε·D·R, with `R` its largest absolute row sum, an upper bound on
-/// its largest eigenvalue, so it counts as full rank only when every eigenvalue exceeds that
-/// cutoff: an exact null direction is reported whatever the rounding of the factorization.
+/// after a downward shift of 64·ε·D·λmax, so it counts as full rank only when every eigenvalue
+/// exceeds that cutoff: an exact null direction is reported whatever the rounding of the
+/// factorization. λmax is an estimate, not a bound: a Lanczos iteration from a fixed
+/// pseudo-random start approaches the largest eigenvalue from below, and falls more than 13%
+/// short only for a start that a random draw picks with probability below 10⁻⁶. The cutoff can
+/// then lie up to 13% below the one the exact λmax gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseCameraRankAssessment {
     /// The certificate did not run: [`IterativeSchurOptions`] disabled it.
