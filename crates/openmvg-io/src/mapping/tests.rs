@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use arrow_array::Array;
 use nalgebra::{Matrix3, Point2, Point3};
 use openmvg_core::camera::{
     FisheyeCamera, FisheyeDistortion, PinholeCamera, RadialDistortion, SphericalCamera,
@@ -20,6 +21,7 @@ use super::cameras::{CameraRow, cameras_table};
 use super::*;
 use crate::fixtures::*;
 use crate::format::load;
+use crate::format::table::{Column, Table, Values};
 use crate::format::write::ManifestFields;
 use crate::{Error, LengthUnit, ReadOptions, Rule, Violation, WriteOptions, check};
 
@@ -507,6 +509,135 @@ fn mixed_calibration_is_unsupported() {
             matches!(&error, Error::Unsupported(message) if message.contains("calibrated")),
             "{error}"
         );
+    }
+}
+
+/// `table` with only the rows `keep` selects.
+fn keep_rows(table: &Table, keep: impl Fn(usize) -> bool) -> Table {
+    let rows = arrow_array::UInt32Array::from_iter_values(
+        (0..table.rows)
+            .filter(|&row| keep(row))
+            .map(|row| row as u32),
+    );
+    let columns = table
+        .columns
+        .iter()
+        .map(|column| {
+            let taken = arrow_select::take::take(column.values.array(), &rows, None).unwrap();
+            Column {
+                values: Values::from_array(&taken, column.ltype).unwrap(),
+                ..column.clone()
+            }
+        })
+        .collect();
+    Table {
+        rows: rows.len(),
+        columns,
+        ..table.clone()
+    }
+}
+
+/// `table` with its `inlier` flags null on the rows `null` selects.
+fn null_inliers(table: &Table, null: impl Fn(usize) -> bool) -> Table {
+    let Some(Values::Boolean(flags)) = table.values("inlier") else {
+        panic!("matches has no inlier column");
+    };
+    let flags: arrow_array::BooleanArray = (0..table.rows)
+        .map(|row| (!null(row) && flags.is_valid(row)).then(|| flags.value(row)))
+        .collect();
+    let mut table = table.clone();
+    for column in &mut table.columns {
+        if column.name == "inlier" {
+            column.values = Values::Boolean(flags.clone());
+        }
+    }
+    table
+}
+
+/// How the reader decides from `pairs.model` and the `matches.inlier` flags whether a pair is
+/// verified, rejected, or an error. Each case edits the `pairs` and `matches` tables of
+/// `mixed_graph`, in which every pair has a `pairs` row.
+#[test]
+fn the_pairs_and_inlier_flags_decide_which_pairs_are_verified() {
+    let scratch = tempfile::tempdir().unwrap();
+    let graph = mixed_graph();
+    let path = scratch.path().join("graph.omvg");
+    write_view_graph(&graph, &path, &WriteOptions::new()).unwrap();
+    let tables = load(&path).tables;
+    let of_pair = |table: &Table, (first, second): (i64, i64)| {
+        let (firsts, seconds) = (table.ints("view_first"), table.ints("view_second"));
+        move |row: usize| (firsts[row], seconds[row]) == (first, second)
+    };
+    let without_pairs_row = |pair| {
+        let pairs = &tables["pairs"];
+        let in_pair = of_pair(pairs, pair);
+        let kept = keep_rows(pairs, |row| !in_pair(row));
+        assert_eq!(kept.rows, pairs.rows - 1);
+        ("pairs", kept)
+    };
+    // The verified state that pair (first, second) reads back with: `Ok(None)` when rejected,
+    // `Ok(Some(inlier count))` when verified, or an error naming the reason.
+    type Outcome = std::result::Result<Option<usize>, &'static str>;
+    // The case, the edited table by name, the pair, and how it reads back.
+    type Case = (&'static str, (&'static str, Table), (i64, i64), Outcome);
+    let essential = (0, 1);
+    let cases: [Case; 4] = [
+        (
+            "a model with null inlier flags",
+            ("matches", {
+                let in_pair = of_pair(&tables["matches"], essential);
+                null_inliers(&tables["matches"], in_pair)
+            }),
+            essential,
+            Err("has a model but no inlier flags"),
+        ),
+        (
+            "inlier flags but no pairs row, so no model",
+            without_pairs_row((0, 2)),
+            (0, 2),
+            Err("has inliers but no model"),
+        ),
+        (
+            "every flag false and no pairs row",
+            without_pairs_row((1, 3)),
+            (1, 3),
+            Ok(None),
+        ),
+        (
+            "a model and no matches",
+            ("matches", {
+                let in_pair = of_pair(&tables["matches"], essential);
+                let kept = keep_rows(&tables["matches"], |row| !in_pair(row));
+                assert_eq!(kept.rows, tables["matches"].rows - POINT_COUNT);
+                kept
+            }),
+            essential,
+            Ok(Some(0)),
+        ),
+    ];
+    let fields = ManifestFields {
+        profiles: vec!["dataset".to_owned()],
+        length_unit: LengthUnit::Unknown,
+        generator: None,
+        extensions_used: Vec::new(),
+    };
+    for (index, (case, (name, table), (first, second), expected)) in cases.into_iter().enumerate() {
+        let mut edited = tables.clone();
+        edited.insert(name.to_owned(), table);
+        let path = scratch.path().join(format!("case-{index}.omvg"));
+        crate::format::write::write(&path, edited, &fields).unwrap();
+        let views = pair(first as usize, second as usize);
+        let read = read_view_graph(&path, &ReadOptions::new()).map(|read| {
+            let pair = read.pairs().find(|pair| pair.views() == views).unwrap();
+            pair.verified().map(|(_, inliers)| inliers.len())
+        });
+        match (read, expected) {
+            (Ok(verified), Ok(expected)) => assert_eq!(verified, expected, "{case}"),
+            (Err(Error::Unsupported(message)), Err(reason)) => {
+                assert!(message.contains(reason), "{case}: {message}");
+            }
+            (read, _) => panic!("{case}: read {read:?}"),
+        }
     }
 }
 

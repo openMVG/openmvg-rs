@@ -23,7 +23,8 @@ pub enum Error {
     /// The target path exists; datasets are published to a new path.
     Exists(PathBuf),
     /// The dataset conforms, but holds content the SfM types cannot represent, or the SfM value
-    /// holds content the format, or COLMAP, cannot; the message names it.
+    /// holds content the format, or COLMAP, cannot, or a COLMAP binary model in the export
+    /// directory would shadow the export; the message names it.
     Unsupported(String),
     /// The SfM types rejected the content read.
     Sfm(SfmError),
@@ -32,8 +33,8 @@ pub enum Error {
     Io(std::io::Error),
     /// The data was published at `path` and is complete, but flushing the directory that holds
     /// it failed, so a system crash may still undo the publication. For
-    /// [`write_colmap`](crate::write_colmap), `path` is the file just replaced and the files
-    /// after it were not written.
+    /// [`write_colmap`](crate::write_colmap), `path` is the model directory, which holds all
+    /// three new files.
     Unsynced {
         /// The published dataset or file.
         path: PathBuf,

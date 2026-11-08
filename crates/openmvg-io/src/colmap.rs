@@ -73,7 +73,11 @@ struct Point {
 ///
 /// - Only registered views are written, each as one COLMAP image numbered by its view index plus
 ///   one. An image's `NAME` is the view's image name: the file name of an image file, or the
-///   path below the image root for a reconstruction read back with one.
+///   path below the image root for a reconstruction read back with one. COLMAP's text format
+///   splits a line on whitespace, so a name containing any Unicode whitespace character (a
+///   space, a tab, a non-breaking space, ...) or one of the separators U+001C to U+001F, on which
+///   pycolmap also splits, is refused rather than written for COLMAP to cut short: rename such
+///   images before the reconstruction.
 /// - Each camera model that a registered view uses becomes one COLMAP camera, numbered by its
 ///   [`IntrinsicId`] plus one, so views that share a camera model share a COLMAP camera, as
 ///   COLMAP's own reconstructions do. The views of one camera model have one image size, which
@@ -110,26 +114,47 @@ struct Point {
 ///
 /// Missing directories are created, and `cameras.txt`, `images.txt`, and `points3D.txt` are
 /// each replaced atomically: a reader sees either the previous file or the complete new one.
-/// The three files are replaced one after the other, not as one snapshot, so an error after
-/// the first replacement leaves a model that mixes new and previous files. Other files in the
-/// directory are left alone.
+/// The three files are replaced one after the other, not as one snapshot, so a write error after
+/// the first replacement leaves a model that mixes new and previous files. Other text files in
+/// the directory are left alone. COLMAP reads a binary model (`cameras.bin`, `images.bin`,
+/// `points3D.bin`) in preference to a text model, so a directory holding any of these files is
+/// refused rather than given a text model COLMAP would ignore.
 ///
 /// # Errors
 ///
 /// - [`Error::Unsupported`] if a registered view uses a spherical camera, which COLMAP cannot
-///   model, an ID exceeds COLMAP's range, an image name contains a line break or NUL, or the
-///   views of one camera model have different image sizes; nothing is created then.
+///   model, an ID exceeds COLMAP's range, an image name contains whitespace, a U+001C to
+///   U+001F separator or NUL, the views of one camera model have different image sizes, or
+///   `path/sparse/0` holds a COLMAP binary model; nothing is created then.
 /// - [`Error::Io`] if a file operation fails; the file being written keeps its previous content.
-/// - [`Error::Unsynced`] if a file was replaced but its directory could not be flushed.
+/// - [`Error::Unsynced`] if the three files were replaced but their directory could not be
+///   flushed.
 pub fn write_colmap(reconstruction: &Reconstruction, path: impl AsRef<Path>) -> Result<()> {
     let (cameras, images, points) = colmap_model(reconstruction)?;
     let dir = path.as_ref().join("sparse").join("0");
+    if let Some(binary) = ["cameras.bin", "images.bin", "points3D.bin"]
+        .iter()
+        .find(|name| dir.join(name).exists())
+    {
+        return Err(Error::Unsupported(format!(
+            "{} holds a COLMAP binary model ({binary}), which COLMAP reads instead of the text \
+             model this export writes; remove cameras.bin, images.bin and points3D.bin, or \
+             export to another directory",
+            dir.display()
+        )));
+    }
     fs::create_dir_all(&dir).map_err(Error::Io)?;
     replace(&dir, "cameras.txt", |writer| {
         write_cameras(writer, &cameras)
     })?;
     replace(&dir, "images.txt", |writer| write_images(writer, &images))?;
-    replace(&dir, "points3D.txt", |writer| write_points(writer, &points))
+    replace(&dir, "points3D.txt", |writer| write_points(writer, &points))?;
+    // One flush publishes the three renames; a failure leaves the whole model in place.
+    #[cfg(unix)]
+    File::open(&dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| Error::Unsynced { path: dir, source })?;
+    Ok(())
 }
 
 /// The cameras the registered views use, keyed by COLMAP camera ID; the registered views as
@@ -156,9 +181,12 @@ fn colmap_model(reconstruction: &Reconstruction) -> Result<ColmapModel<'_>> {
                         meta.intrinsic_id
                     ))
                 })?;
-            if meta.meta.name.contains(['\n', '\r', '\0']) {
+            let name = &meta.meta.name;
+            if name.contains(cut_by_colmap) {
                 return Err(Error::Unsupported(format!(
-                    "view {view} has an image name containing a line break or NUL, which COLMAP cannot represent"
+                    "view {view} has the image name {name:?}, which COLMAP cannot read back: its \
+                     text readers split image names on whitespace and separator characters and \
+                     cannot hold NUL; rename the image"
                 )));
             }
             let camera_id = camera_id(meta.intrinsic_id)?;
@@ -191,7 +219,7 @@ fn colmap_model(reconstruction: &Reconstruction) -> Result<ColmapModel<'_>> {
                 view,
                 id: image_id(view)?,
                 camera_id,
-                name: &meta.meta.name,
+                name,
                 rotation: [rotation.w, rotation.i, rotation.j, rotation.k],
                 translation: record.pose.translation().into(),
                 observations: Vec::new(),
@@ -233,6 +261,13 @@ fn colmap_model(reconstruction: &Reconstruction) -> Result<ColmapModel<'_>> {
         });
     }
     Ok((cameras, images, points))
+}
+
+/// Whether COLMAP's text readers would cut an image name at `c`, or cannot hold it: pycolmap
+/// splits a line on every Unicode whitespace character and on the separators U+001C to U+001F,
+/// and NUL ends a C string.
+fn cut_by_colmap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}' | '\0')
 }
 
 /// The COLMAP image ID of `view`.
@@ -433,8 +468,7 @@ fn write_points(writer: &mut impl Write, points: &[Point]) -> io::Result<()> {
 
 /// Replace `dir/name` atomically with the bytes `write` produces: they go to a uniquely named
 /// sibling, which is synced and renamed over the target. A failure before the rename removes the
-/// sibling and leaves the target untouched; a failure to flush the directory after it is
-/// [`Error::Unsynced`].
+/// sibling and leaves the target untouched. The caller flushes `dir`.
 fn replace(
     dir: &Path,
     name: &str,
@@ -467,13 +501,6 @@ fn replace(
         let _ = fs::remove_file(&temporary);
         return Err(Error::Io(error));
     }
-    #[cfg(unix)]
-    File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| Error::Unsynced {
-            path: dir.join(name),
-            source,
-        })?;
     Ok(())
 }
 
@@ -594,7 +621,13 @@ mod tests {
         use openmvg_sfm::{
             IntrinsicId, PoseId, ReconstructionParts, RunSeed, SfmEngine, WorldToCameraPose,
         };
+        // COLMAP's text reader splits an image line on whitespace, so it would cut these names.
         for name in [
+            "Photo 12.jpg",
+            "first\tsecond.jpg",
+            "first\u{a0}second.jpg",
+            "first\u{b}second.jpg",
+            "first\u{1f}second.jpg",
             "first\nsecond.jpg",
             "first\rsecond.jpg",
             "first\0second.jpg",
@@ -616,10 +649,13 @@ mod tests {
             )
             .unwrap();
             let scratch = tempfile::tempdir().unwrap();
-            assert!(matches!(
-                write_colmap(&reconstruction, scratch.path()),
-                Err(Error::Unsupported(_))
-            ));
+            let Err(Error::Unsupported(message)) = write_colmap(&reconstruction, scratch.path())
+            else {
+                panic!("{name:?} was exported");
+            };
+            // The message names the image and says why.
+            assert!(message.contains(&format!("{name:?}")), "{message}");
+            assert!(message.contains("whitespace"), "{message}");
             assert!(!scratch.path().join("sparse").exists());
         }
     }
@@ -814,6 +850,70 @@ mod tests {
             .map(|image| (image[0][0], image[0][8]))
             .collect();
         assert_eq!(camera_of_image, [(1.0, 1.0), (2.0, 1.0), (3.0, 2.0)]);
+    }
+
+    /// A directory that cannot be flushed, here because it cannot be opened for reading, still
+    /// gets all three files: the error says the model is in place, not that part of it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_flushed_still_gets_the_whole_model() {
+        use std::os::unix::fs::PermissionsExt;
+        let reconstruction = reconstruct(&engine_graph(), "incremental");
+        let expected = tempfile::tempdir().unwrap();
+        write_colmap(&reconstruction, expected.path()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("sparse/0");
+        fs::create_dir_all(&dir).unwrap();
+        for file in ["cameras.txt", "images.txt", "points3D.txt"] {
+            fs::write(dir.join(file), "stale").unwrap();
+        }
+        // Write and search permission let the files be created and renamed; without read
+        // permission the directory cannot be opened to flush it.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // Permissions do not bind this user (root).
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = write_colmap(&reconstruction, scratch.path());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for file in ["cameras.txt", "images.txt", "points3D.txt"] {
+            assert_eq!(
+                fs::read(dir.join(file)).unwrap(),
+                fs::read(expected.path().join("sparse/0").join(file)).unwrap(),
+                "{file}"
+            );
+        }
+        let Err(Error::Unsynced { path, .. }) = result else {
+            panic!("expected Unsynced, got {result:?}");
+        };
+        assert_eq!(path, dir);
+    }
+
+    /// COLMAP reads a binary model in preference to a text model, so the export refuses a
+    /// directory that holds any of its files, before writing anything.
+    #[test]
+    fn a_binary_model_that_would_shadow_the_export_is_refused() {
+        let reconstruction = reconstruct(&engine_graph(), "incremental");
+        for binary in ["cameras.bin", "images.bin", "points3D.bin"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = scratch.path().join("sparse/0");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(binary), "binary").unwrap();
+
+            let Err(Error::Unsupported(message)) = write_colmap(&reconstruction, scratch.path())
+            else {
+                panic!("the export ignored {binary}");
+            };
+            assert!(message.contains("binary model"), "{message}");
+            assert!(message.contains(&dir.display().to_string()), "{message}");
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [binary]);
+        }
     }
 
     #[test]

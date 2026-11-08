@@ -404,6 +404,18 @@ solves again instead of rejecting its full bundle adjustment.
   `manifest.tables`, as `openmvg-io` does, where it reported `manifest.rows`, and the conformance
   vector `manifest_rows_range` breaks the rule. §5 no longer orders nulls in a key, since no key
   column is nullable.
+- `write_colmap`, and with it the Python `write_colmap`, refuses an image name that contains any
+  Unicode whitespace character (a space, a tab, a non-breaking space, ...) or a U+001C to U+001F
+  separator with `Error::Unsupported` (`ExportError` in Python), naming the image. COLMAP's text
+  format splits a line on whitespace, and pycolmap on all of these, so it read `Photo 12.jpg`
+  back as `Photo`; the model pointed at a missing or wrong image without any error.
+- `write_colmap` refuses, with `Error::Unsupported`, a `sparse/0` that holds `cameras.bin`,
+  `images.bin` or `points3D.bin`. COLMAP reads a binary model in preference to a text model, so
+  after a model was saved from COLMAP, which writes binary by default, every later export was
+  silently ignored.
+- `write_colmap` flushes the model directory once, after replacing all three files. A failed
+  flush returned `Error::Unsynced` after `cameras.txt` and left the previous `images.txt` and
+  `points3D.txt`; it now reports the directory, which holds the whole new model.
 
 #### `openmvg-cli`
 
@@ -418,6 +430,13 @@ solves again instead of rejecting its full bundle adjustment.
 - `openmvg-sfm` refuses to write into its default output directory, `images/sfm_output`, when it
   is a symbolic link, which sent every output wherever the link pointed; an explicit `--output`
   may still be one.
+- `openmvg-sfm` writes `sfm_report.json` and `intrinsic_report.json` when an export fails, such
+  as a `--colmap` export that refuses an image name, and reports the failure after them, so a long
+  run keeps its reports and the outputs written before the failure.
+- `openmvg-sfm` writes a new `reconstruction.omvg` to `reconstruction.omvg.new` and replaces
+  the previous dataset only once the write succeeded, where it deleted the previous dataset first:
+  a failed write, such as an image name that is not UTF-8, lost both. A `reconstruction.omvg`
+  symlink is replaced, not followed.
 - `openmvg-sfm-configure` looks for an embedded EXIF thumbnail in JPEG files only. For a TIFF it
   loaded the whole file into memory to read the EXIF; a TIFF preview now comes from the regular
   decode. It reads only the JPEG's APP1 `Exif` segment, at most 64 KiB, where a crafted JPEG could

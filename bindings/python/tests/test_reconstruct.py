@@ -295,6 +295,15 @@ def test_writer_errors(rendered: Path, tmp_path: Path) -> None:
         result.write_ply(b"points.ply")  # type: ignore[arg-type]
 
 
+def test_colmap_export_refuses_image_names_with_whitespace(scene: Path, tmp_path: Path) -> None:
+    # COLMAP's text format splits an image line on whitespace and would cut this name short.
+    (scene / "view_00.png").rename(scene / "view 00.png")
+    result = reconstruct(scene, progress=False)
+    with pytest.raises(ExportError, match=r'"view 00\.png".*whitespace'):
+        result.write_colmap(tmp_path / "out")
+    assert not (tmp_path / "out" / "sparse").exists()
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions as non-root"
 )

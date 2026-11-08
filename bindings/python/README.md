@@ -131,7 +131,11 @@ An immutable result with `engine`, `seed`, `intrinsics_mode`, `num_images`,
 tuples, and the `points` array and `views` tuple described above. Each input image is one view;
 a registered view is one the engine gave a pose.
 `write_colmap(directory)` and `write_ply(path)` create missing directories and
-replace an earlier export.
+replace an earlier export. COLMAP's text format splits a line on whitespace, so `write_colmap`
+raises `ExportError` for an image name containing any whitespace character (a space, a tab, a
+non-breaking space, ...) rather than write a name COLMAP cuts short; rename such images before
+the reconstruction. It also raises `ExportError` when `sparse/0` holds a COLMAP binary model,
+which COLMAP would read instead of the text export.
 
 `save(path)` writes the reconstruction to a binary file (its parent directory must exist) and
 `openmvg_rs.load_reconstruction(path)` reads it back. The file is checksummed and versioned; a

@@ -388,16 +388,62 @@ fn create_output_dir(output: Option<&Path>, images: &Path) -> DynResult<PathBuf>
 }
 
 /// Write `reconstruction` as an OMVG dataset at `path`, replacing the OMVG dataset a previous run
-/// left there; the writer refuses any other existing path.
+/// left there; any other existing path is refused.
+///
+/// The dataset is written to the sibling `<path>.new` first, so a failed write keeps the previous
+/// dataset. Only then is the previous one removed, and the new one renamed into its place.
+/// Removing a symlink removes the link, never what it points to.
 fn replace_omvg(reconstruction: &Reconstruction, path: &Path, image_root: &Path) -> DynResult<()> {
-    if path.join("manifest.json").is_file() {
-        std::fs::remove_dir_all(path)?;
+    let mut staged_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no directory", path.display()))?
+        .to_owned();
+    staged_name.push(".new");
+    let staged = path.with_file_name(staged_name);
+    let replaces = path.join("manifest.json").is_file();
+    if !replaces && std::fs::symlink_metadata(path).is_ok() {
+        return Err(openmvg_io::Error::Exists(path.to_path_buf()).into());
+    }
+    // A dataset staged by a run that stopped before its rename.
+    if staged.join("manifest.json").is_file() {
+        std::fs::remove_dir_all(&staged)?;
     }
     openmvg_io::write_reconstruction(
         reconstruction,
-        path,
+        &staged,
         &WriteOptions::new().with_image_root(image_root),
     )?;
+    if replaces {
+        std::fs::remove_dir_all(path)?;
+    }
+    std::fs::rename(&staged, path).map_err(|error| {
+        format!(
+            "cannot move the new OMVG dataset {} to {}: {error}",
+            staged.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Write the PLY point cloud, the OMVG dataset and, with `colmap`, the COLMAP model of
+/// `reconstruction` into `output_dir`, stopping at the first that fails.
+fn write_outputs(
+    reconstruction: &Reconstruction,
+    output_dir: &Path,
+    image_root: &Path,
+    colmap: bool,
+) -> DynResult<()> {
+    reconstruction.write_ply(output_dir.join("reconstruction.ply"))?;
+    replace_omvg(
+        reconstruction,
+        &output_dir.join("reconstruction.omvg"),
+        image_root,
+    )?;
+    if colmap {
+        openmvg_io::write_colmap(reconstruction, output_dir.join("colmap"))
+            .map_err(|error| format!("cannot write the COLMAP model: {error}"))?;
+    }
     Ok(())
 }
 
@@ -576,18 +622,14 @@ fn run(cli: Cli) -> DynResult<()> {
     let has_reconstruction = run_report.has_reconstruction();
 
     let output_dir = create_output_dir(cli.output.as_deref(), &cli.images)?;
-    if has_reconstruction {
+    // A failed export, such as a COLMAP export refusing an image name, is returned once the
+    // reports are written, so that the run keeps them and the outputs written before it.
+    let exported = if has_reconstruction {
         let image_root = image_paths[0].parent().unwrap_or(cli.images.as_path());
-        reconstruction.write_ply(output_dir.join("reconstruction.ply"))?;
-        replace_omvg(
-            &reconstruction,
-            &output_dir.join("reconstruction.omvg"),
-            image_root,
-        )?;
-        if cli.colmap {
-            openmvg_io::write_colmap(&reconstruction, output_dir.join("colmap"))?;
-        }
-    }
+        write_outputs(&reconstruction, &output_dir, image_root, cli.colmap)
+    } else {
+        Ok(())
+    };
     let report = SfmReport {
         schema_version: REPORT_SCHEMA_VERSION,
         engine: cli.engine,
@@ -616,6 +658,7 @@ fn run(cli: Cli) -> DynResult<()> {
         )
         .into());
     }
+    exported?;
 
     println!(
         "{}: {}, {} landmarks, {:.2}s frontend + {:.2}s reconstruction",
@@ -822,6 +865,125 @@ mod tests {
                 "{registered} of 3 decodable images registered, 3 skipped (1 unreadable, 2 undecodable)"
             )
         );
+        Ok(())
+    }
+
+    /// COLMAP cuts an image name at its first space, so the export refuses such names; the run
+    /// reports that and keeps its other outputs.
+    #[test]
+    fn a_refused_colmap_export_keeps_the_other_outputs() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view {view}.png")), view)?;
+        }
+
+        let output = root.path().join("output");
+        let Err(error) = run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--colmap".as_ref(),
+            "--no-progress".as_ref(),
+        ])?) else {
+            return Err("names with spaces were exported to COLMAP".into());
+        };
+        let message = error.to_string();
+        assert!(message.contains("\"view 0.png\""), "{message}");
+        assert!(message.contains("whitespace"), "{message}");
+        for kept in [
+            "sfm_report.json",
+            "intrinsic_report.json",
+            "reconstruction.ply",
+            "reconstruction.omvg/manifest.json",
+        ] {
+            assert!(output.join(kept).is_file(), "{kept} is missing");
+        }
+        assert!(!output.join("colmap/sparse/0/images.txt").exists());
+        Ok(())
+    }
+
+    /// A one-view reconstruction of the image `/data/scene/view-0.jpg`.
+    fn one_view_reconstruction() -> DynResult<Reconstruction> {
+        use openmvg_sfm::model::{ImageMeta, ViewRecord};
+        use openmvg_sfm::{
+            IntrinsicId, PoseId, ReconstructionParts, RunSeed, SfmEngine, ViewId, WorldToCameraPose,
+        };
+        let view = ViewRecord::new(
+            ViewId::new(0),
+            ImageMeta::path("/data/scene/view-0.jpg", 64, 48),
+            IntrinsicId::new(0),
+            PoseId::new(0),
+        );
+        Ok(Reconstruction::try_from_parts(
+            ReconstructionParts::new(
+                RunSeed::from_u64(7),
+                SfmEngine::Incremental,
+                vec![Camera::try_pinhole(50.0, 50.0, 32.0, 24.0)?],
+                vec![view],
+            )
+            .with_pose(PoseId::new(0), WorldToCameraPose::identity()),
+        )?)
+    }
+
+    /// The bytes of every file of the dataset at `path`, by name.
+    fn dataset_files(path: &Path) -> DynResult<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            files.insert(entry.path(), std::fs::read(entry.path())?);
+        }
+        Ok(files)
+    }
+
+    #[test]
+    fn a_failed_omvg_write_keeps_the_previous_dataset() -> DynResult<()> {
+        let reconstruction = one_view_reconstruction()?;
+        let root = tempfile::TempDir::new()?;
+        let dataset = root.path().join("reconstruction.omvg");
+        replace_omvg(&reconstruction, &dataset, Path::new("/data/scene"))?;
+        let previous = dataset_files(&dataset)?;
+
+        // The image lies outside this image root, so the writer refuses the dataset.
+        let Err(error) = replace_omvg(&reconstruction, &dataset, Path::new("/elsewhere")) else {
+            return Err("an image outside the image root was written".into());
+        };
+        assert!(error.to_string().contains("image root"), "{error}");
+        assert_eq!(dataset_files(&dataset)?, previous);
+        assert!(!root.path().join("reconstruction.omvg.new").exists());
+
+        // A successful write replaces the dataset and leaves no staged copy.
+        replace_omvg(&reconstruction, &dataset, Path::new("/data"))?;
+        assert_ne!(dataset_files(&dataset)?, previous);
+        let names: Vec<_> = std::fs::read_dir(root.path())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<_>>()?;
+        assert_eq!(names, ["reconstruction.omvg"]);
+        Ok(())
+    }
+
+    /// A downloaded image folder can ship `reconstruction.omvg` as a symlink to a dataset
+    /// elsewhere; replacing it replaces the link and leaves that dataset alone.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_symlinked_dataset_leaves_its_target_alone() -> DynResult<()> {
+        let reconstruction = one_view_reconstruction()?;
+        let root = tempfile::TempDir::new()?;
+        let outside = root.path().join("outside.omvg");
+        replace_omvg(&reconstruction, &outside, Path::new("/data/scene"))?;
+        let kept = dataset_files(&outside)?;
+        let output = root.path().join("sfm_output");
+        std::fs::create_dir(&output)?;
+        let dataset = output.join("reconstruction.omvg");
+        std::os::unix::fs::symlink(&outside, &dataset)?;
+
+        replace_omvg(&reconstruction, &dataset, Path::new("/data"))?;
+
+        assert_eq!(dataset_files(&outside)?, kept);
+        assert!(std::fs::symlink_metadata(&dataset)?.is_dir());
+        assert!(dataset.join("manifest.json").is_file());
         Ok(())
     }
 
