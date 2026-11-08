@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The HNSW graph: contiguous descriptor storage, packed `u32` links,
+//! The HNSW graph: contiguous descriptor storage, owned or borrowed, packed `u32` links,
 //! deterministic level assignment, insertion, and beam search.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::mem::size_of;
@@ -122,8 +123,11 @@ impl SearchScratch {
 }
 
 /// Compact deterministic HNSW with a contiguous descriptor store.
-pub(super) struct HnswGraph<T, D> {
-    descriptors: Vec<T>,
+///
+/// The store holds every descriptor before the first insertion; insertion `i` links descriptor
+/// `i`, and distances read only descriptors already inserted.
+pub(super) struct HnswGraph<'a, T: Clone, D> {
+    descriptors: Cow<'a, [T]>,
     dimension: usize,
     nodes: Vec<Node>,
     upper_links: Vec<LinkBlock<M>>,
@@ -134,14 +138,21 @@ pub(super) struct HnswGraph<T, D> {
     rng: AlgorithmRng,
 }
 
-impl<T, D> HnswGraph<T, D>
+impl<'a, T, D> HnswGraph<'a, T, D>
 where
     T: Copy,
     D: DistanceMetric<T>,
 {
-    pub(super) fn new(dimension: usize, ef_construction: usize, seed: RunSeed, metric: D) -> Self {
+    /// An empty graph over `descriptors`, rows of `dimension` values stored back to back.
+    pub(super) fn new(
+        descriptors: Cow<'a, [T]>,
+        dimension: usize,
+        ef_construction: usize,
+        seed: RunSeed,
+        metric: D,
+    ) -> Self {
         Self {
-            descriptors: Vec::new(),
+            descriptors,
             dimension,
             nodes: Vec::new(),
             upper_links: Vec::new(),
@@ -158,29 +169,38 @@ where
     }
 
     pub(super) fn reserve(&mut self, features: usize) {
-        self.descriptors.reserve(features * self.dimension);
         self.nodes.reserve(features);
         self.upper_links.reserve(features.div_ceil(M - 1));
     }
 
     pub(super) fn finish_build(&mut self) {
-        self.descriptors.shrink_to_fit();
+        if let Cow::Owned(descriptors) = &mut self.descriptors {
+            descriptors.shrink_to_fit();
+        }
         self.nodes.shrink_to_fit();
         self.upper_links.shrink_to_fit();
     }
 
+    /// Capacity-based bytes of the nodes, the upper-layer links, and owned descriptors.
     pub(super) fn memory_bytes(&self) -> usize {
-        self.descriptors.capacity() * size_of::<T>()
+        let descriptors = match &self.descriptors {
+            Cow::Owned(descriptors) => descriptors.capacity() * size_of::<T>(),
+            Cow::Borrowed(_) => 0,
+        };
+        descriptors
             + self.nodes.capacity() * size_of::<Node>()
             + self.upper_links.capacity() * size_of::<LinkBlock<M>>()
     }
 
-    pub(super) fn insert(&mut self, descriptor: &[T], scratch: &mut SearchScratch) {
-        assert_eq!(descriptor.len(), self.dimension);
+    /// Link the next stored descriptor, number `self.len()`, into the graph.
+    pub(super) fn insert(&mut self, scratch: &mut SearchScratch) {
         let index = self.len();
+        assert!(
+            (index + 1) * self.dimension <= self.descriptors.len(),
+            "HNSW store has no descriptor {index}"
+        );
         assert!(index < u32::MAX as usize, "HNSW index exceeds u32 capacity");
         let level = self.random_level();
-        self.descriptors.extend_from_slice(descriptor);
         let upper_offset = self.upper_links.len();
         assert!(upper_offset < u32::MAX as usize);
         self.upper_links
@@ -232,13 +252,13 @@ where
         }
     }
 
-    pub(super) fn search<'a>(
+    pub(super) fn search<'s>(
         &self,
         query: &[T],
         k: usize,
         ef_search: usize,
-        scratch: &'a mut SearchScratch,
-    ) -> &'a [Candidate] {
+        scratch: &'s mut SearchScratch,
+    ) -> &'s [Candidate] {
         debug_assert_eq!(query.len(), self.dimension);
         let Some(entry_point) = self.entry_point else {
             return &[];
@@ -465,6 +485,23 @@ where
             })
         })
     }
+}
+
+/// Upper estimate of [`HnswGraph::memory_bytes`] for a graph of `features` borrowed descriptors.
+///
+/// The layer-0 nodes are exact. The upper layers are random: a node reaches layer `l` with
+/// probability `M^-l`, so it owns `1 / (M - 1)` upper link blocks on average. The estimate allows
+/// twice that, plus `MAX_LEVEL` blocks so that one tall node of a small graph fits too. A sum of
+/// independent levels that large lies more than 25 standard deviations above its mean at 8,000
+/// descriptors.
+pub(super) fn memory_bytes_estimate(features: usize) -> usize {
+    let upper_blocks = features
+        .div_ceil(M - 1)
+        .saturating_mul(2)
+        .saturating_add(MAX_LEVEL);
+    features
+        .saturating_mul(size_of::<Node>())
+        .saturating_add(upper_blocks.saturating_mul(size_of::<LinkBlock<M>>()))
 }
 
 /// Map a metric distance onto the graph's integer ordering key.

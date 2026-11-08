@@ -116,6 +116,14 @@ pub trait PairMatcher: Send + Sync {
         Ok(None)
     }
 
+    /// Upper estimate, in bytes, of the state [`Self::prepare`] holds for the whole stage.
+    ///
+    /// The pipeline takes it off the available memory before it sizes the pool of pair workers.
+    /// The default is 0, for matchers that prepare nothing.
+    fn prepared_memory_bytes(&self, _ctx: PairMatcherPreparation<'_>) -> usize {
+        0
+    }
+
     /// Match `fi` (features of `ctx.view_i`) against `fj` (features of `ctx.view_j`).
     fn match_features(
         &self,

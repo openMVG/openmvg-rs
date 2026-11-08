@@ -82,7 +82,10 @@ fn exact(queries: &[&[u8]], database: &[&[u8]]) -> Vec<Vec<Match>> {
         .expect("valid exact matching input")
 }
 
-fn hnsw_index(config: HnswConfig, database: &[&[u8]]) -> HnswMatcher<u8, SquaredL2DistanceU8> {
+fn hnsw_index(
+    config: HnswConfig,
+    database: &[&[u8]],
+) -> HnswMatcher<'static, u8, SquaredL2DistanceU8> {
     let mut matcher = HnswMatcher::with_config(config.with_seed(SEED.into()));
     matcher.build(database).expect("valid HNSW database");
     matcher

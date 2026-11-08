@@ -102,6 +102,26 @@ pub(crate) fn bounded_workers(
     )
 }
 
+/// [`bounded_workers`] for a stage that also holds `shared_gib` of state for its whole run,
+/// such as matcher indexes: that memory comes off the available memory first.
+#[cfg(feature = "parallel")]
+pub(crate) fn bounded_workers_after_shared(
+    num_tasks: usize,
+    per_worker_gib: f64,
+    shared_gib: f64,
+    hard_cap: usize,
+    explicit_workers: Option<usize>,
+) -> usize {
+    bounded_workers_from_limits(
+        num_tasks,
+        per_worker_gib,
+        hard_cap,
+        rayon::current_num_threads(),
+        memory::available_memory_gib().map(|gib| (gib - shared_gib).max(0.0)),
+        explicit_workers,
+    )
+}
+
 #[cfg(feature = "parallel")]
 fn bounded_workers_from_limits(
     num_tasks: usize,

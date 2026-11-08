@@ -138,6 +138,13 @@ impl PipelinePairMatcher for PairMatcherAdapter {
         }
     }
 
+    fn prepared_memory_bytes(&self, ctx: PairMatcherPreparation<'_>) -> usize {
+        match self.matcher_type {
+            MatcherType::BruteForce => 0,
+            MatcherType::Hnsw { .. } => hnsw::prepared_memory_bytes(ctx, self.acceptance),
+        }
+    }
+
     fn match_features(
         &self,
         ctx: &PairContext,

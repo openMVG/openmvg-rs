@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Disjoint sets over the dense indices of the sorted track nodes.
 ///
-/// Every index comes from `node_indices`, so it is below the node count and
+/// Every index comes from `node_index`, so it is below the node count and
 /// the range checks of [`DenseDisjointSets`] cannot fail.
 struct NodeSets(DenseDisjointSets);
 
@@ -78,10 +78,9 @@ pub fn build_tracks(matches: &[TrackMatch]) -> TrackSet {
     }
 
     let nodes = sorted_nodes(matches.iter().copied());
-    let indices = node_indices(&nodes);
     let mut node_sets = NodeSets::new(nodes.len());
     for &TrackMatch { first, second } in matches {
-        node_sets.union(indices[&first], indices[&second]);
+        node_sets.union(node_index(&nodes, first), node_index(&nodes, second));
     }
     extract_tracks(&nodes, &mut node_sets)
 }
@@ -120,9 +119,8 @@ pub fn build_tracks_scored_owned(mut matches: Vec<ScoredMatch>) -> TrackBuildRep
 
     let mut nodes = sorted_nodes(matches.iter().map(|matched| matched.matched()));
     // `sorted_nodes` starts with two entries per match. Release the usually large excess
-    // capacity before allocating the feature index and conflict-tracking state.
+    // capacity before allocating the disjoint sets and conflict-tracking state.
     nodes.shrink_to_fit();
-    let indices = node_indices(&nodes);
     let compare_matches = |left: &ScoredMatch, right: &ScoredMatch| {
         let (left_first, left_second) = canonical_pair(left.matched());
         let (right_first, right_second) = canonical_pair(right.matched());
@@ -154,8 +152,8 @@ pub fn build_tracks_scored_owned(mut matches: Vec<ScoredMatch>) -> TrackBuildRep
 
     for matched in matches {
         let (first, second) = canonical_pair(matched.matched());
-        let first_root = node_sets.find(indices[&first]);
-        let second_root = node_sets.find(indices[&second]);
+        let first_root = node_sets.find(node_index(&nodes, first));
+        let second_root = node_sets.find(node_index(&nodes, second));
         if first_root == second_root {
             redundant_match_count += 1;
             continue;
@@ -200,13 +198,18 @@ fn sorted_nodes(matches: impl Iterator<Item = TrackMatch>) -> Vec<TrackObservati
     nodes
 }
 
-fn node_indices(nodes: &[TrackObservation]) -> BTreeMap<TrackObservation, usize> {
+/// Dense index of `observation` among the track nodes.
+///
+/// `nodes` comes from `sorted_nodes`, which sorts by the derived total order of
+/// `TrackObservation` and then removes the equal neighbors, so it is strictly increasing and
+/// each observation has exactly one position, the one `binary_search` returns. Callers look up
+/// only endpoints of the matches that `sorted_nodes` consumed, so the search always finds the
+/// observation; the `Err` arm cannot happen and returns the insertion point only to avoid a
+/// panic path.
+fn node_index(nodes: &[TrackObservation], observation: TrackObservation) -> usize {
     nodes
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, feature)| (feature, index))
-        .collect()
+        .binary_search(&observation)
+        .unwrap_or_else(|insertion| insertion)
 }
 
 fn extract_tracks(nodes: &[TrackObservation], node_sets: &mut NodeSets) -> TrackSet {

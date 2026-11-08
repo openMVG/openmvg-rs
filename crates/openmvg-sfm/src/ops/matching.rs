@@ -62,13 +62,10 @@ pub fn match_pairs_with_progress(
     // Preparation builds per-image indexes, so it runs inside the same bounded
     // pool as the pair fan-out.
     let ws: &SfmWorkspace = workspace;
+    let preparation =
+        PairMatcherPreparation::new(ws.features_view(), &pairs, ws.root_seed(), progress);
     let run = || -> Result<Vec<(usize, PairMatches)>> {
-        let prepared = matcher.prepare(PairMatcherPreparation::new(
-            ws.features_view(),
-            &pairs,
-            ws.root_seed(),
-            progress,
-        ))?;
+        let prepared = matcher.prepare(preparation)?;
         cancellation_point(progress)?;
         progress.begin(SfmProgressStage::Matching, pair_ids.len());
 
@@ -126,12 +123,16 @@ pub fn match_pairs_with_progress(
 
     #[cfg(feature = "parallel")]
     let results = {
-        // Matching is memory-light (descriptors are already resident; per-pair buffers
-        // are small), so it can use all cores — the 0.5 GiB/worker budget only kicks in
-        // to throttle if the machine is genuinely low on RAM.
-        let workers = crate::ops::bounded_workers(
+        // The descriptors are already resident and the per-pair buffers are small, so a
+        // worker's 0.5 GiB is generous and matching can use all cores. The prepared matcher
+        // state (the links of the HNSW indexes, about 113 bytes per descriptor) is shared by
+        // every worker, so it comes off the available memory first. The worker count throttles
+        // only when RAM is short, and never changes the matches.
+        let prepared_gib = matcher.prepared_memory_bytes(preparation) as f64 / (1u64 << 30) as f64;
+        let workers = crate::ops::bounded_workers_after_shared(
             pair_ids.len(),
             0.5,
+            prepared_gib,
             usize::MAX,
             ws.max_parallel_workers().map(|workers| workers.get()),
         );

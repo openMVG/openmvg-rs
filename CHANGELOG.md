@@ -28,6 +28,12 @@ solves again instead of rejecting its full bundle adjustment.
 - `reconstruct(camera_model=..., share_intrinsics=...)`, with the names of the
   `openmvg-sfm` options: frames extracted from one video can share one estimated camera.
 
+#### `openmvg-features`
+
+- `HnswMatcher::build_borrowed` builds an index over a buffer of descriptors stored back to
+  back, which it borrows instead of copying, so an index of 128-byte `u8` descriptors takes half
+  the memory; `HnswMatcher::estimate_index_memory_bytes` bounds such an index before it is built.
+
 #### `openmvg-ba`
 
 - Camera rigs: `BundleSensor::new(body_to_sensor, variables)` mounts a camera on a moving body,
@@ -78,6 +84,12 @@ solves again instead of rejecting its full bundle adjustment.
   are its only implementations. ALP `extract_typed` now finalizes each descriptor in the storage
   type while it describes, the path `extract_u8` already took, so `extract_f32` no longer keeps
   a second copy of every descriptor. Features are unchanged.
+- Breaking: `HnswMatcher<'a, T, Met>` gains the lifetime of the descriptors `build_borrowed`
+  borrows. Write `HnswMatcher<'static, T, Met>` where a signature names an index made by
+  `build`, which still copies them.
+- `build_tracks`, `build_tracks_scored` and `build_tracks_scored_owned` find each observation
+  in their sorted node list instead of building a map of every observation, which lowers their
+  peak memory by about 50 bytes per observation. Tracks are unchanged.
 
 #### `openmvg-ba`
 
@@ -178,6 +190,9 @@ solves again instead of rejecting its full bundle adjustment.
   self-calibration, no longer revive the landmarks that cleanup rejected: with no new pose they
   have no new evidence, and the next cleanup rejected most of them again, round after round.
   Reconstructions keep slightly fewer points, at a lower reprojection error.
+- HNSW matching builds its indexes over the descriptors in the feature store instead of copying
+  them, which cuts the memory of its indexes by more than half, and the matching stage takes the
+  indexes off the available memory when it sizes its worker pool. Matches are unchanged.
 
 ### Removed
 
