@@ -18,6 +18,7 @@
 //! `value.utf8` instead of failing the decoder. The key-value metadata, `ARROW:schema`
 //! included, is ignored: the Parquet types alone define the columns.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,11 +40,19 @@ use super::table::{Column, Table, Values};
 /// Codecs a table file may use (§8).
 const ALLOWED_CODECS: &[&str] = &["SNAPPY", "UNCOMPRESSED"];
 
+/// How many values one decoded batch holds across all leaves. The decoder reserves a batch for
+/// every leaf before it reads a page, so a batch is this budget divided by the leaf count:
+/// neither a claimed row count nor a column count sizes the reservation (about 24 MiB at most),
+/// and a table of 16 columns still decodes in batches of 131,072 rows.
+const BATCH_VALUES: usize = 1 << 21;
+
 /// One leaf of the Parquet schema, in the terms the column rules use.
 struct Leaf<'a> {
     /// The dotted path, as Parquet tools print it.
     path: String,
     descriptor: &'a ColumnDescriptor,
+    /// The top-level field the leaf sits in: the leaf itself for a top-level primitive.
+    root: &'a Type,
 }
 
 impl Leaf<'_> {
@@ -123,7 +132,19 @@ fn ltype_of_leaf(leaf: &ColumnDescriptor) -> Option<LType> {
     }
 }
 
-/// The logical type of a column from its leaves, or `None` when §8 does not allow it.
+/// Whether a group is annotated `LIST`, by its logical type or, without one, its converted type.
+fn is_list(group: &Type) -> bool {
+    let info = group.get_basic_info();
+    match info.logical_type_ref() {
+        Some(LogicalType::List) => true,
+        None => info.converted_type() == ConvertedType::LIST,
+        Some(_) => false,
+    }
+}
+
+/// The logical type of a column from its leaves, or `None` when §8 does not allow it. A list
+/// leaf forms a column only inside a group annotated `LIST`: parquet decodes a `MAP` group of
+/// one field as a list too.
 fn ltype_of_parquet(column: &str, leaves: &[&Leaf<'_>]) -> Option<LType> {
     let [leaf] = leaves else { return None };
     if !leaf.forms(column) {
@@ -132,7 +153,7 @@ fn ltype_of_parquet(column: &str, leaves: &[&Leaf<'_>]) -> Option<LType> {
     let kind = ltype_of_leaf(leaf.descriptor)?;
     if leaf.repetition() == 1 {
         return match kind {
-            LType::Scalar(scalar) => Some(LType::List(scalar)),
+            LType::Scalar(scalar) if is_list(leaf.root) => Some(LType::List(scalar)),
             _ => None,
         };
     }
@@ -202,17 +223,24 @@ fn column_checks(
     let leaves: Vec<Leaf<'_>> = descriptor
         .columns()
         .iter()
-        .map(|c| Leaf {
+        .enumerate()
+        .map(|(i, c)| Leaf {
             path: c.path().parts().join("."),
             descriptor: c.as_ref(),
+            root: descriptor.get_column_root(i),
         })
         .collect();
+    // Columns in file order, and where each column sits among them.
     let mut groups: Vec<(String, Vec<&Leaf<'_>>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for leaf in &leaves {
         let column = leaf.column();
-        match groups.iter_mut().find(|(c, _)| *c == column) {
-            Some((_, group)) => group.push(leaf),
-            None => groups.push((column, vec![leaf])),
+        match index.get(&column) {
+            Some(&i) => groups[i].1.push(leaf),
+            None => {
+                index.insert(column.clone(), groups.len());
+                groups.push((column, vec![leaf]));
+            }
         }
     }
     let mut found = Vec::new();
@@ -247,7 +275,7 @@ fn column_checks(
     let missing: Vec<&str> = spec
         .columns
         .iter()
-        .filter(|c| !c.nullable && !groups.iter().any(|(column, _)| column == c.name))
+        .filter(|c| !c.nullable && !index.contains_key(c.name))
         .map(|c| c.name)
         .collect();
     if !missing.is_empty() {
@@ -338,7 +366,8 @@ fn concatenated(field: &Field, pieces: &[ArrayRef]) -> Result<ArrayRef, String> 
 }
 
 /// Decode every column of the open file into one array, `STRING` leaves as bytes. The footer
-/// is parsed again with that schema, so the decoder reads the file the checks read.
+/// is parsed again with that schema, so the decoder reads the file the checks read. A table
+/// larger than one batch is decoded in pieces and concatenated.
 fn decode(
     file: File,
     footer: &[u8],
@@ -354,8 +383,11 @@ fn decode(
         ArrowReaderOptions::new().with_skip_arrow_metadata(true),
     )
     .map_err(|e| e.to_string())?;
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
-        .with_batch_size(rows.max(1));
+    let batch = (BATCH_VALUES / descriptor.num_columns().max(1))
+        .min(rows)
+        .max(1);
+    let builder =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata).with_batch_size(batch);
     let fields = builder.schema().fields().clone();
     let mut pieces: Vec<Vec<ArrayRef>> = vec![Vec::new(); fields.len()];
     for batch in builder.build().map_err(|e| e.to_string())? {
@@ -378,18 +410,25 @@ pub(crate) fn load_table(root: &Path, name: &str, rows: u64) -> Result<Table, Ve
     let spec = schema::table_spec(name);
     let file_name = format!("{name}.parquet");
     let path = root.join(&file_name);
-    let (file, footer, metadata) =
-        match File::open(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|file| {
-                let footer = footer::read(&file)?;
-                let metadata =
-                    ParquetMetaDataReader::decode_metadata(&footer).map_err(|e| e.to_string())?;
-                Ok((file, footer, metadata))
-            }) {
-            Ok(opened) => opened,
-            Err(error) => return Err(file_problem(name, &file_name, error)),
-        };
+    // The file type is checked before the file is opened: opening a FIFO blocks until a writer
+    // appears.
+    let (file, footer, metadata) = match std::fs::metadata(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(format!("{file_name} is not a regular file"));
+            }
+            File::open(&path).map_err(|e| e.to_string())
+        })
+        .and_then(|file| {
+            let footer = footer::read(&file)?;
+            let metadata =
+                ParquetMetaDataReader::decode_metadata(&footer).map_err(|e| e.to_string())?;
+            Ok((file, footer, metadata))
+        }) {
+        Ok(opened) => opened,
+        Err(error) => return Err(file_problem(name, &file_name, error)),
+    };
 
     let mut out = Vec::new();
     footer_checks(&mut out, &metadata, name, rows);
@@ -402,9 +441,11 @@ pub(crate) fn load_table(root: &Path, name: &str, rows: u64) -> Result<Table, Ve
     if !out.is_empty() {
         return Err(out);
     }
+    footer::check_pages(&file, &metadata, footer.len())
+        .map_err(|error| file_problem(name, &file_name, error))?;
     let rows =
         usize::try_from(rows).map_err(|error| file_problem(name, &file_name, error.to_string()))?;
-    let mut arrays = decode(file, &footer, metadata.file_metadata().schema_descr(), rows)
+    let arrays = decode(file, &footer, metadata.file_metadata().schema_descr(), rows)
         .map_err(|error| file_problem(name, &file_name, error))?;
     if let Some((column, array)) = arrays.iter().find(|(_, array)| array.len() != rows) {
         return Err(vec![Violation::in_table(
@@ -418,14 +459,14 @@ pub(crate) fn load_table(root: &Path, name: &str, rows: u64) -> Result<Table, Ve
     }
 
     // A §5 column is read as its §5 type, an extra column as the type of its Parquet type.
+    let mut arrays: HashMap<String, ArrayRef> = arrays.into_iter().collect();
     let mut decoded = Vec::with_capacity(found.len());
     for (column, lt) in found {
         let c = spec.column(&column);
         let ltype = c.map_or(lt, |c| c.ltype);
         let Some(values) = arrays
-            .iter()
-            .position(|(n, _)| *n == column)
-            .and_then(|i| Values::from_array(&arrays.swap_remove(i).1, ltype))
+            .remove(&column)
+            .and_then(|array| Values::from_array(&array, ltype))
         else {
             return Err(vec![Violation::in_table(
                 Rule::ParquetType,
@@ -467,4 +508,245 @@ pub(crate) fn load_table(root: &Path, name: &str, rows: u64) -> Result<Table, Ve
         rows,
         columns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::crafted::{self, Chunk, INT32, INT64, Limits};
+    use super::*;
+
+    /// A table that §5 does not define, so that only the §8 checks apply.
+    const TABLE: &str = "crafted";
+
+    fn rules(result: &Result<Table, Vec<Violation>>) -> Vec<Rule> {
+        match result {
+            Ok(_) => Vec::new(),
+            Err(violations) => violations.iter().map(Violation::rule).collect(),
+        }
+    }
+
+    fn message(result: &Result<Table, Vec<Violation>>) -> String {
+        match result {
+            Ok(_) => String::new(),
+            Err(violations) => violations.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn a_table_larger_than_one_batch_is_read_whole() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{Int32Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+
+        // 64 leaves make batches of 32,768 rows, so 40,000 rows decode in two pieces.
+        let rows = 40_000usize;
+        let mut columns: Vec<(String, ArrayRef)> = (0..63)
+            .map(|j| {
+                let values = (0..rows).map(|i| (i % 7) as i32 + j);
+                let array: ArrayRef = Arc::new(Int32Array::from_iter_values(values));
+                (format!("c{j}"), array)
+            })
+            .collect();
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..rows).map(|i| Some(vec![Some((i % 5) as i32); i % 3])),
+        );
+        columns.push(("l".to_owned(), Arc::new(list.clone())));
+        assert!(BATCH_VALUES / columns.len() < rows);
+        let batch = RecordBatch::try_from_iter(columns.clone()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let file = File::create(scratch.path().join(format!("{TABLE}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let table = load_table(scratch.path(), TABLE, rows as u64).unwrap();
+        for (name, expected) in &columns[..63] {
+            assert_eq!(
+                table.values(name).unwrap().array(),
+                expected.as_ref(),
+                "{name}"
+            );
+        }
+        let found = table.values("l").unwrap().array();
+        let found = found.as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(found.value_offsets(), list.value_offsets());
+        assert_eq!(found.values().as_ref(), list.values().as_ref());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_row_counts_do_not_size_the_decoder_buffers() {
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 60,
+            wall_seconds: 120,
+        };
+        crafted::guarded(
+            module_path!(),
+            "claimed_row_counts_do_not_size_the_decoder_buffers",
+            limits,
+            || {
+                let scratch = tempfile::tempdir().unwrap();
+                // A few hundred bytes claiming 2^40 rows in one row group, with no pages behind them.
+                let rows = 1i64 << 40;
+                let file = crafted::file(
+                    vec![crafted::root(1), crafted::required("x", INT64)],
+                    rows,
+                    vec![(rows, vec![Chunk::of("x", INT64, Vec::new())])],
+                );
+                crafted::put(scratch.path(), TABLE, &file);
+                let result = load_table(scratch.path(), TABLE, rows as u64);
+                assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
+                assert!(
+                    message(&result).contains("decodes to 0 rows"),
+                    "{}",
+                    message(&result)
+                );
+
+                // Ten thousand columns, each claiming one writer row group of rows: a batch of the
+                // writer's row-group size would still reserve 10 GiB across the columns.
+                let columns = 10_000;
+                let rows = 131_072i64;
+                let names: Vec<String> = (0..columns).map(|i| format!("c{i}")).collect();
+                let mut schema = vec![crafted::root(columns)];
+                schema.extend(names.iter().map(|n| crafted::required(n, INT64)));
+                let chunks = names
+                    .iter()
+                    .map(|n| Chunk::of(n, INT64, Vec::new()))
+                    .collect();
+                crafted::put(
+                    scratch.path(),
+                    TABLE,
+                    &crafted::file(schema, rows, vec![(rows, chunks)]),
+                );
+                let result = load_table(scratch.path(), TABLE, rows as u64);
+                assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dictionary_pages_cannot_claim_more_values_than_their_bytes() {
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 60,
+            wall_seconds: 120,
+        };
+        crafted::guarded(
+            module_path!(),
+            "dictionary_pages_cannot_claim_more_values_than_their_bytes",
+            limits,
+            || {
+                let scratch = tempfile::tempdir().unwrap();
+                let one = 7i64.to_le_bytes();
+                let table = |pages: Vec<u8>, dictionary: bool, rows: i64| {
+                    let mut chunk = Chunk::of("x", INT64, pages);
+                    chunk.dictionary = dictionary;
+                    crafted::file(
+                        vec![crafted::root(1), crafted::required("x", INT64)],
+                        rows,
+                        vec![(rows, vec![chunk])],
+                    )
+                };
+                // A dictionary page of 8 bytes that claims 2^31 - 1 values: 16 GiB if trusted.
+                let first = crafted::dictionary_page(i32::MAX, &one);
+                // The same page after a data page: a decoder meets it when the batch needs a
+                // second page, so every page of a chunk is bounded, not only the first.
+                let mut second = crafted::data_page(1, &one);
+                second.extend(crafted::dictionary_page(i32::MAX, &one));
+                for (pages, dictionary) in [(first, true), (second, false)] {
+                    crafted::put(scratch.path(), TABLE, &table(pages, dictionary, 2));
+                    let result = load_table(scratch.path(), TABLE, 2);
+                    assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
+                    assert!(
+                        message(&result).contains("dictionary page"),
+                        "{}",
+                        message(&result)
+                    );
+                }
+                // An honest dictionary page passes the bound.
+                crafted::put(
+                    scratch.path(),
+                    TABLE,
+                    &table(crafted::dictionary_page(1, &one), true, 0),
+                );
+                let result = load_table(scratch.path(), TABLE, 0);
+                assert!(
+                    !message(&result).contains("dictionary page"),
+                    "{}",
+                    message(&result)
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn column_checks_take_linear_time_in_the_column_count() {
+        // Grouping leaves into columns and finding each decoded column scanned every column
+        // seen so far, n^2 / 2 name comparisons each: 2 * 10^10 for 2 * 10^5 columns, minutes
+        // of CPU. One hash lookup per leaf and per column checks them in about a second.
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 20,
+            wall_seconds: 60,
+        };
+        crafted::guarded(
+            module_path!(),
+            "column_checks_take_linear_time_in_the_column_count",
+            limits,
+            || {
+                let columns = 200_000;
+                let mut schema = vec![crafted::root(columns)];
+                schema.extend((0..columns).map(|i| crafted::required(&format!("c{i}"), INT64)));
+                let scratch = tempfile::tempdir().unwrap();
+                crafted::put(scratch.path(), TABLE, &crafted::file(schema, 0, Vec::new()));
+                let table = load_table(scratch.path(), TABLE, 0).unwrap();
+                assert_eq!(table.columns.len(), columns);
+                assert_eq!(table.columns[columns - 1].name, format!("c{}", columns - 1));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_table_file_that_is_not_a_regular_file_is_refused_without_opening_it() {
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 20,
+            wall_seconds: 30,
+        };
+        let test = "a_table_file_that_is_not_a_regular_file_is_refused_without_opening_it";
+        crafted::guarded(module_path!(), test, limits, || {
+            let scratch = tempfile::tempdir().unwrap();
+            if !crafted::mkfifo(&scratch.path().join(format!("{TABLE}.parquet"))) {
+                eprintln!("skipped: mkfifo is unavailable");
+                return;
+            }
+            let result = load_table(scratch.path(), TABLE, 0);
+            assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
+            assert!(
+                message(&result).contains("not a regular file"),
+                "{}",
+                message(&result)
+            );
+        });
+    }
+
+    #[test]
+    fn a_list_column_needs_the_list_annotation() {
+        // parquet decodes a MAP group of one field as a list, which §8 does not allow.
+        let scratch = tempfile::tempdir().unwrap();
+        for (annotation, expected) in [
+            (crafted::CONVERTED_LIST, vec![]),
+            (crafted::CONVERTED_MAP, vec![Rule::ParquetType]),
+        ] {
+            let mut schema = vec![crafted::root(1)];
+            schema.extend(crafted::nested("m", annotation, INT32));
+            crafted::put(scratch.path(), TABLE, &crafted::file(schema, 0, Vec::new()));
+            let result = load_table(scratch.path(), TABLE, 0);
+            assert_eq!(rules(&result), expected, "{}", message(&result));
+        }
+    }
 }

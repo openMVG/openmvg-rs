@@ -26,6 +26,8 @@ pub(crate) mod write;
 
 #[cfg(test)]
 pub(crate) mod conformance;
+#[cfg(test)]
+mod tests;
 
 use std::path::Path;
 

@@ -431,72 +431,7 @@ def rewrite(directory: Path, name: str, edit: Callable[[pa.Table], pa.Table], **
     )
 
 
-class Compact:
-    """A cursor over the Thrift compact bytes of a Parquet footer, enough to find a field."""
-
-    def __init__(self, data: bytes):
-        self.data, self.at = data, 0
-
-    def byte(self) -> int:
-        self.at += 1
-        return self.data[self.at - 1]
-
-    def varint(self) -> int:
-        value, shift = 0, 0
-        while True:
-            byte = self.byte()
-            value |= (byte & 0x7F) << shift
-            if byte < 0x80:
-                return value
-            shift += 7
-
-    def header(self, last: int) -> tuple[int, int]:
-        """The id and type of the next field after field ``last``; type 0 ends the struct."""
-        byte = self.byte()
-        if byte == 0:
-            return last, 0
-        if byte >> 4:
-            return last + (byte >> 4), byte & 0x0F
-        u = self.varint()
-        return (u >> 1) ^ -(u & 1), byte & 0x0F
-
-    def skip(self, kind: int) -> None:
-        if kind == 3:
-            self.at += 1
-        elif kind in (4, 5, 6):
-            self.varint()
-        elif kind == 7:
-            self.at += 8
-        elif kind == 8:
-            length = self.varint()
-            self.at += length
-        elif kind in (9, 10):
-            header = self.byte()
-            count = self.varint() if header >> 4 == 15 else header >> 4
-            element = header & 0x0F
-            for _ in range(count):
-                self.skip(3 if element in (1, 2) else element)  # a boolean element takes a byte
-        elif kind == 11:
-            count = self.varint()
-            types = self.byte() if count else 0
-            for _ in range(count):
-                self.skip(types >> 4)
-                self.skip(types & 0x0F)
-        elif kind == 12:
-            field, kind = self.header(0)
-            while kind:
-                self.skip(kind)
-                field, kind = self.header(field)
-        elif kind not in (1, 2):  # a boolean field carries its value in the header
-            raise ValueError(f"unknown Thrift type {kind}")
-
-    def find(self, wanted: int) -> None:
-        """Move to the value of top-level field ``wanted``."""
-        field, kind = self.header(0)
-        while field != wanted:
-            assert kind, f"no field {wanted}"
-            self.skip(kind)
-            field, kind = self.header(field)
+Compact = omvg.Compact
 
 
 def varint(value: int) -> bytes:
@@ -731,6 +666,60 @@ def _billions_of_row_groups(directory: Path) -> None:
     patch_footer(directory / "points.parquet", 4, billions)
 
 
+def _zigzag(value: int) -> bytes:
+    return varint((value << 1) ^ (value >> 63))
+
+
+def _dictionary_page_header(size: int, values: int) -> bytes:
+    """A dictionary page header of ``values`` plain values, both page sizes ``size``."""
+    return (
+        b"\x15"
+        + _zigzag(2)  # type: DICTIONARY_PAGE
+        + b"\x15"
+        + _zigzag(size)  # uncompressed_page_size
+        + b"\x15"
+        + _zigzag(size)  # compressed_page_size
+        + b"\x4c\x15"
+        + _zigzag(values)  # dictionary_page_header: num_values
+        + b"\x15"
+        + _zigzag(0)  # encoding: PLAIN
+        + b"\x00\x00"
+    )
+
+
+def _dictionary_claim(directory: Path) -> None:
+    """The dictionary page of points.id claims 2^31 - 1 values. The longer header takes its
+    bytes from the page data, so every offset in the file stays the same."""
+    path = directory / "points.parquet"
+    rewrite(directory, "points", lambda t: t, compression="none", use_dictionary=["id"])
+    md = pq.ParquetFile(path).metadata
+    chunk = md.row_group(0).column(md.schema.names.index("id"))
+    blob = path.read_bytes()
+    at = chunk.dictionary_page_offset
+    header = omvg._page_header(blob[at : at + 256])
+    total = header.length + header.compressed
+    for size in range(header.compressed, 0, -1):
+        claim = _dictionary_page_header(size, 2**31 - 1)
+        if len(claim) + size == total:
+            break
+    data = blob[at + header.length : at + header.length + size]
+    path.write_bytes(blob[:at] + claim + data + blob[at + total :])
+
+
+def _map_annotation(directory: Path) -> None:
+    """Annotate the views.tags group MAP instead of LIST, in the converted and logical types.
+    Both annotations keep their encoded length, so every offset in the file stays the same."""
+    path = directory / "views.parquet"
+    rewrite(directory, "views", lambda t: t, store_schema=False)
+    blob = path.read_bytes()
+    length = struct.unpack("<I", blob[-8:-4])[0]
+    start = len(blob) - 8 - length
+    # name "tags", num_children 1, converted_type LIST (3), logicalType {LIST: {}}
+    at = blob.index(b"\x18\x04tags\x15\x02\x15\x06\x4c\x3c\x00\x00", start)
+    patched = b"\x18\x04tags\x15\x02\x15\x02\x4c\x2c\x00\x00"  # MAP (1), {MAP: {}}
+    path.write_bytes(blob[:at] + patched + blob[at + len(patched) :])
+
+
 INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
     # Manifest (§3).
     (
@@ -841,6 +830,13 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
         _manifest(lambda m: m["tables"]["points"].update(rows=9)),
     ),
     (
+        "manifest_rows_range",
+        "manifest.tables",
+        "a row count is 2^64, one past the largest allowed",
+        None,
+        _manifest(lambda m: m["tables"]["views"].update(rows=2**64)),
+    ),
+    (
         "manifest_rows_fraction",
         "manifest.tables",
         "a row count is written as 4.0",
@@ -916,6 +912,13 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
         _file_edit(_billions_of_row_groups),
     ),
     (
+        "parquet_dictionary_count",
+        "parquet.file",
+        "a dictionary page claims 2^31 - 1 values in a few dozen bytes",
+        None,
+        _file_edit(_dictionary_claim),
+    ),
+    (
         "parquet_codec",
         "parquet.codec",
         "a file uses zstd",
@@ -969,6 +972,19 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
             pa.array([{"us": v} for v in (1, 2, 3, 4)], pa.struct([("us", pa.int32())])),
         ),
         {},
+    ),
+    (
+        "parquet_type_map",
+        "parquet.type",
+        "an extra list column is annotated MAP, which a reader could decode as a list",
+        _add_column(
+            "views",
+            "tags",
+            pa.array(
+                [[1], [2, 3], [], [4]], pa.list_(pa.field("element", pa.int32(), nullable=False))
+            ),
+        ),
+        _file_edit(_map_annotation),
     ),
     (
         "schema_missing_column",

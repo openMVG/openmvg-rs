@@ -34,6 +34,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -51,6 +52,7 @@ ALLOWED_CODECS = ("SNAPPY", "UNCOMPRESSED")
 ROTATION_TOLERANCE = 1e-8
 DIRECTION_TOLERANCE = 1e-8
 ROW_GROUP_SIZE = 131_072
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
 _NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
 _TABLE_NAME = re.compile(r"[a-z0-9_]+\Z")
@@ -563,8 +565,10 @@ def _is_column_leaf(leaf, column: str) -> bool:
     )
 
 
-def _ltype_of_parquet(column: str, leaves: Sequence) -> LType | None:
-    """The logical type of a Parquet column from its leaf schema, or None if not allowed."""
+def _ltype_of_parquet(column: str, leaves: Sequence, lists: set[str]) -> LType | None:
+    """The logical type of a Parquet column from its leaf schema, or None if not allowed. A
+    list leaf forms a column only inside a group annotated ``LIST`` (``lists``): pyarrow reads
+    a ``MAP`` group of one field as a list too."""
     if len(leaves) != 1 or not _is_column_leaf(leaves[0], column):
         return None
     c = leaves[0]
@@ -595,7 +599,7 @@ def _ltype_of_parquet(column: str, leaves: Sequence) -> LType | None:
     if kind is None:
         return None
     if c.max_repetition_level == 1:
-        return list_of(kind) if kind.kind in _SCALARS else None
+        return list_of(kind) if kind.kind in _SCALARS and column in lists else None
     return kind
 
 
@@ -1318,14 +1322,14 @@ def _check_manifest(m) -> list[Violation]:
         and isinstance(entry, dict)
         and isinstance(entry.get("rows"), int)
         and not isinstance(entry.get("rows"), bool)
-        and entry["rows"] >= 0
+        and 0 <= entry["rows"] < 2**64
         and isinstance(entry.get("hash"), str)
         and _HASH.match(entry["hash"])
         for name, entry in tables.items()
     ):
         bad(
             "manifest.tables",
-            "tables must map table names to {rows: integer >= 0, hash: sha256:<hex>}",
+            "tables must map table names to {rows: integer from 0 to 2^64 - 1, hash: sha256:<hex>}",
         )
     if not isinstance(m["content_hash"], str) or not _HASH.match(m["content_hash"]):
         bad(
@@ -1360,6 +1364,306 @@ def _manifest_content_hash(m: dict) -> bytes:
 
 
 # --------------------------------------------------------------------------------------------
+# Parquet structure (§8)
+# --------------------------------------------------------------------------------------------
+
+_MAX_DEPTH = 64
+_DICTIONARY_PAGE = 2
+_HEADER_READ = 256
+
+
+class Compact:
+    """A cursor over Thrift compact bytes that bounds every count by the bytes left and the
+    nesting depth by 64, raising ``ValueError`` on bytes that break either bound."""
+
+    def __init__(self, data: bytes, what: str = "the footer"):
+        self.data, self.at, self.what = data, 0, what
+
+    def byte(self) -> int:
+        if self.at >= len(self.data):
+            raise ValueError(f"{self.what} ends inside a value")
+        self.at += 1
+        return self.data[self.at - 1]
+
+    def varint(self) -> int:
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = self.byte()
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+        raise ValueError(f"{self.what} holds a varint longer than 10 bytes")
+
+    def zigzag(self) -> int:
+        u = self.varint()
+        return (u >> 1) ^ -(u & 1)
+
+    def bound(self, count: int) -> None:
+        if count > len(self.data) - self.at:
+            raise ValueError(
+                f"{self.what} claims {count} elements in {len(self.data) - self.at} bytes"
+            )
+
+    def skip_bytes(self, n: int) -> None:
+        if n > len(self.data) - self.at:
+            raise ValueError(f"{self.what} ends inside a value")
+        self.at += n
+
+    def binary(self) -> bytes:
+        length = self.varint()
+        start = self.at
+        self.skip_bytes(length)
+        return self.data[start : self.at]
+
+    def header(self, last: int) -> tuple[int, int]:
+        """The id and type of the next field after field ``last``; type 0 ends the struct."""
+        byte = self.byte()
+        if byte == 0:
+            return last, 0
+        if byte & 0x0F == 0:
+            raise ValueError(f"{self.what} holds the unknown Thrift type 0")
+        if byte >> 4:
+            return last + (byte >> 4), byte & 0x0F
+        return self.zigzag(), byte & 0x0F
+
+    def skip(self, kind: int, depth: int = 0, in_field: bool = True) -> None:
+        """Skip one value of type ``kind``; a boolean field carries its value in its header."""
+        if depth > _MAX_DEPTH:
+            raise ValueError(f"{self.what} nests deeper than {_MAX_DEPTH} levels")
+        if kind in (1, 2):
+            if not in_field:
+                self.skip_bytes(1)
+        elif kind == 3:
+            self.skip_bytes(1)
+        elif kind in (4, 5, 6):
+            self.varint()
+        elif kind == 7:
+            self.skip_bytes(8)
+        elif kind == 8:
+            self.skip_bytes(self.varint())
+        elif kind in (9, 10):
+            header = self.byte()
+            count = self.varint() if header >> 4 == 15 else header >> 4
+            self.bound(count)
+            for _ in range(count):
+                self.skip(header & 0x0F, depth + 1, in_field=False)
+        elif kind == 11:
+            count = self.varint()
+            if count:
+                types = self.byte()
+                self.bound(2 * count)
+                for _ in range(count):
+                    self.skip(types >> 4, depth + 1, in_field=False)
+                    self.skip(types & 0x0F, depth + 1, in_field=False)
+        elif kind == 12:
+            self.fields(depth + 1, lambda cursor, field, kind: False)
+        elif kind == 13:
+            self.skip_bytes(16)
+        else:
+            raise ValueError(f"{self.what} holds the unknown Thrift type {kind}")
+
+    def fields(self, depth: int, visit) -> None:
+        """Walk the fields of a struct; ``visit(cursor, id, type)`` returns whether it read the
+        value, and the walker skips the values it did not."""
+        if depth > _MAX_DEPTH:
+            raise ValueError(f"{self.what} nests deeper than {_MAX_DEPTH} levels")
+        field, kind = self.header(0)
+        while kind:
+            if not visit(self, field, kind):
+                self.skip(kind, depth)
+            field, kind = self.header(field)
+
+    def find(self, wanted: int) -> None:
+        """Move to the value of top-level field ``wanted``."""
+        field, kind = self.header(0)
+        while field != wanted:
+            if not kind:
+                raise ValueError(f"{self.what} has no field {wanted}")
+            self.skip(kind)
+            field, kind = self.header(field)
+
+
+def _read_footer(path: Path) -> bytes:
+    """The footer bytes of a Parquet file, after the length and magic checks (§8)."""
+    size = path.stat().st_size
+    if size < 12:
+        raise ValueError(f"{size} bytes are too few for a Parquet file")
+    with open(path, "rb") as f:
+        f.seek(size - 8)
+        tail = f.read(8)
+        if tail[4:] != b"PAR1":
+            raise ValueError("the file does not end with the Parquet magic PAR1")
+        length = struct.unpack("<I", tail[:4])[0]
+        if length > size - 12:
+            raise ValueError(f"the footer claims {length} bytes of a {size}-byte file")
+        f.seek(size - 8 - length)
+        return f.read(length)
+
+
+def _schema_element(cursor: Compact, count: int) -> dict:
+    """Read one ``SchemaElement`` of a schema of ``count`` elements."""
+    element = {"name": "", "children": 0, "converted": None, "logical": None}
+
+    def logical(cursor: Compact, field: int, kind: int) -> bool:
+        if element["logical"] is None:
+            element["logical"] = field  # the LogicalType union names its type by field id
+        return False
+
+    def member(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) == (4, 8):
+            element["name"] = cursor.binary().decode("utf-8", "replace")
+        elif (field, kind) == (5, 5):
+            children = cursor.zigzag()
+            if not 0 <= children <= count:
+                raise ValueError(f"a schema element claims {children} children of {count} elements")
+            element["children"] = children
+        elif (field, kind) == (6, 5):
+            element["converted"] = cursor.zigzag()
+        elif (field, kind) == (10, 12):
+            cursor.fields(3, logical)
+        else:
+            return False
+        return True
+
+    cursor.fields(2, member)
+    return element
+
+
+def _list_columns(footer: bytes) -> set[str]:
+    """Walk a footer with every count bounded (§8), and return the names of the top-level
+    groups annotated ``LIST``: by the logical type ``LIST`` or, without a logical type, the
+    converted type ``LIST``."""
+    elements: list[dict] = []
+
+    def schema(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) != (2, 9):
+            return False
+        header = cursor.byte()
+        count = cursor.varint() if header >> 4 == 15 else header >> 4
+        cursor.bound(count)
+        for _ in range(count):
+            if header & 0x0F == 12:
+                elements.append(_schema_element(cursor, count))
+            else:
+                cursor.skip(header & 0x0F, 1, in_field=False)
+        return True
+
+    Compact(footer).fields(0, schema)
+    lists: set[str] = set()
+    at = 1
+    for _ in range(elements[0]["children"] if elements else 0):
+        if at >= len(elements):
+            break
+        top = elements[at]
+        logical, converted = top["logical"], top["converted"]
+        if top["children"] and (logical == 3 or (logical is None and converted == 3)):
+            lists.add(top["name"])
+        pending = 1  # elements left in the subtree of ``top``
+        while pending and at < len(elements):
+            pending += elements[at]["children"] - 1
+            at += 1
+    return lists
+
+
+@dataclass
+class _PageHeader:
+    length: int = 0
+    kind: int = -1
+    uncompressed: int = -1
+    compressed: int = -1
+    dictionary_values: int | None = None
+
+
+def _page_header(data: bytes) -> _PageHeader:
+    """Parse the page header at the start of ``data``."""
+    header = _PageHeader()
+
+    def dictionary(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) != (1, 5):
+            return False
+        header.dictionary_values = cursor.zigzag()
+        return True
+
+    def visit(cursor: Compact, field: int, kind: int) -> bool:
+        if kind == 5 and field in (1, 2, 3):
+            value = cursor.zigzag()
+            if field == 1:
+                header.kind = value
+            elif field == 2:
+                header.uncompressed = value
+            else:
+                header.compressed = value
+            return True
+        if (field, kind) == (7, 12):
+            cursor.fields(1, dictionary)
+            return True
+        return False
+
+    cursor = Compact(data, "a page header")
+    cursor.fields(0, visit)
+    header.length = cursor.at
+    return header
+
+
+def _value_bits(column) -> int:
+    """The fewest bits one plain-encoded value of a Parquet leaf takes."""
+    physical = column.physical_type
+    if physical == "FIXED_LEN_BYTE_ARRAY":
+        return 8 * max(column.length, 0)
+    return {"BOOLEAN": 1, "INT32": 32, "FLOAT": 32, "BYTE_ARRAY": 32, "INT96": 96}.get(physical, 64)
+
+
+def _check_pages(path: Path, md) -> None:
+    """Walk the pages of every column chunk: each chunk lies before the footer, each page
+    inside its chunk, and each dictionary page holds the values it claims (§8)."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(size - 8)
+        end = size - 8 - struct.unpack("<I", f.read(4))[0]
+        for g in range(md.num_row_groups):
+            for c in range(md.num_columns):
+                chunk = md.row_group(g).column(c)
+                where = f"column {chunk.path_in_schema!r}"
+                start = (
+                    chunk.dictionary_page_offset
+                    if chunk.has_dictionary_page
+                    else chunk.data_page_offset
+                )
+                stop = start + chunk.total_compressed_size
+                if start < 0 or chunk.total_compressed_size < 0 or stop > end:
+                    raise ValueError(f"the column chunk of {where} lies outside the pages")
+                bits = _value_bits(md.schema.column(c))
+                at = start
+                while at < stop:
+                    read = min(stop - at, _HEADER_READ)
+                    while True:
+                        f.seek(at)
+                        try:
+                            header = _page_header(f.read(read))
+                            break
+                        except ValueError as error:
+                            if read == stop - at:
+                                raise ValueError(f"{where} at byte {at}: {error}") from None
+                            read = min(stop - at, 2 * read)
+                    page_end = at + header.length + header.compressed
+                    if header.compressed < 0 or page_end > stop:
+                        raise ValueError(f"{where} at byte {at}: the page runs past its chunk")
+                    if header.kind == _DICTIONARY_PAGE and header.dictionary_values is not None:
+                        stored = (
+                            header.compressed
+                            if chunk.compression == "UNCOMPRESSED"
+                            else header.uncompressed
+                        )
+                        values, data = header.dictionary_values, max(stored, 0)
+                        if values < 0 or values * bits > 8 * data:
+                            raise ValueError(
+                                f"{where} at byte {at}: a dictionary page claims {values} "
+                                f"values in {data} bytes"
+                            )
+                    at = page_end
+
+
+# --------------------------------------------------------------------------------------------
 # Reader
 # --------------------------------------------------------------------------------------------
 
@@ -1369,9 +1673,11 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     out: list[Violation] = []
     path = root / f"{name}.parquet"
     try:
+        _regular_file(path)
+        lists = _list_columns(_read_footer(path))
         pf = pq.ParquetFile(path)
         md = pf.metadata
-    except (OSError, pa.ArrowException) as error:
+    except (OSError, ValueError, pa.ArrowException) as error:
         return None, [Violation("parquet.file", name, f"cannot open {path.name}: {error}")]
 
     codecs = {
@@ -1411,7 +1717,7 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     found: dict[str, LType] = {}  # logical type of each column's Parquet type
     types: dict[str, LType] = {}  # logical type each column is read as
     for column, group in leaves.items():
-        lt = _ltype_of_parquet(column, group)
+        lt = _ltype_of_parquet(column, group, lists)
         c = spec.column(column)
         if sum(_is_column_leaf(leaf, column) for leaf in group) > 1:
             out.append(
@@ -1447,8 +1753,9 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     if out:
         return None, out
     try:
+        _check_pages(path, md)
         raw = pf.read()
-    except (OSError, pa.ArrowException) as error:
+    except (OSError, ValueError, pa.ArrowException) as error:
         return None, [Violation("parquet.file", name, f"cannot read {path.name}: {error}")]
     if raw.num_rows != rows or any(len(column) != rows for column in raw.columns):
         return None, [
@@ -1479,10 +1786,29 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields)), []
 
 
+def _regular_file(path: Path) -> None:
+    """Raise ``ValueError`` unless ``path`` is a regular file; checked before opening it,
+    since opening a FIFO blocks until a writer appears."""
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path.name} is not a regular file")
+
+
+def _read_manifest(path: Path) -> bytes:
+    _regular_file(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        data = f.read(MAX_MANIFEST_BYTES + 1)
+    if max(size, len(data)) > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"manifest.json holds {max(size, len(data))} bytes, more than {MAX_MANIFEST_BYTES}"
+        )
+    return data
+
+
 def _load(path: str | os.PathLike) -> tuple[dict | None, dict[str, pa.Table], list[Violation]]:
     root = Path(path)
     try:
-        manifest = _parse_manifest((root / "manifest.json").read_bytes())
+        manifest = _parse_manifest(_read_manifest(root / "manifest.json"))
     except (OSError, UnicodeDecodeError, ValueError) as error:
         return None, {}, [Violation("manifest.file", None, f"cannot read manifest.json: {error}")]
     violations = _check_manifest(manifest)

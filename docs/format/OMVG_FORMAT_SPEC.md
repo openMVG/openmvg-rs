@@ -44,6 +44,9 @@ scene.omvg/
   Table `<name>` is stored in `<name>.parquet` at the directory root, and each file holds exactly
   one table.
 - A directory without a valid manifest is not an OMVG dataset.
+- `manifest.json` and every table file are regular files, after following symbolic links.
+  Readers MUST check the file type before opening a file and reject any other type: opening a
+  FIFO, for example, blocks until a writer appears.
 - Readers ignore files that the manifest does not list.
 - Images are not part of the dataset. `views.image` references them by a path relative to the
   image root: the dataset root unless the user supplies another (§5.2).
@@ -94,14 +97,15 @@ scene.omvg/
 
 Rules:
 
-- `manifest.json` is a UTF-8 JSON object (RFC 8259), and no object in it repeats a member name.
+- `manifest.json` is a UTF-8 JSON object (RFC 8259) of at most 4 MiB (4,194,304 bytes), and no
+  object in it repeats a member name. Readers reject a larger file without reading it.
   `NaN`, `Infinity`, and `-Infinity` are not JSON, so readers reject them even in a member they
   ignore.
 - Version, profile, and length-unit names use only the ASCII characters `A-Z a-z 0-9 . _ -`.
   Extension names have the form given in §9. Table names use only `a-z 0-9 _`. Hashes are
   `sha256:` followed by 64 lowercase hexadecimal digits.
-- `rows` is a JSON integer, written without a fraction or an exponent. It MUST equal the row
-  count of the table's file. Readers check it.
+- `rows` is a JSON integer from 0 to 2^64 − 1, written without a fraction or an exponent. It
+  MUST equal the row count of the table's file. Readers check it.
 - `length_unit` applies to every length in the dataset: `poses.center`, `points.xyz`, and
   `gt_poses.center`. With `meter`, every length is metric, and `poses`/`points` relate to
   `gt_poses` by a rigid transform. With `unknown`, each is defined up to its own similarity, so
@@ -161,8 +165,8 @@ Common rules:
 - Each column has the logical type stated; §8 maps logical types to Parquet.
 - Constraints in a Notes column, such as `> 0`, `≥ 0`, or `view_first < view_second`, are rules
   like any other: readers MUST reject values that break them.
-- Rows MUST be sorted by the stated key, compared column by column in ascending order, with null
-  before any value. Readers MUST reject unsorted tables and duplicate keys.
+- Rows MUST be sorted by the stated key, compared column by column in ascending order. Readers
+  MUST reject unsorted tables and duplicate keys.
 - A column documented as "references `table.column`" MUST match a row of that table, and the
   referenced table MUST be present. Readers MUST reject dangling references.
 - Extra columns MAY be present. Readers that do not know them ignore them. They are hashed as
@@ -474,7 +478,9 @@ logical types.
 
 - **Columns.** Every column is a top-level primitive or a three-level `LIST` of a primitive.
   Readers MUST reject any other annotation (an unsigned integer, `DATE`, `DECIMAL`, `JSON`, and
-  so on), groups other than a `LIST`, and repeated fields outside a `LIST`.
+  so on), groups other than a `LIST`, and repeated fields outside a `LIST`. A list column's
+  top-level group carries the logical type `LIST`, or, without a logical type, the converted
+  type `LIST`; a `MAP` group of one field is not a list, although some decoders read it as one.
 - **Fixed-size lists.** Parquet has no fixed-size list type, so writers store them as `LIST`, and
   readers MUST check every length.
 - **Arrow schema.** The Parquet schema alone defines a column's type. A writer that stores
@@ -483,9 +489,29 @@ logical types.
   nullable `FixedSizeList` column that contains a null.
 - **Nullability.** A required §5 column SHOULD be written with Parquet repetition `REQUIRED`;
   readers check for nulls whatever the repetition.
+- **File structure.** A table file holds at least 12 bytes and ends with the footer length, a
+  4-byte little-endian integer, and the magic `PAR1`; the footer length is at most the file
+  length minus 12. Before decoding the footer, readers MUST walk its Thrift compact encoding and
+  reject it, before reserving memory for its elements, when:
+  - a list or set claims more elements than the footer bytes left after its header, or a map
+    more than half of them, since every element takes at least one byte;
+  - a value nests more than 64 levels below a top-level field of the footer, each struct, list,
+    set, or map adding one level;
+  - a type code is outside the compact protocol's 1 to 13;
+  - a schema element's `num_children` is negative or exceeds the number of schema elements.
 - **Row counts.** Readers MUST check that the row groups hold the footer's row count and that
-  every column decodes to the manifest's `rows`. They MUST reject a footer whose element counts
-  exceed its size before reserving memory for them.
+  every column decodes to the manifest's `rows`. A row count is not bounded by the file size,
+  since dictionary and run-length encodings store many rows in a few bytes, so readers SHOULD
+  decode a table in batches of bounded size rather than reserve memory for its claimed row
+  count.
+- **Pages.** Every column chunk lies before the footer, and every page, header and data, lies
+  inside its column chunk. A dictionary page's data holds at least `num_values` plain values:
+  `num_values × b ≤ 8 × size`, where `b` is 1 for `BOOLEAN`, 32 for `BYTE_ARRAY` (the length
+  prefix), `8n` for `FIXED_LEN_BYTE_ARRAY(n)`, and the value width in bits otherwise, and `size`
+  is the page's `uncompressed_page_size` in a Snappy chunk and its `compressed_page_size` in an
+  uncompressed one. A dictionary page may follow data pages, so readers MUST check every page
+  header of every column chunk, and reject a file that breaks these rules before reserving
+  memory for its values.
 - **Codec.** Writers MUST use Snappy or no compression; readers MUST support both and MUST reject
   any other codec. One small codec set keeps pure-Rust and WASM readers possible.
 - **Encodings.** For every leaf column, including list elements, writers SHOULD use:
@@ -531,8 +557,8 @@ A conforming reader:
 1. validates the manifest (§3), including member types, character sets, ordering, and `rows`;
 2. rejects unknown required extensions and an unknown table when no extension is used (§3, §9);
 3. verifies `content_hash` and the hashes of the tables it uses (§7);
-4. checks the codec, the Parquet types, the column names, and the presence of required columns
-   (§5, §8), in every listed table (§9);
+4. checks the file types (§2), the file structure and page bounds, the codec, the Parquet types,
+   the column names, and the presence of required columns (§5, §8), in every listed table (§9);
 5. rejects unsorted tables, duplicate keys, dangling references, non-finite floats, nulls in
    required columns or list elements, fixed-size lists of the wrong length, improper rotations,
    non-unit directions, and every other MUST of §4 to §6;

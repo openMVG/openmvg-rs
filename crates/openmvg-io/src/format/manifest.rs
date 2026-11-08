@@ -3,6 +3,8 @@
 
 //! The manifest (§3): its checks, its typed form, and `manifest_core` (§7.4).
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use super::FORMAT_VERSION;
@@ -116,11 +118,37 @@ fn parse_hash(s: &str) -> Option<Digest32> {
     Some(digest)
 }
 
-/// Read `manifest.json` under `root` and apply every check of §3.
+/// The size of the largest `manifest.json` a reader accepts (§3), in bytes; a manifest takes a
+/// few KiB.
+const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+
+/// Read `manifest.json` under `root` and apply every check of §3. The file type and size are
+/// checked before the file is opened: opening a FIFO blocks until a writer appears.
 pub(crate) fn read_manifest(root: &Path) -> Result<Manifest, Vec<Violation>> {
     let file = |message: String| vec![Violation::in_manifest(Rule::ManifestFile, message)];
-    let text = std::fs::read(root.join("manifest.json"))
+    let path = root.join("manifest.json");
+    let metadata = std::fs::metadata(&path)
         .map_err(|error| file(format!("cannot read manifest.json: {error}")))?;
+    if !metadata.is_file() {
+        return Err(file("manifest.json is not a regular file".to_owned()));
+    }
+    let too_large = |len: u64| {
+        file(format!(
+            "manifest.json holds {len} bytes, more than {MAX_MANIFEST_BYTES}"
+        ))
+    };
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(too_large(metadata.len()));
+    }
+    // Read one byte past the limit, so a file that grew since the check is refused too.
+    let mut text = Vec::new();
+    File::open(&path)
+        .and_then(|f| f.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut text))
+        .map_err(|error| file(format!("cannot read manifest.json: {error}")))?;
+    let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+    if len > MAX_MANIFEST_BYTES {
+        return Err(too_large(len));
+    }
     let json =
         Json::parse(&text).map_err(|error| file(format!("cannot parse manifest.json: {error}")))?;
     check_manifest(&json)
@@ -236,7 +264,8 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
         bad(
             &mut out,
             Rule::ManifestTables,
-            "tables must map table names to {rows: integer >= 0, hash: sha256:<hex>}".into(),
+            "tables must map table names to {rows: integer from 0 to 2^64 - 1, hash: sha256:<hex>}"
+                .into(),
         );
     }
     let content_hash = content_hash.as_str().and_then(parse_hash);
@@ -304,6 +333,8 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::tests::crafted::{self, Limits};
     use super::*;
 
     fn rules(text: &str) -> Vec<Rule> {
@@ -357,5 +388,59 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(rules(&text), [expected], "{text}");
         }
+    }
+
+    /// The rules and messages `check` reports for the dataset at `root`.
+    #[cfg(unix)]
+    fn checked(root: &Path) -> (Vec<Rule>, String) {
+        let found = super::super::check(root);
+        let messages = found.iter().map(ToString::to_string).collect();
+        (found.iter().map(Violation::rule).collect(), messages)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_that_is_not_a_regular_file_is_refused_without_opening_it() {
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 20,
+            wall_seconds: 30,
+        };
+        let test = "a_manifest_that_is_not_a_regular_file_is_refused_without_opening_it";
+        crafted::guarded(module_path!(), test, limits, || {
+            // Opening a FIFO for reading blocks until a writer opens it.
+            let scratch = tempfile::tempdir().unwrap();
+            if !crafted::mkfifo(&scratch.path().join("manifest.json")) {
+                eprintln!("skipped: mkfifo is unavailable");
+                return;
+            }
+            let (rules, messages) = checked(scratch.path());
+            assert_eq!(rules, [Rule::ManifestFile], "{messages}");
+            assert!(messages.contains("not a regular file"), "{messages}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_manifest_is_refused_before_it_is_read() {
+        let limits = Limits {
+            memory_gib: 4,
+            cpu_seconds: 20,
+            wall_seconds: 60,
+        };
+        crafted::guarded(
+            module_path!(),
+            "an_oversized_manifest_is_refused_before_it_is_read",
+            limits,
+            || {
+                // A sparse file: 16 GiB long, no data stored.
+                let scratch = tempfile::tempdir().unwrap();
+                let file = std::fs::File::create(scratch.path().join("manifest.json")).unwrap();
+                file.set_len(16 << 30).unwrap();
+                let (rules, messages) = checked(scratch.path());
+                assert_eq!(rules, [Rule::ManifestFile], "{messages}");
+                assert!(messages.contains("more than"), "{messages}");
+            },
+        );
     }
 }

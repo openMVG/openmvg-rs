@@ -374,6 +374,37 @@ solves again instead of rejecting its full bundle adjustment.
   malformed block, an `eXIf` chunk after the image data, or a format other than JPEG, PNG and
   TIFF counts as no EXIF.
 
+#### `openmvg-io`
+
+- `check` and the readers decode a table in batches of at most 2,097,152 values across its
+  columns, where a table file of a few hundred bytes claiming 2^40 rows made the decoder reserve
+  8 TiB and abort the process, and one claiming 131,072 rows in each of 10,000 columns reserved
+  10 GiB.
+- `check` and the readers reject, under `parquet.file`, a table file with a dictionary page whose
+  bytes cannot hold the values it claims, a page that runs past its column chunk, or a column
+  chunk outside the file. A dictionary page of 8 bytes claiming 2^31 − 1 values made the decoder
+  zero-fill 16 GiB for its column. The specification states the rule (§8), the reference checker
+  `omvg.py` applies it, and the conformance vector `parquet_dictionary_count` breaks it.
+- `check` refuses, under `manifest.file` and `parquet.file`, a `manifest.json` or table file that
+  is not a regular file, before opening it, where a FIFO in its place blocked `check` forever,
+  and refuses a `manifest.json` larger than 4 MiB before reading it, where it read any size into
+  memory.
+- The column checks of a table file take time linear in its column count, where they compared
+  every column name with every other: a table file with 100,000 extra columns took 30 seconds
+  to check, and now takes under one.
+- `check` refuses a list column whose top-level group is not annotated `LIST`, under
+  `parquet.type`, as §8 requires; a `MAP` group of one field passed as a list, because parquet
+  decodes it as one. The reference checker `omvg.py` accepted it too and refuses it the same way,
+  and the conformance vector `parquet_type_map` breaks the rule.
+- The OMVG specification states the checks of a table file's structure that `openmvg-io` and
+  `omvg.py` make, so another reader rejects the same files (§8): at least 12 bytes, the magic
+  `PAR1`, a footer length within the file, and, in the footer's Thrift encoding, counts bounded
+  by the bytes left, at most 64 levels of nesting, known type codes, and `num_children` within
+  the schema. `rows` is an integer up to 2^64 − 1 (§3): `omvg.py` reports a larger value under
+  `manifest.tables`, as `openmvg-io` does, where it reported `manifest.rows`, and the conformance
+  vector `manifest_rows_range` breaks the rule. §5 no longer orders nulls in a key, since no key
+  column is nullable.
+
 #### `openmvg-cli`
 
 - `openmvg-sfm` on a plain folder skips an image whose header reads but whose pixels cannot be
