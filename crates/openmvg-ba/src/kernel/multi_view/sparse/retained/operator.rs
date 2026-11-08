@@ -3,6 +3,7 @@
 
 //! Retained block algebra and fused point-coupling kernels.
 
+use super::super::direct_materialization::CrossRow;
 use super::parallel::join;
 use super::*;
 
@@ -210,7 +211,7 @@ pub(super) fn accumulate_point_coupling_range<const UNIT_SCALE: bool>(
 ) {
     debug_assert!(!UNIT_SCALE || scale == 1.0);
     match &sparse.point_inverse_cross_values {
-        PointCrossCache::F64(crosses) => accumulate_point_coupling_range_f64::<UNIT_SCALE>(
+        PointCrossCache::F64(crosses) => accumulate_point_coupling_range_rows::<UNIT_SCALE, _>(
             sparse,
             point_hessians,
             crosses.as_slice(),
@@ -220,7 +221,7 @@ pub(super) fn accumulate_point_coupling_range<const UNIT_SCALE: bool>(
             point_end,
             scale,
         ),
-        PointCrossCache::F32(crosses) => accumulate_point_coupling_range_for(
+        PointCrossCache::F32(crosses) => accumulate_point_coupling_range_rows::<UNIT_SCALE, _>(
             sparse,
             point_hessians,
             crosses.as_slice(),
@@ -238,13 +239,33 @@ pub(super) fn accumulate_point_coupling_range<const UNIT_SCALE: bool>(
     }
 }
 
-/// [`accumulate_point_coupling_range`] over `f64` cached rows.
+/// A cached cross row of either precision; an `f64` row enters its dot products in place.
+trait CachedRow: CrossRow {
+    fn dot(&self, right: &[f64; 3]) -> f64;
+}
+
+impl CachedRow for [f64; 3] {
+    #[inline(always)]
+    fn dot(&self, right: &[f64; 3]) -> f64 {
+        dot3(self, right)
+    }
+}
+
+impl CachedRow for [f32; 3] {
+    #[inline(always)]
+    fn dot(&self, right: &[f64; 3]) -> f64 {
+        dot3(&self.widen(), right)
+    }
+}
+
+/// [`accumulate_point_coupling_range`] over cached rows of either precision, each widened to
+/// `f64` before its products.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
+fn accumulate_point_coupling_range_rows<const UNIT_SCALE: bool, T: CachedRow>(
     sparse: &SparseWorkspaceCore,
     point_hessians: &[PackedPointBlock],
-    crosses: &[[f64; 3]],
+    crosses: &[T],
     input: &[f64],
     output: &mut [f64],
     point_start: usize,
@@ -252,7 +273,7 @@ pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
     scale: f64,
 ) {
     if sparse.anchored_six_camera_layout {
-        accumulate_anchored_six_point_coupling_range_f64::<UNIT_SCALE>(
+        accumulate_anchored_six_point_coupling_range::<UNIT_SCALE, T>(
             sparse,
             point_hessians,
             crosses,
@@ -284,14 +305,14 @@ pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
                  offset, dimension, ..
              }| {
                 if dimension == POSE_BLOCK_DIMENSION {
-                    accumulate_six_cross_products_f64(
+                    accumulate_six_cross_products(
                         &inverse_crosses[cache_index..cache_index + POSE_BLOCK_DIMENSION],
                         &input[offset..offset + POSE_BLOCK_DIMENSION],
                         &mut inverse_cross_sum,
                     );
                 } else {
                     for local in 0..dimension {
-                        let inverse_cross = inverse_crosses[cache_index + local];
+                        let inverse_cross = inverse_crosses[cache_index + local].widen();
                         for coordinate in 0..3 {
                             inverse_cross_sum[coordinate] +=
                                 inverse_cross[coordinate] * input[offset + local];
@@ -309,7 +330,7 @@ pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
                  offset, dimension, ..
              }| {
                 if dimension == POSE_BLOCK_DIMENSION {
-                    scatter_six_cross_products_f64::<UNIT_SCALE>(
+                    scatter_six_cross_products::<UNIT_SCALE, T>(
                         &inverse_crosses[cache_index..cache_index + POSE_BLOCK_DIMENSION],
                         &weighted_sum,
                         &mut output[offset..offset + POSE_BLOCK_DIMENSION],
@@ -317,7 +338,7 @@ pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
                     );
                 } else {
                     for local in 0..dimension {
-                        let coupling = dot3(&inverse_crosses[cache_index + local], &weighted_sum);
+                        let coupling = inverse_crosses[cache_index + local].dot(&weighted_sum);
                         if UNIT_SCALE {
                             output[offset + local] += coupling;
                         } else {
@@ -331,14 +352,14 @@ pub(super) fn accumulate_point_coupling_range_f64<const UNIT_SCALE: bool>(
     }
 }
 
-/// [`accumulate_point_coupling_range_f64`] for the anchored layout: camera 0 is fixed and has no
+/// [`accumulate_point_coupling_range_rows`] for the anchored layout: camera 0 is fixed and has no
 /// rows, every other camera is a full pose starting at coordinate `6 (c − 1)`, and there are no
 /// global blocks, so the runs need no lookup.
 #[allow(clippy::too_many_arguments)]
-fn accumulate_anchored_six_point_coupling_range_f64<const UNIT_SCALE: bool>(
+fn accumulate_anchored_six_point_coupling_range<const UNIT_SCALE: bool, T: CachedRow>(
     sparse: &SparseWorkspaceCore,
     point_hessians: &[PackedPointBlock],
-    crosses: &[[f64; 3]],
+    crosses: &[T],
     input: &[f64],
     output: &mut [f64],
     point_start: usize,
@@ -366,7 +387,7 @@ fn accumulate_anchored_six_point_coupling_range_f64<const UNIT_SCALE: bool>(
                 continue;
             }
             let offset = (camera - 1) * POSE_BLOCK_DIMENSION;
-            accumulate_six_cross_products_f64(
+            accumulate_six_cross_products(
                 &inverse_crosses[cache_index..cache_index + POSE_BLOCK_DIMENSION],
                 &input[offset..offset + POSE_BLOCK_DIMENSION],
                 &mut inverse_cross_sum,
@@ -383,7 +404,7 @@ fn accumulate_anchored_six_point_coupling_range_f64<const UNIT_SCALE: bool>(
                 continue;
             }
             let offset = (camera - 1) * POSE_BLOCK_DIMENSION;
-            scatter_six_cross_products_f64::<UNIT_SCALE>(
+            scatter_six_cross_products::<UNIT_SCALE, T>(
                 &inverse_crosses[cache_index..cache_index + POSE_BLOCK_DIMENSION],
                 &weighted_sum,
                 &mut output[offset..offset + POSE_BLOCK_DIMENSION],
@@ -397,13 +418,9 @@ fn accumulate_anchored_six_point_coupling_range_f64<const UNIT_SCALE: bool>(
 
 /// Add `Σᵢ crosses[i] input[i]` over a pose's six rows to `output`.
 #[inline(always)]
-pub(super) fn accumulate_six_cross_products_f64(
-    crosses: &[[f64; 3]],
-    input: &[f64],
-    output: &mut [f64; 3],
-) {
+fn accumulate_six_cross_products<T: CrossRow>(crosses: &[T], input: &[f64], output: &mut [f64; 3]) {
     for local in 0..POSE_BLOCK_DIMENSION {
-        let cross = crosses[local];
+        let cross = crosses[local].widen();
         let value = input[local];
         output[0] += cross[0] * value;
         output[1] += cross[1] * value;
@@ -413,205 +430,19 @@ pub(super) fn accumulate_six_cross_products_f64(
 
 /// Add `scale crosses[i] · input` to `output[i]` for a pose's six rows.
 #[inline(always)]
-fn scatter_six_cross_products_f64<const UNIT_SCALE: bool>(
-    crosses: &[[f64; 3]],
+fn scatter_six_cross_products<const UNIT_SCALE: bool, T: CachedRow>(
+    crosses: &[T],
     input: &[f64; 3],
     output: &mut [f64],
     scale: f64,
 ) {
     for local in 0..POSE_BLOCK_DIMENSION {
-        let coupling = dot3(&crosses[local], input);
+        let coupling = crosses[local].dot(input);
         if UNIT_SCALE {
             output[local] += coupling;
         } else {
             output[local] += scale * coupling;
         }
-    }
-}
-
-/// [`accumulate_point_coupling_range`] over cached rows of either precision.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub(super) fn accumulate_point_coupling_range_for<C: PointCrossStorage + ?Sized>(
-    sparse: &SparseWorkspaceCore,
-    point_hessians: &[PackedPointBlock],
-    crosses: &C,
-    input: &[f64],
-    output: &mut [f64],
-    point_start: usize,
-    point_end: usize,
-    scale: f64,
-) {
-    if sparse.anchored_six_camera_layout {
-        accumulate_anchored_six_point_coupling_range(
-            sparse,
-            point_hessians,
-            crosses,
-            input,
-            output,
-            point_start,
-            point_end,
-            scale,
-        );
-        return;
-    }
-    let runs = sparse.block_runs();
-    for (point, point_hessian) in point_hessians
-        .iter()
-        .enumerate()
-        .take(point_end)
-        .skip(point_start)
-    {
-        let range = sparse.point_cross_offsets[point]..sparse.point_cross_offsets[point + 1];
-        if range.is_empty() {
-            continue;
-        }
-        let inverse_crosses = crosses.rows(range);
-        let mut cache_index = 0;
-        let mut inverse_cross_sum = [0.0; 3];
-        runs.for_each(
-            point,
-            |BlockRun {
-                 offset, dimension, ..
-             }| {
-                if dimension == POSE_BLOCK_DIMENSION {
-                    accumulate_six_cross_products(
-                        inverse_crosses,
-                        cache_index,
-                        &input[offset..offset + POSE_BLOCK_DIMENSION],
-                        &mut inverse_cross_sum,
-                    );
-                } else {
-                    for local in 0..dimension {
-                        let inverse_cross = inverse_crosses.row(cache_index + local);
-                        for coordinate in 0..3 {
-                            inverse_cross_sum[coordinate] +=
-                                inverse_cross[coordinate] * input[offset + local];
-                        }
-                    }
-                }
-                cache_index += dimension;
-            },
-        );
-        let weighted_sum = point_hessian.multiply(&inverse_cross_sum);
-        cache_index = 0;
-        runs.for_each(
-            point,
-            |BlockRun {
-                 offset, dimension, ..
-             }| {
-                if dimension == POSE_BLOCK_DIMENSION {
-                    scatter_six_cross_products(
-                        inverse_crosses,
-                        cache_index,
-                        &weighted_sum,
-                        &mut output[offset..offset + POSE_BLOCK_DIMENSION],
-                        scale,
-                    );
-                } else {
-                    for local in 0..dimension {
-                        let inverse_cross = inverse_crosses.row(cache_index + local);
-                        output[offset + local] += scale * dot3(&inverse_cross, &weighted_sum);
-                    }
-                }
-                cache_index += dimension;
-            },
-        );
-    }
-}
-
-/// [`accumulate_point_coupling_range_for`] for the anchored layout of
-/// [`accumulate_anchored_six_point_coupling_range_f64`].
-#[allow(clippy::too_many_arguments)]
-pub(super) fn accumulate_anchored_six_point_coupling_range<C: PointCrossStorage + ?Sized>(
-    sparse: &SparseWorkspaceCore,
-    point_hessians: &[PackedPointBlock],
-    crosses: &C,
-    input: &[f64],
-    output: &mut [f64],
-    point_start: usize,
-    point_end: usize,
-    scale: f64,
-) {
-    for (point, point_hessian) in point_hessians
-        .iter()
-        .enumerate()
-        .take(point_end)
-        .skip(point_start)
-    {
-        let range = sparse.point_cross_offsets[point]..sparse.point_cross_offsets[point + 1];
-        if range.is_empty() {
-            continue;
-        }
-        let inverse_crosses = crosses.rows(range);
-        let mut cache_index = 0;
-        let mut inverse_cross_sum = [0.0; 3];
-        for observation in sparse.signature.point_pose_offsets()[point]
-            ..sparse.signature.point_pose_offsets()[point + 1]
-        {
-            let camera = sparse.signature.point_poses()[observation] as usize;
-            if camera == 0 {
-                continue;
-            }
-            let offset = (camera - 1) * POSE_BLOCK_DIMENSION;
-            accumulate_six_cross_products(
-                inverse_crosses,
-                cache_index,
-                &input[offset..offset + POSE_BLOCK_DIMENSION],
-                &mut inverse_cross_sum,
-            );
-            cache_index += POSE_BLOCK_DIMENSION;
-        }
-        let weighted_sum = point_hessian.multiply(&inverse_cross_sum);
-        cache_index = 0;
-        for observation in sparse.signature.point_pose_offsets()[point]
-            ..sparse.signature.point_pose_offsets()[point + 1]
-        {
-            let camera = sparse.signature.point_poses()[observation] as usize;
-            if camera == 0 {
-                continue;
-            }
-            let offset = (camera - 1) * POSE_BLOCK_DIMENSION;
-            scatter_six_cross_products(
-                inverse_crosses,
-                cache_index,
-                &weighted_sum,
-                &mut output[offset..offset + POSE_BLOCK_DIMENSION],
-                scale,
-            );
-            cache_index += POSE_BLOCK_DIMENSION;
-        }
-        debug_assert_eq!(cache_index, inverse_crosses.len());
-    }
-}
-
-/// [`accumulate_six_cross_products_f64`] over rows of either precision, from row `start`.
-#[inline(always)]
-pub(super) fn accumulate_six_cross_products<C: PointCrossRows>(
-    crosses: C,
-    start: usize,
-    input: &[f64],
-    output: &mut [f64; 3],
-) {
-    for (local, &value) in input.iter().take(POSE_BLOCK_DIMENSION).enumerate() {
-        let cross = crosses.row(start + local);
-        output[0] += cross[0] * value;
-        output[1] += cross[1] * value;
-        output[2] += cross[2] * value;
-    }
-}
-
-/// [`scatter_six_cross_products_f64`] over rows of either precision, from row `start`.
-#[inline(always)]
-pub(super) fn scatter_six_cross_products<C: PointCrossRows>(
-    crosses: C,
-    start: usize,
-    input: &[f64; 3],
-    output: &mut [f64],
-    scale: f64,
-) {
-    for (local, value) in output.iter_mut().take(POSE_BLOCK_DIMENSION).enumerate() {
-        *value += scale * dot3(&crosses.row(start + local), input);
     }
 }
 

@@ -216,7 +216,7 @@ pub(in crate::kernel::multi_view) enum PointCrossCacheMut<'a> {
 }
 
 impl PointCrossCacheMut<'_> {
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn len(&self) -> usize {
         match self {
             Self::F64(values) => values.len(),
@@ -225,7 +225,7 @@ impl PointCrossCacheMut<'_> {
         }
     }
 
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn is_empty(&self) -> bool {
         self.len() == 0
     }

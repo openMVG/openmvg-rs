@@ -6,15 +6,7 @@
 #[cfg(feature = "parallel")]
 use super::super::api::SparseBundleAdjustmentError;
 
-/// Run `left` and `right`, in parallel on the current pool with the `parallel` feature and one
-/// after the other without it.
-#[cfg(feature = "parallel")]
-pub(super) use rayon::join;
-
-#[cfg(not(feature = "parallel"))]
-pub(super) fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
-    (left(), right())
-}
+pub(super) use super::super::parallel::join;
 
 #[cfg(feature = "parallel")]
 const AUTO_PARALLEL_MINIMUM_OBSERVATIONS: usize = 32_768;

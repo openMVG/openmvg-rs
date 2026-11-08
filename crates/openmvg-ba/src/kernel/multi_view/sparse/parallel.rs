@@ -3,6 +3,16 @@
 
 //! The persistent worker pools of sparse workspaces.
 
+/// Run `left` and `right`, in parallel on the current pool with the `parallel` feature and one
+/// after the other without it.
+#[cfg(feature = "parallel")]
+pub(super) use rayon::join;
+
+#[cfg(not(feature = "parallel"))]
+pub(super) fn join<A, B>(left: impl FnOnce() -> A, right: impl FnOnce() -> B) -> (A, B) {
+    (left(), right())
+}
+
 /// A worker pool that the executors of one workspace share; nothing without `parallel`.
 #[cfg(feature = "parallel")]
 pub(super) type SharedPool = std::sync::Arc<rayon::ThreadPool>;

@@ -13,7 +13,11 @@
 //!          merged in shard order  ->  the same bits at every thread count and in every build
 //! ```
 
+use super::super::direct_assembly::{
+    PointShardContext, PointShardSlices, PointShardVectors, add_values, for_each_point_shard,
+};
 use super::operator::*;
+#[cfg(feature = "parallel")]
 use super::parallel::join;
 use super::recomputed::RecomputedMatvecWorkspace;
 use super::*;
@@ -84,22 +88,6 @@ pub(super) struct ShardWorkspace {
     pub(super) scratch: Vec<ShardScratch>,
     #[cfg(feature = "parallel")]
     pub(super) pool: std::sync::Arc<rayon::ThreadPool>,
-}
-
-/// The state, policy and layout of one sharded assembly.
-#[derive(Clone, Copy)]
-struct ShardAssemblyContext<'a> {
-    problem: schur::BaProblemView<'a>,
-    policy: schur::LinearizationPolicy<'a>,
-    layout: schur::VariableLayout<'a>,
-    dimension: usize,
-    pose_edges: &'a [usize],
-    sensor_edge_starts: &'a [usize],
-    first_sensor_block: usize,
-    parameter_blocks: &'a [usize],
-    block_offsets: &'a [usize],
-    camera_count: usize,
-    point_cross_offsets: &'a [usize],
 }
 
 impl ShardWorkspace {
@@ -301,9 +289,7 @@ impl ShardWorkspace {
         }
         for scratch in &self.scratch {
             for (target, source) in output.iter_mut().zip(&scratch.blocks) {
-                for (target, source) in target.values.iter_mut().zip(source.values) {
-                    *target += source;
-                }
+                add_values(&mut target.values, &source.values);
             }
         }
         blocks_are_finite(output)
@@ -349,17 +335,11 @@ impl ShardWorkspace {
             camera_count,
             ..
         } = hessian;
-        let context = ShardAssemblyContext {
+        let context = PointShardContext {
             problem,
             policy,
             layout,
             dimension: reduced_layout.dimension(),
-            pose_edges,
-            sensor_edge_starts,
-            first_sensor_block,
-            parameter_blocks,
-            block_offsets,
-            camera_count,
             point_cross_offsets,
         };
         let point_steps = (!point_cache_valid.is_empty()).then_some(schur::PointStepCacheBuffers {
@@ -374,25 +354,60 @@ impl ShardWorkspace {
         {
             return schur::Assembly::invalid();
         }
+        let leaf = |shard: &mut ShardScratch, slices: PointShardSlices<'_>| {
+            let ShardScratch {
+                blocks,
+                edges,
+                sensor_edges,
+                gradient,
+                full_gradient,
+                diagonal,
+                recomputed,
+                assembly,
+            } = shard;
+            let mut hessian = RetainedHessian {
+                blocks,
+                edges,
+                pose_edges,
+                sensors: SensorEdgesMut {
+                    edges: sensor_edges,
+                    starts: sensor_edge_starts,
+                    first_block: first_sensor_block,
+                },
+                parameter_blocks,
+                block_offsets,
+                camera_count,
+                valid: true,
+            };
+            let vectors = PointShardVectors {
+                gradient,
+                full_gradient,
+                diagonal,
+                cross: &mut recomputed.cross,
+                active_parameters: &mut recomputed.active_parameters,
+                parameter_marks: &mut recomputed.parameter_marks,
+            };
+            *assembly = Some(context.assemble_range(&mut hessian, vectors, slices));
+        };
+        let slices = PointShardSlices {
+            points: problem.points,
+            point_start: 0,
+            point_steps,
+            inverse_crosses: point_inverse_cross_values.as_mut(),
+            cross_start: 0,
+            point_hessians,
+        };
         let point_ranges = &self.point_ranges;
         let scratch = &mut self.scratch;
-        let assemble = || {
-            assemble_shards(
-                context,
-                point_ranges,
-                scratch,
-                problem.points,
-                0,
-                point_steps,
-                point_inverse_cross_values.as_mut(),
-                0,
-                point_hessians,
-            );
-        };
+        let assemble =
+            || for_each_point_shard(point_cross_offsets, point_ranges, scratch, slices, &leaf);
         #[cfg(feature = "parallel")]
-        self.pool.install(assemble);
+        let shards_valid = self.pool.install(assemble);
         #[cfg(not(feature = "parallel"))]
-        assemble();
+        let shards_valid = assemble();
+        if !shards_valid {
+            return schur::Assembly::invalid();
+        }
 
         for block in &mut *blocks {
             block.values.fill(0.0);
@@ -414,29 +429,17 @@ impl ShardWorkspace {
                 None => return schur::Assembly::invalid(),
             }
             for (target, source) in blocks.iter_mut().zip(&scratch.blocks) {
-                for (target, source) in target.values.iter_mut().zip(source.values) {
-                    *target += source;
-                }
+                add_values(&mut target.values, &source.values);
             }
             for (target, source) in edges.iter_mut().zip(&scratch.edges) {
-                for (target, source) in target.values.iter_mut().zip(source.values) {
-                    *target += source;
-                }
+                add_values(&mut target.values, &source.values);
             }
             for (target, source) in sensor_edges.iter_mut().zip(&scratch.sensor_edges) {
-                for (target, source) in target.values.iter_mut().zip(source.values) {
-                    *target += source;
-                }
+                add_values(&mut target.values, &source.values);
             }
-            for (target, source) in gradient.iter_mut().zip(&scratch.gradient) {
-                *target += source;
-            }
-            for (target, source) in full_gradient.iter_mut().zip(&scratch.full_gradient) {
-                *target += source;
-            }
-            for (target, source) in diagonal.iter_mut().zip(&scratch.diagonal) {
-                *target += source;
-            }
+            add_values(gradient, &scratch.gradient);
+            add_values(full_gradient, &scratch.full_gradient);
+            add_values(diagonal, &scratch.diagonal);
         }
         let mut hessian = RetainedHessian {
             blocks,
@@ -528,161 +531,6 @@ impl<C: ?Sized> Clone for ShardRows<'_, C> {
 }
 
 impl<C: ?Sized> Copy for ShardRows<'_, C> {}
-
-/// Assemble each shard's points into its own scratch, splitting the point slices between the
-/// two halves of the shards.
-#[allow(clippy::too_many_arguments)]
-fn assemble_shards(
-    context: ShardAssemblyContext<'_>,
-    shard_ranges: &[usize],
-    scratch: &mut [ShardScratch],
-    points: &[[f64; 3]],
-    point_start: usize,
-    point_steps: Option<schur::PointStepCacheBuffers<'_>>,
-    inverse_crosses: PointCrossCacheMut<'_>,
-    cross_start: usize,
-    point_hessians: &mut [PackedPointBlock],
-) {
-    if let [shard] = scratch {
-        let ShardScratch {
-            blocks,
-            edges,
-            sensor_edges,
-            gradient,
-            full_gradient,
-            diagonal,
-            recomputed,
-            assembly,
-        } = shard;
-        let mut hessian = RetainedHessian {
-            blocks,
-            edges,
-            pose_edges: context.pose_edges,
-            sensors: SensorEdgesMut {
-                edges: sensor_edges,
-                starts: context.sensor_edge_starts,
-                first_block: context.first_sensor_block,
-            },
-            parameter_blocks: context.parameter_blocks,
-            block_offsets: context.block_offsets,
-            camera_count: context.camera_count,
-            valid: true,
-        };
-        let point_cache = schur::PointCacheBuffers {
-            point_steps,
-            cross_offsets: context.point_cross_offsets,
-            inverse_cross_values: inverse_crosses,
-            point_offset: point_start,
-            cross_offset: cross_start,
-            damped_hessians: Some(point_hessians),
-        };
-        let assemble_range = match context.layout.pose_variables {
-            CameraPoseVariables::RotationAndTranslation => schur::assemble_retained_range,
-            CameraPoseVariables::TranslationOnly => schur::assemble_retained_range_translation_only,
-        };
-        let mut result = assemble_range(
-            context.problem.model,
-            context.problem.poses,
-            points,
-            point_start,
-            context.problem.fixed.points,
-            context.problem.inactive_points,
-            context.problem.priors.points,
-            context.policy.prior_sqrt_scale,
-            context.policy.gauge,
-            context.policy.loss,
-            context.policy.noise,
-            context.policy.damping,
-            context.dimension,
-            &mut hessian,
-            gradient,
-            full_gradient,
-            diagonal,
-            &mut recomputed.cross,
-            &mut recomputed.active_parameters,
-            &mut recomputed.parameter_marks,
-            context.layout,
-            point_cache,
-        );
-        result.valid &= hessian.is_finite();
-        *assembly = Some(result);
-        return;
-    }
-    if scratch.is_empty() {
-        return;
-    }
-    let middle = scratch.len() / 2;
-    let point_split = shard_ranges[middle];
-    let local_point_split = point_split - point_start;
-    let cross_split = context.point_cross_offsets[point_split];
-    let local_cross_split = cross_split - cross_start;
-    let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
-    let (left_points, right_points) = points.split_at(local_point_split);
-    let (left_steps, right_steps) = split_point_steps(point_steps, local_point_split);
-    let (left_hessians, right_hessians) = point_hessians.split_at_mut(local_point_split);
-    let (left_crosses, right_crosses) = inverse_crosses.split_at_mut(local_cross_split);
-    join(
-        || {
-            assemble_shards(
-                context,
-                &shard_ranges[..=middle],
-                left_scratch,
-                left_points,
-                point_start,
-                left_steps,
-                left_crosses,
-                cross_start,
-                left_hessians,
-            );
-        },
-        || {
-            assemble_shards(
-                context,
-                &shard_ranges[middle..],
-                right_scratch,
-                right_points,
-                point_split,
-                right_steps,
-                right_crosses,
-                cross_split,
-                right_hessians,
-            );
-        },
-    );
-}
-
-fn split_point_steps(
-    point_steps: Option<schur::PointStepCacheBuffers<'_>>,
-    middle: usize,
-) -> (
-    Option<schur::PointStepCacheBuffers<'_>>,
-    Option<schur::PointStepCacheBuffers<'_>>,
-) {
-    match point_steps {
-        Some(schur::PointStepCacheBuffers {
-            valid,
-            inverse_gradients,
-            damping_diagonals,
-        }) => {
-            let (left_valid, right_valid) = valid.split_at_mut(middle);
-            let (left_gradients, right_gradients) = inverse_gradients.split_at_mut(middle);
-            let (left_diagonals, right_diagonals) = damping_diagonals.split_at_mut(middle);
-            (
-                Some(schur::PointStepCacheBuffers {
-                    valid: left_valid,
-                    inverse_gradients: left_gradients,
-                    damping_diagonals: left_diagonals,
-                }),
-                Some(schur::PointStepCacheBuffers {
-                    valid: right_valid,
-                    inverse_gradients: right_gradients,
-                    damping_diagonals: right_diagonals,
-                }),
-            )
-        }
-        None => (None, None),
-    }
-}
 
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]

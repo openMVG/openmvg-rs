@@ -58,7 +58,7 @@ use crate::kernel::point_block::PackedPointBlock;
 use crate::numerics::refine::{Loss, NoiseModel};
 
 use super::super::model::ObservationModel;
-use super::super::schur::{self, HessianAccumulator, PointCrossCacheMut};
+use super::super::schur::{self, HessianAccumulator};
 #[cfg(test)]
 use super::api::IterativeSchurOptions;
 use super::api::{RetainedSchurMatvec, SparseBundleAdjustmentError, SparseCameraSolver};
