@@ -49,8 +49,7 @@ pub struct FrontendReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radial_calibration: Option<RadialCalibrationReport>,
     /// Images left without features because their pixels could not be decoded, in view order;
-    /// empty unless [`Frontend::with_skip_undecodable_images`](crate::Frontend::with_skip_undecodable_images)
-    /// is on.
+    /// empty unless `Frontend::with_skip_undecodable_images` (feature `image-io`) is on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_images: Vec<SkippedImage>,
 }
