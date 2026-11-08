@@ -91,9 +91,9 @@
 //!
 //! # Failure modes
 //!
-//! [`RefinementError`] covers invalid options, loss parameters, noise, observation counts and
-//! non-finite or degenerate initial models, all checked before the loop starts; call
-//! [`Options::try_validate`] and [`NoiseModel::try_validate`] to check them yourself. Inside the
+//! [`RefinementError`] covers invalid options, loss parameters, noise models and error
+//! thresholds, all checked before the loop starts; call [`Options::try_validate`] and
+//! [`NoiseModel::try_validate`] to check them yourself. Inside the
 //! loop, a failed linearization, solve, retraction or cost evaluation, or a non-positive or
 //! non-finite predicted reduction, rejects the step and raises `λ`.
 //! [`RefinementProgress::status`] returns `Degenerate` first when the diagnostics are rank
@@ -115,13 +115,17 @@ pub(crate) mod nonlinear;
 pub(crate) mod solver;
 pub use api::{
     ConvergenceCriteria, ConvergenceCriterion, Loss, NoiseModel, Options, RefinementError,
-    RefinementReport, RefinementStatus, is_numerically_usable, validate_matrix,
-    validate_observation_count, validate_points,
+    RefinementReport, RefinementStatus, is_numerically_usable,
 };
 pub use covariance::InformationDiagnostics;
-// Only the unstable covariance kernels take it; not part of the documented API.
+// Only the unstable covariance kernels report it; not part of the documented API.
+#[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub use covariance::UncertaintyModel;
+// The kernel tests reach it at the same path; without `faer` none of them uses it.
+#[cfg(all(test, not(feature = "unstable-internals")))]
+#[allow(unused_imports)]
+pub(crate) use covariance::UncertaintyModel;
 pub use nonlinear::{
     LmProblem, LmSolution, NielsenController, RefinementProgress, StepRejection, StepRejections,
     minimize,

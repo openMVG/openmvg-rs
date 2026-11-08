@@ -5,12 +5,8 @@ use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::MultiViewBundleAdjustmentError, multi_view::PixelObservation,
     multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge,
-    multi_view::dense::MultiViewBundleAdjustmentCovarianceError,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
-    multi_view::self_calibration::SelfCalibrationWorkspace,
-    multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_dense,
-    multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_grouped_dense,
     multi_view::sparse::IterativeSchurOptions, multi_view::sparse::SparseBundleAdjustmentError,
     multi_view::sparse::SparseBundleAdjustmentReport,
     multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseTopology,
@@ -18,7 +14,7 @@ use openmvg_ba::kernel::{
     multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
-use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options};
+use openmvg_ba::numerics::refine::{NoiseModel, Options};
 
 /// One intrinsic group per camera: the per-view self-calibration model.
 const PER_VIEW: [usize; 4] = [0, 1, 2, 3];
@@ -368,49 +364,6 @@ fn shared_intrinsic_groups_recover_one_block_for_multiple_views() {
         "{report:#?}"
     );
     assert!((norm(&poses[1].translation) - baseline).abs() < 2e-13);
-
-    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
-        .expect("small grouped covariance workspace must fit");
-    let covariance = covariance_ba_multi_view_self_calibrating_grouped_dense(
-        &poses,
-        &points,
-        &groups,
-        &camera_to_group,
-        measurements,
-        gauge,
-        &mut covariance_workspace,
-        Loss::L2,
-        NoiseModel::Unit,
-    )
-    .expect("full-rank grouped self-calibration has finite covariance");
-    assert_eq!(covariance.camera_parameter_range(0), Some(0..0));
-    assert_eq!(covariance.camera_parameter_range(1), Some(0..5));
-    assert_eq!(covariance.camera_parameter_range(2), Some(5..11));
-    assert_eq!(covariance.camera_parameter_range(3), Some(11..17));
-    assert_eq!(covariance.intrinsic_group_parameter_range(0), Some(17..20));
-    assert_eq!(covariance.intrinsic_group_parameter_range(1), Some(20..23));
-
-    // Every group is free in the dense covariance, so a group seen through a fixed lens is refused.
-    let fixed_lenses = [
-        Some(openmvg_core::camera::Camera::try_pinhole(730.0, 700.0, 320.0, 240.0).unwrap()),
-        None,
-    ];
-    assert_eq!(
-        covariance_ba_multi_view_self_calibrating_grouped_dense(
-            &poses,
-            &points,
-            &groups,
-            &camera_to_group,
-            measurements.with_fixed_lenses(&fixed_lenses),
-            gauge,
-            &mut covariance_workspace,
-            Loss::L2,
-            NoiseModel::Unit,
-        ),
-        Err(MultiViewBundleAdjustmentCovarianceError::Problem(
-            MultiViewBundleAdjustmentError::FixedLensNotHeld { group: 0 }
-        ))
-    );
 }
 
 fn transform(pose: RelativePose, point: [f64; 3]) -> [f64; 3] {
@@ -706,33 +659,6 @@ fn four_view_self_calibration_recovers_focal_lengths_and_radial_distortion() {
     );
     assert!((norm(&poses[1].translation) - baseline).abs() < 2e-13);
     assert_eq!(poses[0], identity_pose());
-
-    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(poses.len(), points.len())
-        .expect("small synthetic covariance workspace must fit");
-    let covariance = covariance_ba_multi_view_self_calibrating_dense(
-        &poses,
-        &points,
-        &cameras,
-        measurements,
-        gauge,
-        &mut covariance_workspace,
-        Loss::L2,
-        NoiseModel::Unit,
-    )
-    .expect("full-rank self-calibration has finite local covariance");
-    assert_eq!(covariance.camera_dimension, 29);
-    assert_eq!(covariance.camera_parameter_range(0), Some(0..3));
-    assert_eq!(covariance.camera_parameter_range(1), Some(3..11));
-    assert_eq!(covariance.camera_parameter_range(2), Some(11..20));
-    assert_eq!(covariance.camera_parameter_range(3), Some(20..29));
-    assert_eq!(covariance.camera_covariance.len(), 29 * 29);
-    assert_eq!(covariance.point_covariances.len(), points.len());
-    assert!(
-        covariance
-            .camera_covariance
-            .iter()
-            .all(|value| value.is_finite())
-    );
 }
 
 #[test]

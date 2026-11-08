@@ -14,7 +14,7 @@ pub struct Projection {
 ///
 /// The packet is consumed immediately by an accumulator, so it owns no
 /// topology, measurement, or heap storage.
-#[cfg(any(feature = "faer", feature = "unstable-internals"))]
+#[cfg(feature = "faer")]
 #[derive(Clone, Copy)]
 pub struct ReprojectionLinearization<const CAMERA_DIMENSION: usize, const POINT_DIMENSION: usize> {
     pub residual: [f64; 2],
@@ -22,7 +22,7 @@ pub struct ReprojectionLinearization<const CAMERA_DIMENSION: usize, const POINT_
     pub point_jacobian: [[f64; POINT_DIMENSION]; 2],
 }
 
-#[cfg(any(feature = "faer", feature = "unstable-internals"))]
+#[cfg(feature = "faer")]
 impl<const CAMERA_DIMENSION: usize, const POINT_DIMENSION: usize>
     ReprojectionLinearization<CAMERA_DIMENSION, POINT_DIMENSION>
 {

@@ -7,11 +7,7 @@ use super::{POINT_DIMENSION, norm};
 use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::CameraPoseVariables;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::FixedVariableBlocks;
 use crate::kernel::multi_view::ScaleGauge;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::dense::DenseBundleAdjustmentWorkspace;
 use crate::numerics::manifold;
 
 #[derive(Clone, Copy)]
@@ -129,94 +125,6 @@ impl GaugeState {
             self.baseline = rho0;
         }
         self
-    }
-}
-
-#[cfg(test)]
-pub(in crate::kernel::multi_view) fn configure_layout(
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    camera_count: usize,
-    gauge: ScaleGauge,
-    intrinsic_dimension: usize,
-) -> usize {
-    configure_layout_with_fixed(
-        workspace,
-        camera_count,
-        gauge,
-        intrinsic_dimension,
-        FixedVariableBlocks::NONE,
-    )
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(in crate::kernel::multi_view) fn configure_layout_with_fixed(
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    camera_count: usize,
-    gauge: ScaleGauge,
-    intrinsic_dimension: usize,
-    fixed: FixedVariableBlocks<'_>,
-) -> usize {
-    let mut offset = 0;
-    for camera in 0..camera_count {
-        let pose_dimension = if camera == 0 || is_fixed(fixed.camera_poses, camera) {
-            0
-        } else if gauge_camera(gauge) == Some(camera) {
-            5
-        } else {
-            6
-        };
-        let free_intrinsic_dimension = if intrinsic_dimension == 0 {
-            0
-        } else {
-            fixed.intrinsic_dimension(camera)
-        };
-        let dimension = pose_dimension + free_intrinsic_dimension;
-        workspace.camera_offsets[camera] = offset;
-        workspace.camera_dimensions[camera] = dimension;
-        workspace.camera_pose_dimensions[camera] = pose_dimension;
-        workspace.intrinsic_offsets[camera] = offset + pose_dimension;
-        workspace.intrinsic_dimensions[camera] = free_intrinsic_dimension;
-        offset += dimension;
-    }
-    offset
-}
-
-#[cfg(feature = "unstable-internals")]
-pub(in crate::kernel::multi_view) fn configure_grouped_layout_with_fixed(
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    camera_count: usize,
-    gauge: ScaleGauge,
-    intrinsic_group_count: usize,
-    fixed: FixedVariableBlocks<'_>,
-) -> usize {
-    let mut offset = 0;
-    for camera in 0..camera_count {
-        let dimension = if camera == 0 || is_fixed(fixed.camera_poses, camera) {
-            0
-        } else if gauge_camera(gauge) == Some(camera) {
-            5
-        } else {
-            6
-        };
-        workspace.camera_offsets[camera] = offset;
-        workspace.camera_dimensions[camera] = dimension;
-        workspace.camera_pose_dimensions[camera] = dimension;
-        offset += dimension;
-    }
-    for group in 0..intrinsic_group_count {
-        let dimension = fixed.intrinsic_dimension(group);
-        workspace.intrinsic_offsets[group] = offset;
-        workspace.intrinsic_dimensions[group] = dimension;
-        offset += dimension;
-    }
-    offset
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-const fn gauge_camera(gauge: ScaleGauge) -> Option<usize> {
-    match gauge {
-        ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera } => Some(camera),
     }
 }
 

@@ -149,13 +149,10 @@
 //!   pp. 29-42. DOI 10.1007/978-3-642-15552-9_3.
 
 mod api;
-#[cfg(feature = "unstable-internals")]
-mod covariance;
 
 #[cfg(feature = "unstable-internals")]
 pub use super::api::{
-    AngularObservation, MultiViewBundleAdjustmentDiagnostics, MultiViewBundleAdjustmentError,
-    PixelObservation, ScaleGauge,
+    AngularObservation, MultiViewBundleAdjustmentError, PixelObservation, ScaleGauge,
 };
 #[cfg(feature = "unstable-internals")]
 pub use super::factors::{
@@ -163,12 +160,7 @@ pub use super::factors::{
 };
 #[cfg(all(feature = "faer", feature = "unstable-internals"))]
 pub use super::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors;
+#[cfg(feature = "unstable-internals")]
+pub use api::SelfCalibratingBundleAdjustmentProblem;
 pub(super) use api::radial_model;
 pub use api::{RadialCamera, SelfCalibratingMeasurements};
-#[cfg(feature = "unstable-internals")]
-pub use api::{SelfCalibratingBundleAdjustmentProblem, SelfCalibrationWorkspace};
-#[cfg(feature = "unstable-internals")]
-pub use covariance::{
-    covariance_ba_multi_view_self_calibrating_dense,
-    covariance_ba_multi_view_self_calibrating_grouped_dense,
-};

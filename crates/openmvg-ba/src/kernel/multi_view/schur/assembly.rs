@@ -12,8 +12,6 @@ use crate::kernel::RelativePose;
 use crate::kernel::multi_view::CameraPoseVariables;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::PointPrior;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::dense::DenseBundleAdjustmentWorkspace;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks};
 #[cfg(feature = "faer")]
@@ -139,13 +137,13 @@ pub(in crate::kernel::multi_view) fn parameter_run_end(
     end
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(test)]
 pub(super) struct DenseHessian<'a> {
     pub(super) values: &'a mut [f64],
     pub(super) dimension: usize,
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(test)]
 impl HessianAccumulator for DenseHessian<'_> {
     fn clear(&mut self) {
         self.values[..self.dimension * self.dimension].fill(0.0);
@@ -427,48 +425,6 @@ fn clear_inactive_point(point_cache: &mut PointCacheBuffers<'_>, point: usize) {
         hessians[cache_point] =
             PackedPointBlock::from_matrix(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     }
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(in crate::kernel::multi_view) fn assemble_problem(
-    problem: BaProblemView<'_>,
-    policy: LinearizationPolicy<'_>,
-    dimension: usize,
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-) -> Assembly {
-    let layout = VariableLayout {
-        offsets: &workspace.camera_offsets,
-        pose_dimensions: &workspace.camera_pose_dimensions,
-        intrinsic_offsets: &workspace.intrinsic_offsets,
-        intrinsic_dimensions: &workspace.intrinsic_dimensions,
-        sensor_offsets: &[],
-        sensor_dimensions: &[],
-        pose_masks: &[],
-        #[cfg(feature = "faer")]
-        pose_variables: CameraPoseVariables::RotationAndTranslation,
-    };
-    let mut hessian = DenseHessian {
-        values: &mut workspace.hessian,
-        dimension,
-    };
-    assemble_with_hessian_problem(
-        problem,
-        policy,
-        SchurAssemblyMut {
-            dimension,
-            layout,
-            materialize_schur: true,
-            finalize: true,
-            hessian: &mut hessian,
-            gradient: &mut workspace.gradient,
-            full_gradient: &mut workspace.full_gradient,
-            diagonal: &mut workspace.diagonal,
-            cross: &mut workspace.cross,
-            active_parameters: &mut workspace.active_parameters,
-            parameter_marks: &mut workspace.parameter_marks,
-            point_cache: None,
-        },
-    )
 }
 
 /// Assemble one contiguous point partition of a retained Schur system.

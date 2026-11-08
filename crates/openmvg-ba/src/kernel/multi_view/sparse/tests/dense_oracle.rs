@@ -3297,6 +3297,153 @@ fn free_sensor_selected_covariance_matches_the_dense_information() {
     assert!(compared > 0);
 }
 
+/// The state of the shared sparse fixture, which has no intrinsic block and no sensor.
+fn fixture_state(fixture: &super::fixture::Fixture) -> State {
+    State {
+        poses: fixture.poses.clone(),
+        points: fixture.points.clone(),
+        intrinsics: Vec::new(),
+        sensors: Vec::new(),
+    }
+}
+
+/// Selected covariance on the uniform chart with a fixed baseline and a Cauchy loss: the camera and
+/// point marginals, returned in the caller's selection order, match the inverse of the full
+/// information.
+#[test]
+fn uniform_selected_covariance_matches_the_dense_information() {
+    let fixture = fixture(4, 24, 4);
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let problem = Problem {
+        gauge: ScaleGauge::FixedBaseline { camera: 1 },
+        loss: Loss::Cauchy { scale: 2.0 },
+        ..Scene::problem(
+            "pixel, fixed baseline, Cauchy",
+            Measurements::Calibrated(measurements),
+        )
+    };
+    let state = fixture_state(&fixture);
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(state.poses.len(), measurements, problem.gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the fixture topology is valid");
+
+    let selected = selected_marginal_covariances_ba_multi_view_sparse(
+        &state.poses,
+        &state.points,
+        measurements,
+        problem.gauge,
+        &[3, 2],
+        &[7, 0, 13],
+        &mut workspace,
+        problem.loss,
+        problem.noise,
+    )
+    .expect("the fixture's information is full rank");
+
+    let cameras: Vec<_> = selected.cameras.iter().map(|entry| entry.camera).collect();
+    let points: Vec<_> = selected.points.iter().map(|entry| entry.point).collect();
+    assert_eq!((cameras, points), (vec![3, 2], vec![7, 0, 13]));
+    assert_eq!(
+        selected.uncertainty_model,
+        crate::numerics::refine::UncertaintyModel::RobustFixedWeightLinearized
+    );
+    assert!(selected.observation_noise_whitened);
+    let dense = dense_covariance(problem, &state, 0.0);
+    let columns = problem.columns(&state);
+    // The Cauchy weights of this short-baseline fixture leave variances up to about 10², whose
+    // conditioning lets the two inverses differ by a few 1e-7.
+    for marginal in &selected.cameras {
+        let column = columns.poses[marginal.camera].expect("a free camera");
+        let what = format!("camera {}", marginal.camera);
+        assert_block_matches(&marginal.matrix, &dense, column, 6, 5e-7, &what);
+    }
+    for marginal in &selected.points {
+        let column = columns.points[marginal.point].expect("a free point");
+        let what = format!("point {}", marginal.point);
+        assert_block_matches(&marginal.matrix, &dense, column, 3, 5e-7, &what);
+    }
+}
+
+/// Under a free gauge, a pose prior on camera 1 fixes the scale: the selected covariance is
+/// returned, and its camera and point marginals match the inverse of the full information.
+#[test]
+fn pose_prior_anchors_free_scale_and_matches_the_dense_information() {
+    let fixture = fixture(4, 24, 4);
+    let measurements = MultiViewMeasurements::FixedPerspective {
+        observations: &fixture.observations,
+        point_offsets: &fixture.offsets,
+        cameras: &fixture.cameras,
+    };
+    let sqrt_information = std::array::from_fn(|row| {
+        std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
+    });
+    let pose_priors = [PosePrior {
+        camera: 1,
+        mean: fixture.poses[1],
+        sqrt_information,
+    }];
+    let problem = Problem {
+        priors: BundleAdjustmentPriors {
+            poses: &pose_priors,
+            points: &[],
+            intrinsics: &[],
+        },
+        ..Scene::problem(
+            "pixel, free gauge, pose prior",
+            Measurements::Calibrated(measurements),
+        )
+    };
+    let state = fixture_state(&fixture);
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(state.poses.len(), measurements, problem.gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("the free-gauge fixture topology is valid");
+
+    let selected = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
+        &state.poses,
+        &state.points,
+        &[],
+        measurements,
+        problem.gauge,
+        problem.fixed,
+        problem.priors,
+        &[2],
+        &[4],
+        &mut workspace,
+        problem.loss,
+        problem.noise,
+    )
+    .expect("the exact sparse information recognizes the prior anchor");
+
+    let dense = dense_covariance(problem, &state, 0.0);
+    let columns = problem.columns(&state);
+    let camera = columns.poses[2].expect("a free camera");
+    assert_block_matches(
+        &selected.cameras[0].matrix,
+        &dense,
+        camera,
+        6,
+        1e-7,
+        "camera 2",
+    );
+    let point = columns.points[4].expect("a free point");
+    assert_block_matches(
+        &selected.points[0].matrix,
+        &dense,
+        point,
+        3,
+        1e-7,
+        "point 4",
+    );
+}
+
 /// Selected covariance on explicit pose masks: the six-coordinate marginal of a camera whose mask
 /// frees its whole pose and the marginal of a point, with priors, match the inverse of the full
 /// information; a camera that frees only part of its pose has no such marginal, and a pose prior

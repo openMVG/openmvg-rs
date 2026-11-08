@@ -3,18 +3,12 @@
 
 //! Cost metrics, gauge nullity, and observability diagnostics.
 
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::assembly::Assembly;
 #[cfg(feature = "faer")]
 use super::layout::is_inactive;
 #[cfg(feature = "faer")]
 use super::{multiply_matrix_vector, norm, squared_vector_norm};
 #[cfg(feature = "faer")]
 use crate::kernel::RelativePose;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::MultiViewBundleAdjustmentDiagnostics;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::dense::{self, DenseBundleAdjustmentWorkspace};
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::model::{ObservationModel, transform};
 #[cfg(feature = "faer")]
@@ -102,33 +96,6 @@ pub(in crate::kernel::multi_view) fn observation_cost<'a>(
         }
     }
     total
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(in crate::kernel::multi_view) fn diagnostics_with_expected_nullity(
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    dimension: usize,
-    expected_gauge_nullity: usize,
-    assembly: &Assembly,
-) -> MultiViewBundleAdjustmentDiagnostics {
-    let assessed = assembly.valid;
-    let (rank, rcond) = if assessed {
-        dense::spectral_diagnostics(workspace, dimension).unwrap_or((0, 0.0))
-    } else {
-        (0, 0.0)
-    };
-    MultiViewBundleAdjustmentDiagnostics {
-        pose_dimension: dimension,
-        pose_rank_assessed: assessed,
-        pose_rank: rank,
-        expected_gauge_nullity,
-        observable_camera_hessian_reciprocal_condition_number: rcond,
-        // Point-block conditioning is accumulated even when the assembled camera system is
-        // invalid, because weak blocks are often why it failed: report it as assessed.
-        point_rank_assessed: true,
-        weak_point_count: assembly.weak_point_count,
-        minimum_point_hessian_reciprocal_condition_number: assembly.minimum_point_rcond,
-    }
 }
 
 #[cfg(feature = "faer")]

@@ -75,7 +75,7 @@ pub fn from_na(m: &Matrix3<f64>) -> Mat3 {
 
 #[inline]
 /// Return the skew-symmetric matrix satisfying `skew(v) * x = v cross x`.
-pub fn skew(v: &[f64; 3]) -> Mat3 {
+pub(crate) fn skew(v: &[f64; 3]) -> Mat3 {
     [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
 }
 
@@ -109,15 +109,9 @@ fn frobenius_norm(a: &Mat3) -> f64 {
     frobenius_dot(a, a).sqrt()
 }
 
-/// Canonical projective gauge: unit Frobenius norm and deterministic sign.
-///
-/// Invalid or zero input maps to the zero matrix. Use
-/// [`try_normalize_projective`] when invalid input must be distinguished.
-pub fn normalize_projective(m: &Mat3) -> Mat3 {
-    try_normalize_projective(m).unwrap_or([[0.0; 3]; 3])
-}
-
-/// Normalize a finite, nonzero projective matrix without overflow or underflow.
+/// Normalize a finite, nonzero projective matrix to unit Frobenius norm with a deterministic
+/// sign (its entry of largest magnitude positive), without overflow or underflow; `None` for a
+/// non-finite or zero input.
 pub fn try_normalize_projective(m: &Mat3) -> Option<Mat3> {
     let scale = m
         .iter()
@@ -187,11 +181,6 @@ pub fn retract_s2(t: &[f64; 3], basis: &[[f64; 3]; 2], d: &[f64; 2]) -> [f64; 3]
         tv * theta.cos() + v * (theta.sin() / theta)
     };
     [out[0], out[1], out[2]]
-}
-
-/// Construct an essential matrix `E = [t]_x R` from a relative pose.
-pub fn essential_from_pose(r: &Mat3, t: &[f64; 3]) -> Mat3 {
-    mat_mul(&skew(t), r)
 }
 
 /// Return the nearest rank-2 matrix to `f`, normalized as by [`try_normalize_projective`];

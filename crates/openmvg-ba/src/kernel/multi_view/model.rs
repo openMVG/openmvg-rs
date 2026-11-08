@@ -112,6 +112,7 @@ impl Lens<'_> {
     /// [`project`](Self::project) and, for a radial lens, the derivative of the prediction with
     /// respect to `(log f, k1, k2)`; a fixed lens has no intrinsic variables.
     #[inline(always)]
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     fn linearize(
         self,
         observation: &[f64; 2],
@@ -437,6 +438,7 @@ impl<'a> ObservationModel<'a> {
 
     /// The index of the sensor `observation`'s view is seen through; `None` without sensors.
     #[inline(always)]
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub fn sensor_index(self, observation: usize) -> Option<usize> {
         self.view_sensors.get(self.named(observation)).copied()
     }
@@ -444,6 +446,7 @@ impl<'a> ObservationModel<'a> {
     /// The sensor `observation`'s view is seen through, in a model with sensors
     /// ([`Self::has_sensors`]); validation checked that every view has one.
     #[inline(always)]
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub fn view_sensor(self, observation: usize) -> &'a RelativePose {
         &self.sensor_state.sensors[self.view_sensors[self.named(observation)]]
     }
@@ -751,6 +754,7 @@ impl<'a> ObservationModel<'a> {
     /// its prediction with respect to its radial lens group's `(log f, k1, k2)`, or `None` for a
     /// bearing or a fixed lens, a group seen through a fixed camera included.
     #[inline(always)]
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub fn linearize(
         self,
         observation: usize,
@@ -820,6 +824,7 @@ impl<'a> ObservationModel<'a> {
     /// Index of the intrinsic block `observation` is seen through: the group of the camera or
     /// view it names; `None` without radial lenses.
     #[inline(always)]
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub fn observation_group(self, observation: usize) -> Option<usize> {
         match self.space {
             Space::Pixel {
@@ -847,6 +852,7 @@ impl<'a> ObservationModel<'a> {
 
     /// The radial value of intrinsic group `group`, which a group seen through a fixed camera
     /// ignores.
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub fn intrinsic_value(self, group: usize) -> Option<RadialCamera> {
         match self.space {
             Space::Pixel {
@@ -1232,6 +1238,7 @@ fn radial_projection_from_terms(
         .then_some(projection)
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 fn radial_linearization(
     camera: RadialCamera,
     observation: &[f64; 2],

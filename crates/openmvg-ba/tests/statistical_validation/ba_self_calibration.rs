@@ -5,15 +5,12 @@ use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::PixelObservation, multi_view::ScaleGauge,
     multi_view::self_calibration::RadialCamera,
-    multi_view::self_calibration::SelfCalibratingMeasurements,
-    multi_view::self_calibration::SelfCalibrationWorkspace,
-    multi_view::self_calibration::covariance_ba_multi_view_self_calibrating_dense,
-    multi_view::sparse::SparseTopology, multi_view::sparse::SparseWorkspace,
-    multi_view::sparse::SparseWorkspaceOptions,
+    multi_view::self_calibration::SelfCalibratingMeasurements, multi_view::sparse::SparseTopology,
+    multi_view::sparse::SparseWorkspace, multi_view::sparse::SparseWorkspaceOptions,
     multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
-use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options, RefinementStatus};
+use openmvg_ba::numerics::refine::{NoiseModel, Options, RefinementStatus};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, StandardNormal};
 
@@ -21,6 +18,7 @@ use super::ba_common::{
     ClusteredCoverage, depth_bins, dot, identity_pose, norm, normalize, transpose,
 };
 use super::common::{COVARIANCE_TRIALS, IndependentCoverage, transform};
+use super::covariance_oracle::{self, Chart, Lens};
 
 fn project(camera: RadialCamera, point: &[f64; 3]) -> [f64; 2] {
     let normalized = [point[0] / point[2], point[1] / point[2]];
@@ -142,8 +140,9 @@ fn self_calibration_covariance_coverage_200_trials() {
         SparseWorkspaceOptions::direct(),
     )
     .expect("statistical self-calibration workspace must fit");
-    let mut covariance_workspace = SelfCalibrationWorkspace::try_new(3, truth_points.len())
-        .expect("statistical self-calibration covariance workspace must fit");
+    // The oracle's charts are the gauge's: camera 0 is the anchor, camera 1 the baseline camera;
+    // every lens is free. Its camera coordinates are those of `camera_error`.
+    let charts = [Chart::Anchor, Chart::Baseline, Chart::Free];
     let mut rng = StdRng::seed_from_u64(0x5e1f_ca11_ba03);
     let mut camera_coverage = IndependentCoverage::new("ba_self_cal_camera", 20);
     let mut all_points = ClusteredCoverage::new("ba_self_cal/all_points");
@@ -213,27 +212,27 @@ fn self_calibration_covariance_coverage_200_trials() {
         )
         .expect("statistical self-calibration fixture must be valid");
         assert!(!matches!(report.status, RefinementStatus::Degenerate));
-        let covariance = covariance_ba_multi_view_self_calibrating_dense(
+        let lenses = cameras.map(|camera| Lens {
+            focal: [camera.focal; 2],
+            k1: camera.k1,
+            k2: camera.k2,
+            free: true,
+        });
+        let covariance = covariance_oracle::covariance(
             &poses,
+            &charts,
+            &lenses,
             &points,
-            &cameras,
-            measurements,
-            gauge,
-            &mut covariance_workspace,
-            Loss::L2,
-            NoiseModel::isotropic(sigma),
-        )
-        .expect("well-conditioned self-calibration covariance must exist");
-        camera_coverage.push(
-            covariance
-                .camera_nees(&camera_error(
-                    &poses,
-                    &truth_poses,
-                    &cameras,
-                    &truth_cameras,
-                ))
-                .expect("self-calibration camera error has dimension 20"),
+            &observations,
+            &offsets,
+            sigma,
         );
+        camera_coverage.push(covariance.camera_nees(&camera_error(
+            &poses,
+            &truth_poses,
+            &cameras,
+            &truth_cameras,
+        )));
         let point_nees: Vec<_> = points
             .iter()
             .zip(&truth_points)
@@ -241,9 +240,7 @@ fn self_calibration_covariance_coverage_200_trials() {
             .map(|(index, (estimate, truth))| {
                 let error =
                     std::array::from_fn(|coordinate| truth[coordinate] - estimate[coordinate]);
-                covariance
-                    .point_nees(index, &error)
-                    .expect("every self-calibration point has a marginal")
+                covariance.point_nees(index, &error)
             })
             .collect();
         all_points.push_trial(point_nees.iter().copied());

@@ -13,8 +13,6 @@ mod similarity;
 
 #[cfg(feature = "faer")]
 pub(super) use assembly::Assembly;
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(super) use assembly::assemble_problem;
 pub(super) use assembly::{BaProblemView, LinearizationPolicy};
 #[cfg(feature = "faer")]
 pub(super) use assembly::{
@@ -25,18 +23,10 @@ pub(super) use assembly::{
 };
 #[cfg(feature = "faer")]
 pub(super) use assembly::{assemble_retained_range, assemble_retained_range_translation_only};
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(super) use diagnostics::diagnostics_with_expected_nullity;
 #[cfg(feature = "faer")]
 pub(super) use diagnostics::{
     active_observation_count, expected_gauge_nullity, metrics, observation_cost,
 };
-#[cfg(feature = "unstable-internals")]
-pub(super) use layout::configure_grouped_layout_with_fixed;
-#[cfg(test)]
-pub(super) use layout::configure_layout;
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(super) use layout::configure_layout_with_fixed;
 pub(super) use layout::{GaugeState, VariableLayout};
 #[cfg(any(test, feature = "unstable-internals"))]
 pub(super) use point::linearize_point;

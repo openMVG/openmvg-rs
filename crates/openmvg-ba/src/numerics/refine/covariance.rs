@@ -5,9 +5,13 @@
 
 #![deny(missing_docs)]
 
+#[cfg(any(test, feature = "unstable-internals"))]
 use super::api::Loss;
 
 /// What stochastic assumptions produced local uncertainty information.
+// Only the covariance kernels behind `unstable-internals` report it.
+#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UncertaintyModel {
@@ -19,20 +23,15 @@ pub enum UncertaintyModel {
     /// robust-weight variation and must not be interpreted as calibrated
     /// coverage under unknown outlier contamination.
     RobustFixedWeightLinearized,
-    /// First-order L2 sandwich under isotropic image-coordinate noise.
-    ImageNoiseSandwich,
-}
-
-impl UncertaintyModel {
-    /// Return true when robust weights were frozen at their final values.
-    pub const fn is_fixed_weight_approximation(self) -> bool {
-        matches!(self, Self::RobustFixedWeightLinearized)
-    }
 }
 
 /// Classify the uncertainty approximation implied by a loss.
-// Only the covariance kernels behind `unstable-internals` call it.
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+// Only the sparse covariance behind `unstable-internals` calls it.
+#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg_attr(
+    not(all(feature = "faer", feature = "unstable-internals")),
+    allow(dead_code)
+)]
 pub const fn uncertainty_model_for_loss(loss: Loss) -> UncertaintyModel {
     match loss {
         Loss::L2 => UncertaintyModel::ResidualLinearized,

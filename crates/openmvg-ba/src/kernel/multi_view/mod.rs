@@ -128,8 +128,8 @@
 //! (default). A step or cost stop with a residual above
 //! `min(√relative_cost, 1e-6)` is confirmed by a tighter re-solve first.
 //!
-//! Covariance (`unstable-internals`) inverts the undamped information and sets
-//! `Cov(Xᵢ) = Vᵢ⁻¹ + Vᵢ⁻¹ Wᵢᵀ S⁻¹ Wᵢ Vᵢ⁻¹`.
+//! The selected covariance of the sparse path (`unstable-internals`) factors the undamped
+//! information and sets `Cov(Xᵢ) = Vᵢ⁻¹ + Vᵢ⁻¹ Wᵢᵀ S⁻¹ Wᵢ Vᵢ⁻¹`.
 //!
 //! # Failure modes
 //!
@@ -149,9 +149,9 @@
 //! reciprocal condition number at most `3·64 ε`, or a camera rank other than
 //! `D` minus the expected gauge nullity. With exact rank diagnostics off the
 //! camera rank is unassessed (`NotAssessed` in the sparse report) and
-//! `is_well_constrained` does not fail on it. Covariance returns
-//! `FreeScaleGauge`, `CameraRankDeficient`, or `PointRankDeficient` instead of
-//! a matrix.
+//! `is_well_constrained` does not fail on it. The selected covariance returns
+//! `FreeScaleGauge`, `RankDeficientOrIndefinite`, or `PointRankDeficient` instead
+//! of a matrix.
 //!
 //! # Alternatives
 //!
@@ -171,15 +171,12 @@
 //! with intrinsic groups.
 
 mod api;
-#[cfg(any(test, feature = "unstable-internals"))]
-mod covariance;
-#[cfg(any(test, feature = "unstable-internals"))]
-pub mod dense;
 #[cfg(feature = "unstable-internals")]
 mod evaluation;
 mod factors;
 mod model;
 mod optimizer;
+#[cfg(feature = "faer")]
 mod schur;
 pub mod self_calibration;
 #[cfg(feature = "faer")]
@@ -188,8 +185,6 @@ pub mod sparse;
 mod triangulation;
 mod validation;
 
-#[cfg(any(test, feature = "unstable-internals"))]
-pub use api::MultiViewBundleAdjustmentDiagnostics;
 pub use api::{
     AngularObservation, BundleAdjustmentBlock, CameraPoseVariables, MultiViewBundleAdjustmentError,
     MultiViewMeasurements, PixelObservation, ScaleGauge,

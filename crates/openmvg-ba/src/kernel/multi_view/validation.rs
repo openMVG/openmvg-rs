@@ -6,8 +6,6 @@
 use crate::numerics::manifold::Rotation3;
 
 use super::super::RelativePose;
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::dense::DenseBundleAdjustmentWorkspace;
 use super::model::{ObservationModel, transform};
 use super::{
     BundleAdjustmentBlock, BundleAdjustmentPriors, FixedVariableBlocks,
@@ -19,25 +17,7 @@ use super::{
 const MINIMUM_CAMERAS: usize = 2;
 const MINIMUM_POINTS: usize = 4;
 
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(super) fn problem(
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    model: ObservationModel<'_>,
-    gauge: ScaleGauge,
-    workspace: &DenseBundleAdjustmentWorkspace,
-) -> Result<(), MultiViewBundleAdjustmentError> {
-    problem_with_capacity(
-        poses,
-        points,
-        model,
-        gauge,
-        workspace.camera_capacity,
-        workspace.point_capacity,
-    )
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 pub(super) fn problem_with_capacity(
     poses: &[RelativePose],
     points: &[[f64; 3]],
@@ -107,7 +87,7 @@ pub(super) fn problem_with_capacity_and_fixed(
     Ok(())
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 pub(super) fn camera_problem(
     poses: &[RelativePose],
     point_count: usize,
@@ -243,6 +223,7 @@ pub(super) fn topology_with_fixed_points(
     model.validate_with_fixed_points(camera_count, point_count, fixed_points)
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn projection_domain(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -264,6 +245,7 @@ pub(super) fn projection_domain(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn factors(
     poses: &[RelativePose],
     points: &[[f64; 3]],
@@ -371,6 +353,7 @@ pub(super) fn factors(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn fixed_topology(
     camera_count: usize,
     point_count: usize,

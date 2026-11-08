@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::assembly::{DenseHessian, ReducedBuffers, prepare_damping_diagonal};
+use super::assembly::{
+    Assembly, DenseHessian, ReducedBuffers, SchurAssemblyMut, assemble_with_hessian_problem,
+    prepare_damping_diagonal,
+};
 use super::point::{linearize_point_with_hessian, multiply_2x3_3x3, multiply_pose, pose_motion};
 use super::priors::{pose_prior_jacobian, pose_prior_residual};
 use super::*;
@@ -10,7 +13,6 @@ use crate::kernel::RelativePose;
 use crate::kernel::multi_view::CameraPoseVariables;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::PosePrior;
-use crate::kernel::multi_view::dense::DenseBundleAdjustmentWorkspace;
 use crate::kernel::multi_view::model::{ObservationModel, rotate, transform};
 use crate::kernel::multi_view::{
     AngularObservation, BundleAdjustmentPriors, FixedVariableBlocks, MultiViewMeasurements,
@@ -22,6 +24,104 @@ use crate::numerics::refine::{Loss, NoiseModel};
 use openmvg_core::camera::{Camera, PinholeCamera};
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The dense reduced camera system of calibrated cameras that these tests assemble: camera 0 has
+/// no coordinate, the fixed-baseline camera five and every other camera six.
+struct DenseSystem {
+    dimension: usize,
+    camera_offsets: Vec<usize>,
+    camera_pose_dimensions: Vec<usize>,
+    intrinsic_offsets: Vec<usize>,
+    intrinsic_dimensions: Vec<usize>,
+    hessian: Vec<f64>,
+    gradient: Vec<f64>,
+    full_gradient: Vec<f64>,
+    diagonal: Vec<f64>,
+    cross: Vec<f64>,
+    active_parameters: Vec<usize>,
+    parameter_marks: Vec<bool>,
+}
+
+impl DenseSystem {
+    fn new(camera_count: usize, gauge: ScaleGauge) -> Self {
+        let camera_pose_dimensions: Vec<usize> = (0..camera_count)
+            .map(|camera| match gauge {
+                _ if camera == 0 => 0,
+                ScaleGauge::FixedBaseline { camera: baseline } if baseline == camera => 5,
+                _ => 6,
+            })
+            .collect();
+        let camera_offsets: Vec<usize> = camera_pose_dimensions
+            .iter()
+            .scan(0, |offset, dimension| {
+                let start = *offset;
+                *offset += dimension;
+                Some(start)
+            })
+            .collect();
+        let intrinsic_offsets = camera_offsets
+            .iter()
+            .zip(&camera_pose_dimensions)
+            .map(|(offset, dimension)| offset + dimension)
+            .collect();
+        let dimension = camera_pose_dimensions.iter().sum();
+        Self {
+            dimension,
+            camera_offsets,
+            camera_pose_dimensions,
+            intrinsic_offsets,
+            intrinsic_dimensions: vec![0; camera_count],
+            hessian: vec![0.0; dimension * dimension],
+            gradient: vec![0.0; dimension],
+            full_gradient: vec![0.0; dimension],
+            diagonal: vec![0.0; dimension],
+            cross: vec![0.0; dimension * 3],
+            active_parameters: vec![0; dimension],
+            parameter_marks: vec![false; dimension],
+        }
+    }
+
+    /// Assemble `problem` under `policy`, the reduced system materialized in `hessian`.
+    fn assemble(
+        &mut self,
+        problem: BaProblemView<'_>,
+        policy: LinearizationPolicy<'_>,
+    ) -> Assembly {
+        let layout = VariableLayout {
+            offsets: &self.camera_offsets,
+            pose_dimensions: &self.camera_pose_dimensions,
+            intrinsic_offsets: &self.intrinsic_offsets,
+            intrinsic_dimensions: &self.intrinsic_dimensions,
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
+            pose_masks: &[],
+            #[cfg(feature = "faer")]
+            pose_variables: CameraPoseVariables::RotationAndTranslation,
+        };
+        let mut hessian = DenseHessian {
+            values: &mut self.hessian,
+            dimension: self.dimension,
+        };
+        assemble_with_hessian_problem(
+            problem,
+            policy,
+            SchurAssemblyMut {
+                dimension: self.dimension,
+                layout,
+                materialize_schur: true,
+                finalize: true,
+                hessian: &mut hessian,
+                gradient: &mut self.gradient,
+                full_gradient: &mut self.full_gradient,
+                diagonal: &mut self.diagonal,
+                cross: &mut self.cross,
+                active_parameters: &mut self.active_parameters,
+                parameter_marks: &mut self.parameter_marks,
+                point_cache: None,
+            },
+        )
+    }
+}
 
 #[test]
 fn block_local_damping_floor_does_not_cross_contaminate_parameter_blocks() {
@@ -263,8 +363,8 @@ fn tiny_global_normal_equations_match_dual_oracle() {
     });
     let gauge_kind = ScaleGauge::FixedBaseline { camera: 1 };
     let gauge = GaugeState::new(gauge_kind, &poses);
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(2, 1).unwrap();
-    let camera_dimension = configure_layout(&mut workspace, 2, gauge_kind, 0);
+    let workspace = DenseSystem::new(2, gauge_kind);
+    let camera_dimension = workspace.dimension;
     assert_eq!(camera_dimension, 5);
     let mut camera_hessian = vec![0.0; camera_dimension * camera_dimension];
     let mut camera_gradient = vec![0.0; camera_dimension];
@@ -485,10 +585,9 @@ fn free_scale_direction_is_a_schur_null_vector() {
     });
     let gauge_kind = ScaleGauge::Free;
     let gauge = GaugeState::new(gauge_kind, &poses);
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
-    let assembly = assemble_problem(
+    let mut workspace = DenseSystem::new(poses.len(), gauge_kind);
+    let dimension = workspace.dimension;
+    let assembly = workspace.assemble(
         BaProblemView {
             model,
             poses: &poses,
@@ -504,8 +603,6 @@ fn free_scale_direction_is_a_schur_null_vector() {
             damping: 0.0,
             prior_sqrt_scale: 1.0,
         },
-        dimension,
-        &mut workspace,
     );
     assert!(assembly.valid);
     let mut scale_direction = vec![0.0; dimension];
@@ -948,15 +1045,14 @@ fn check_assembled_gradient(
     priors: BundleAdjustmentPriors<'_>,
 ) {
     let gauge = GaugeState::new(gauge_kind, &poses);
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(&mut workspace, poses.len(), gauge_kind, 0);
+    let mut workspace = DenseSystem::new(poses.len(), gauge_kind);
+    let dimension = workspace.dimension;
     let total_cost = |poses: &[RelativePose], points: &[[f64; 3]]| -> f64 {
         let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit, &[]);
         observation_cost + prior_cost(model, poses, points, priors).expect("prior camera exists")
     };
 
-    let assembly = assemble_problem(
+    let assembly = workspace.assemble(
         BaProblemView {
             model,
             poses: &poses,
@@ -972,8 +1068,6 @@ fn check_assembled_gradient(
             damping: 0.0,
             prior_sqrt_scale: 1.0,
         },
-        dimension,
-        &mut workspace,
     );
     assert!(assembly.valid);
     assert_close(assembly.cost, total_cost(&poses, points), 1e-12);

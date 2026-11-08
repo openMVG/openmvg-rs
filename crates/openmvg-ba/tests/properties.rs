@@ -151,8 +151,8 @@ proptest! {
         });
         prop_assume!(frobenius_norm(&matrix) > 1e-8);
         let scaled = matrix.map(|row| row.map(|value| scale * value));
-        let left = manifold::normalize_projective(&matrix);
-        let right = manifold::normalize_projective(&scaled);
+        let left = manifold::try_normalize_projective(&matrix).unwrap();
+        let right = manifold::try_normalize_projective(&scaled).unwrap();
         prop_assert!(frobenius_error(&left, &right) < 2e-13);
     }
 

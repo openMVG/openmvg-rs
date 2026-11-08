@@ -172,6 +172,30 @@ solves again instead of rejecting its full bundle adjustment.
   `SparseWorkspace` instead.
 - Breaking, with `unstable-internals`: `kernel::FixedRotationError::Numerical`, which the
   observability probe never returned: a point it cannot project makes its track weak.
+- Breaking, with `unstable-internals`: the dense covariance, a second implementation of the sparse
+  one that the solvers never used: the `kernel::multi_view::dense` module, with
+  `covariance_ba_multi_view_dense`, `covariance_ba_multi_view_dense_with_factors`,
+  `DenseBundleAdjustmentWorkspace`, `MultiViewBundleAdjustmentCovariance` and
+  `MultiViewBundleAdjustmentCovarianceError` (the other items it re-exported stay in
+  `kernel::multi_view`), `covariance_ba_multi_view_self_calibrating_dense`,
+  `covariance_ba_multi_view_self_calibrating_grouped_dense`, `SelfCalibrationWorkspace` and
+  `MultiViewBundleAdjustmentDiagnostics`. Use `selected_marginal_covariances_ba_multi_view_sparse`
+  and its `_with_factors` form for camera and point marginals.
+- Breaking: the `numerics::refine::RefinementError` variants that no code returned
+  (`EmptyResidualBlock`, `ZeroNormBearing`, `UndefinedDistortionProjection`,
+  `DegenerateInitialModel`, `UndefinedSampsonResidual` and `MaskCountMismatch`), and the hidden,
+  unused `numerics::refine::validate_points`, `validate_matrix` and `validate_observation_count`
+  with the variants only they returned (`PointCountMismatch`, `NonFinitePoint`,
+  `PointAtInfinity`, `NonFiniteInitialModel` and `InsufficientObservations`). A refiner of your
+  own checks its observations itself.
+- Breaking: `numerics::manifold::normalize_projective`, which returned the zero matrix for an
+  input it could not normalize (use `try_normalize_projective`), and
+  `numerics::manifold::essential_from_pose`, which no code used (`openmvg-geometry` builds
+  essential matrices). `numerics::manifold::skew` is private to the crate.
+- Breaking, with `unstable-internals`: `numerics::refine::UncertaintyModel::ImageNoiseSandwich`,
+  which no covariance kernel returned, and `UncertaintyModel::is_fixed_weight_approximation`.
+  The hidden `UncertaintyModel` exists only with `unstable-internals`, whose covariance kernels
+  report it.
 
 ### Fixed
 

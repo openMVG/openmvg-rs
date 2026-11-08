@@ -41,6 +41,7 @@ impl FixedVariableBlocks<'_> {
     };
 
     /// Free parameters of radial intrinsic block `block`.
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub(crate) fn intrinsic_dimension(self, block: usize) -> usize {
         if !self.intrinsics.is_empty() && self.intrinsics[block] {
             0

@@ -5,13 +5,9 @@
 
 #![deny(missing_docs)]
 
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::super::MultiViewBundleAdjustmentError;
 use super::super::PixelObservation;
 #[cfg(feature = "unstable-internals")]
 use super::super::ScaleGauge;
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::super::dense::DenseBundleAdjustmentWorkspace;
 use super::super::model::ObservationModel;
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::NoiseModel;
@@ -276,70 +272,5 @@ impl<'a> SelfCalibratingBundleAdjustmentProblem<'a> {
     #[cfg(feature = "unstable-internals")]
     pub const fn point_count(self) -> usize {
         self.measurements.point_count()
-    }
-}
-
-/// Reusable allocation for the dense self-calibrating covariance.
-///
-/// For a nonzero camera capacity, construction allocates for the maximum
-/// `3 + 9 * (camera_capacity - 1)` reduced dimension: three anchor-camera
-/// intrinsics and nine parameters for every other camera.
-#[cfg(any(test, feature = "unstable-internals"))]
-pub struct SelfCalibrationWorkspace {
-    pub(super) dense: DenseBundleAdjustmentWorkspace,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl SelfCalibrationWorkspace {
-    /// Allocate a reusable workspace.
-    pub fn try_new(
-        camera_capacity: usize,
-        point_capacity: usize,
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let variable_camera_dimension = camera_capacity
-            .saturating_sub(1)
-            .checked_mul(9)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        let anchor_dimension = if camera_capacity == 0 { 0 } else { 3 };
-        let camera_dimension = variable_camera_dimension
-            .checked_add(anchor_dimension)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        Ok(Self {
-            dense: DenseBundleAdjustmentWorkspace::try_new_with_dimension(
-                camera_capacity,
-                point_capacity,
-                camera_dimension,
-            )?,
-        })
-    }
-
-    /// Maximum number of cameras accepted by the workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn camera_capacity(&self) -> usize {
-        self.dense.camera_capacity()
-    }
-
-    /// Maximum number of points accepted by the workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn point_capacity(&self) -> usize {
-        self.dense.point_capacity()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workspace_allocates_the_exact_free_gauge_maximum() {
-        for (cameras, expected_dimension) in [(0, 0), (1, 3), (4, 30)] {
-            let workspace = SelfCalibrationWorkspace::try_new(cameras, 4)
-                .expect("small workspace capacity must fit");
-            assert_eq!(workspace.dense.step.len(), expected_dimension);
-            assert_eq!(
-                workspace.dense.hessian.len(),
-                expected_dimension * expected_dimension
-            );
-        }
     }
 }
