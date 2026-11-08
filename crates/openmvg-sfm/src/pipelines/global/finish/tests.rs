@@ -1035,8 +1035,7 @@ mod post_fixed_rotation_cleanup_tests {
             let pair_id = PairId::new(pair_index);
             let pair = workspace.pair_graph().pair(pair_id).unwrap();
             let direction = centers[pair.second().index()] - centers[pair.first().index()];
-            workspace
-                .geometric_models
+            std::sync::Arc::make_mut(&mut workspace.geometric_models)
                 .set(
                     pair_index,
                     GeometricModel::Essential {
@@ -1143,7 +1142,9 @@ mod post_fixed_rotation_cleanup_tests {
                 ],
             )
             .unwrap();
-            workspace.matches.set(pair_id.index(), matches).unwrap();
+            std::sync::Arc::make_mut(&mut workspace.matches)
+                .set(pair_id.index(), matches)
+                .unwrap();
         }
         let stats = super::super::graph_consistency_stats(&workspace);
         assert_eq!(stats.locally_trapped_cameras, 0);
@@ -1440,8 +1441,7 @@ mod post_fixed_rotation_cleanup_tests {
                 .pair(PairId::new(pair_index))
                 .unwrap();
             let direction = centers[pair.second().index()] - centers[pair.first().index()];
-            workspace
-                .geometric_models
+            std::sync::Arc::make_mut(&mut workspace.geometric_models)
                 .set(
                     pair_index,
                     GeometricModel::Essential {

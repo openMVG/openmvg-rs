@@ -34,6 +34,8 @@ pub mod frontend;
     allow(dead_code)
 )]
 pub(crate) mod matching;
+#[cfg(feature = "parallel")]
+mod memory;
 #[cfg_attr(
     not(any(feature = "image-io", feature = "unstable-internals")),
     allow(dead_code)
@@ -78,26 +80,12 @@ pub(crate) fn resolve_views(
     }
 }
 
-/// Available system memory in GiB, read from `/proc/meminfo` (`MemAvailable`).
-/// `None` on platforms without it (e.g. macOS) — callers then fall back to a
-/// core-count-only bound.
-#[cfg(feature = "parallel")]
-fn available_memory_gib() -> Option<f64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kib: f64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            return Some(kib / 1024.0 / 1024.0);
-        }
-    }
-    None
-}
-
 /// Number of worker threads to use for a memory-sensitive parallel stage.
 ///
 /// Bounded by three limits so a wide fan-out cannot OOM the machine:
 /// 1. the active Rayon pool, then `hard_cap` (a stage-specific ceiling);
-/// 2. available RAM ÷ `per_worker_gib` (peak memory each concurrent task may hold);
+/// 2. available memory ÷ `per_worker_gib` (peak memory each concurrent task may hold), where
+///    available memory also respects a container's cgroup limit (module `memory`);
 /// 3. the number of tasks (never spawn idle threads).
 ///
 /// An explicit caller-owned worker ceiling overrides limits 1–2 while remaining
@@ -114,7 +102,7 @@ pub(crate) fn bounded_workers(
         per_worker_gib,
         hard_cap,
         rayon::current_num_threads(),
-        available_memory_gib(),
+        memory::available_memory_gib(),
         explicit_workers,
     )
 }

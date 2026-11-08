@@ -654,14 +654,14 @@ mod quality_tests {
             })
             .collect::<Vec<_>>();
         for (index, pixel) in observed_pixels.into_iter().enumerate() {
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(index, crate::FeatureSet::try_new(vec![pixel]).unwrap())
                 .unwrap();
         }
         workspace.tracks =
             TrackSet::try_new(vec![Track::try_new(TrackId::new(0), observations).unwrap()])
-                .unwrap();
+                .unwrap()
+                .into();
         workspace.landmarks = Landmarks::try_new(vec![Landmark::active(
             LandmarkId::new(0),
             TrackId::new(0),
@@ -692,8 +692,7 @@ mod quality_tests {
             feature: FeatureId::new(0),
         };
         let pixel = workspace.track_observation_pixel(&off).unwrap();
-        workspace
-            .feature_sets
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
             .set(
                 1,
                 crate::FeatureSet::try_new(vec![Point2::new(pixel.x + 2.0, pixel.y)]).unwrap(),
@@ -753,7 +752,8 @@ mod quality_tests {
             )
             .unwrap(),
         ])
-        .unwrap();
+        .unwrap()
+        .into();
         workspace.landmarks = Landmarks::try_new(vec![
             Landmark::active(
                 LandmarkId::new(0),

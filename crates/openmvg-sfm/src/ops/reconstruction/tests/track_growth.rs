@@ -54,7 +54,8 @@ fn support_extension_workspace() -> SfmWorkspace {
         )
         .expect("valid track"),
     ])
-    .expect("valid tracks");
+    .expect("valid tracks")
+    .into();
     set_feature_pixels(
         &mut workspace,
         vec![

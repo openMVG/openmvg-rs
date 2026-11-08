@@ -88,8 +88,7 @@ mod tests {
                 DescriptorSet::try_binary(Vec::new(), 256, 0).unwrap(),
             )
             .unwrap();
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(image_index, features.feature_set())
                 .unwrap();
             workspace.set_features(image_index, features).unwrap();

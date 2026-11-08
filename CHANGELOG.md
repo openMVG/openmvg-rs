@@ -155,6 +155,10 @@ solves again instead of rejecting its full bundle adjustment.
   removed views stay unregistered and are listed in
   `GlobalFinishReport::removed_views_before_full_bundle_adjustment` and
   `GlobalRetriangulationRoundReport::removed_views`.
+- The Global engine keeps one copy of the front-end data (keypoints, feature geometry, matches,
+  verified models and tracks) where it held one per retained workspace: its pristine input, the
+  candidate it tries, and the snapshot of an observed run now share it, which lowers the peak
+  memory of large runs. Results are unchanged.
 
 ### Removed
 
@@ -282,6 +286,13 @@ solves again instead of rejecting its full bundle adjustment.
 - An Incremental registration that estimated a focal length and was then rejected for lack of
   support restores the camera's previous focal length, where the rejected estimate stayed in the
   camera model.
+- On 32-bit targets such as `wasm32-unknown-unknown`, the Global engine's track-scale check no
+  longer overflows when it samples tracks from a large scene (about 215 000 candidate tracks and
+  more), which panicked or picked wrong tracks. Results on 64-bit targets are unchanged.
+- Feature extraction and matching size their worker count by the smaller of the system's
+  available memory and the headroom under the process's cgroup memory limits (v2 `memory.max`,
+  v1 `memory.limit_in_bytes`), where they read only the system's and could start more workers
+  than a container holds. Results do not depend on the worker count.
 
 ## [0.1.0] - 2026-10-24
 

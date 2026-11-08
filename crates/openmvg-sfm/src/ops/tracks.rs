@@ -4,6 +4,7 @@
 //! Track building stage: chain the inlier matches of verified pairs into multi-view tracks.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nalgebra::Point2;
 use openmvg_features::model::Keypoint;
@@ -160,7 +161,7 @@ pub(crate) fn build_tracks_with_progress(
         rejected_conflict_count: outcome.rejected_conflict_count,
         rejected_scale_dispersion_count: rejected_scale_dispersion,
     };
-    workspace.tracks = TrackSet::try_new(tracks)?;
+    workspace.tracks = Arc::new(TrackSet::try_new(tracks)?);
     progress.finish(SfmProgressStage::TrackBuilding);
     Ok(report)
 }

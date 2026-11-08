@@ -11,6 +11,7 @@ use crate::progress::{SfmProgressSink, SfmProgressStage, cancellation_point};
 use crate::two_view::{RejectedPairVerification, VerificationBatchReport, VerificationVerdict};
 use crate::workspace::selector::PairSelector;
 use crate::{Result, SfmError, SfmWorkspace};
+use std::sync::Arc;
 
 /// Geometrically verify selected pairs with the configured robust estimator.
 ///
@@ -142,14 +143,14 @@ pub fn verify_pairs_with_progress(
                 model,
                 report: pair_report,
             } => {
-                workspace.geometric_models.set(index, model)?;
+                Arc::make_mut(&mut workspace.geometric_models).set(index, model)?;
                 report.accepted.push(pair_report);
             }
             VerificationVerdict::Rejected {
                 reason,
                 report: pair_report,
             } => {
-                workspace.geometric_models.clear(index)?;
+                Arc::make_mut(&mut workspace.geometric_models).clear(index)?;
                 workspace
                     .pair_graph_mut()
                     .deactivate_pair_and(crate::PairId::new(index))?;
@@ -333,8 +334,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        workspace
-            .matches
+        std::sync::Arc::make_mut(&mut workspace.matches)
             .set(
                 0,
                 PairMatches::try_new(

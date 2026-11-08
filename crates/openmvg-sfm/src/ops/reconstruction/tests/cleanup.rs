@@ -293,7 +293,8 @@ fn pose_support_cleanup_counts_a_shared_landmark_once_per_pose() {
         )
         .unwrap(),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
 
     let report = remove_unsupported_poses(
         &mut workspace,
@@ -499,7 +500,8 @@ fn spherical_near_pole_error_is_reported_in_nominal_pixels() {
         )
         .unwrap(),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
     set_feature_pixels(
         &mut workspace,
         vec![vec![exact], vec![exact], vec![shifted]],
@@ -555,7 +557,8 @@ fn landmark_cleanup_checks_apex_angle_after_pruning() {
         )
         .expect("valid test track"),
     ])
-    .expect("valid track collection");
+    .expect("valid track collection")
+    .into();
     set_feature_pixels(
         &mut workspace,
         vec![

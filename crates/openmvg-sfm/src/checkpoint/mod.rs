@@ -252,14 +252,14 @@ mod tests {
             .unwrap();
         // The pair was matched, found no correspondences, and failed verification.
         for view in 0..2 {
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(view, FeatureSet::default())
                 .unwrap();
-            workspace.keypoints.set(view, Vec::new()).unwrap();
+            std::sync::Arc::make_mut(&mut workspace.keypoints)
+                .set(view, Vec::new())
+                .unwrap();
         }
-        workspace
-            .matches
+        std::sync::Arc::make_mut(&mut workspace.matches)
             .set(
                 0,
                 PairMatches::try_new(ViewPair::new(ViewId::new(0), ViewId::new(1)), Vec::new())
@@ -349,7 +349,9 @@ mod tests {
             .build()
             .unwrap();
         for (view, view_keypoints) in keypoints.into_iter().enumerate() {
-            workspace.keypoints.set(view, view_keypoints).unwrap();
+            std::sync::Arc::make_mut(&mut workspace.keypoints)
+                .set(view, view_keypoints)
+                .unwrap();
         }
 
         for pair_index in 0..CAMERA_COUNT - 1 {
@@ -360,8 +362,7 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
-            workspace
-                .matches
+            std::sync::Arc::make_mut(&mut workspace.matches)
                 .set(
                     pair_index,
                     PairMatches::try_new(
@@ -381,8 +382,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-            workspace
-                .geometric_models
+            std::sync::Arc::make_mut(&mut workspace.geometric_models)
                 .set(
                     pair_index,
                     GeometricModel::Essential {
@@ -502,8 +502,7 @@ mod tests {
                 DescriptorSet::try_u8(vec![7; 3], 1).unwrap(),
             )
             .unwrap();
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(view, features.feature_set())
                 .unwrap();
             workspace.set_features(view, features).unwrap();
@@ -514,16 +513,14 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        workspace
-            .matches
+        std::sync::Arc::make_mut(&mut workspace.matches)
             .set(
                 0,
                 PairMatches::try_new(ViewPair::new(ViewId::new(0), ViewId::new(1)), matches)
                     .unwrap(),
             )
             .unwrap();
-        workspace
-            .geometric_models
+        std::sync::Arc::make_mut(&mut workspace.geometric_models)
             .set(
                 0,
                 GeometricModel::Essential {
@@ -538,8 +535,7 @@ mod tests {
             )
             .unwrap();
         // The second pair was matched, found no correspondences, and failed verification.
-        workspace
-            .matches
+        std::sync::Arc::make_mut(&mut workspace.matches)
             .set(
                 1,
                 PairMatches::try_new(ViewPair::new(ViewId::new(2), ViewId::new(3)), Vec::new())
@@ -579,8 +575,7 @@ mod tests {
                 .set_pose_for_view(ViewId::new(view), pose.unwrap(), None)
                 .unwrap();
             let pixel = Point2::new(320.0 - 100.0 * view as f64, 240.0);
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(view, FeatureSet::try_new(vec![pixel]).unwrap())
                 .unwrap();
         }
@@ -592,7 +587,8 @@ mod tests {
             .collect();
         workspace.tracks =
             TrackSet::try_new(vec![Track::try_new(TrackId::new(0), observations).unwrap()])
-                .unwrap();
+                .unwrap()
+                .into();
         workspace.landmarks =
             crate::model::Landmarks::try_new(vec![crate::model::Landmark::active(
                 crate::LandmarkId::new(0),

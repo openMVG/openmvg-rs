@@ -558,8 +558,7 @@ mod tests {
             DescriptorSet::try_u8(vec![1], 1).unwrap(),
         )
         .unwrap();
-        workspace
-            .feature_sets
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
             .set(0, features.feature_set())
             .unwrap();
         workspace.set_features(0, features).unwrap();
@@ -570,8 +569,7 @@ mod tests {
     #[test]
     fn extracted_features_must_agree_with_stored_keypoints() {
         let mut workspace = featured_workspace();
-        workspace
-            .keypoints
+        std::sync::Arc::make_mut(&mut workspace.keypoints)
             .set(0, vec![Keypoint::try_new(3.0, 5.0, 1.0, 0.0).unwrap()])
             .unwrap();
 
@@ -583,15 +581,13 @@ mod tests {
         let mut workspace = featured_workspace();
         workspace.release_descriptors().unwrap();
         let precise = nalgebra::Point2::new(3.0 + 1e-8, 4.0 - 1e-8);
-        workspace
-            .feature_sets
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
             .set(0, crate::FeatureSet::try_new(vec![precise]).unwrap())
             .unwrap();
         workspace.validate().unwrap();
         assert_eq!(workspace.feature_sets.get(0).unwrap().pixels(), &[precise]);
 
-        workspace
-            .feature_sets
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
             .set(
                 0,
                 crate::FeatureSet::try_new(vec![nalgebra::Point2::new(3.125, 4.0)]).unwrap(),
@@ -606,7 +602,9 @@ mod tests {
         let mut workspace = featured_workspace();
         workspace.release_descriptors().unwrap();
         workspace.validate().unwrap();
-        workspace.feature_sets.clear(0).unwrap();
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
+            .clear(0)
+            .unwrap();
 
         assert!(workspace.validate().is_err());
     }

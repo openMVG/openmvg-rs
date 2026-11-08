@@ -26,6 +26,7 @@ use crate::model::{PairGeometry, ViewRecord};
 use crate::two_view::{InlierMask, ModelEvidence, PairMatches};
 use crate::workspace::builder::SfmWorkspaceBuilder;
 use crate::{Camera, FeatureSet, PairId, Result, SfmError, SfmWorkspace, ViewPair};
+use std::sync::Arc;
 
 /// The stored content of a [`ViewGraph`], from which [`ViewGraph::try_from_parts`] rebuilds it.
 ///
@@ -135,10 +136,8 @@ impl ViewGraph {
                 .iter()
                 .map(|keypoint| Point2::new(f64::from(keypoint.x()), f64::from(keypoint.y())))
                 .collect();
-            workspace
-                .feature_sets
-                .set(index, FeatureSet::try_new(pixels)?)?;
-            workspace.keypoints.set(index, view_keypoints)?;
+            Arc::make_mut(&mut workspace.feature_sets).set(index, FeatureSet::try_new(pixels)?)?;
+            Arc::make_mut(&mut workspace.keypoints).set(index, view_keypoints)?;
         }
         // The pairs are strictly increasing, so the pair graph kept their order.
         for (index, pair) in pairs.into_iter().enumerate() {
@@ -243,11 +242,11 @@ fn add_pair(workspace: &mut SfmWorkspace, pair_id: PairId, pair: PartPair) -> Re
                 )
                 .and_then(|model| model.validate_for_matches(&matches).map(|()| model))
                 .map_err(named)?;
-            workspace.geometric_models.set(pair_id.index(), model)?;
+            Arc::make_mut(&mut workspace.geometric_models).set(pair_id.index(), model)?;
         }
         None => workspace.pair_graph_mut().deactivate_pair_and(pair_id)?,
     }
-    workspace.matches.set(pair_id.index(), matches)?;
+    Arc::make_mut(&mut workspace.matches).set(pair_id.index(), matches)?;
     Ok(())
 }
 

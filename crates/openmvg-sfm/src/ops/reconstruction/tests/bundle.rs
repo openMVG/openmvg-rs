@@ -342,7 +342,8 @@ fn bundle_problem_lists_only_intrinsic_groups_of_posed_views() {
         )
         .unwrap(),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
     set_feature_pixels(
         &mut workspace,
         centers

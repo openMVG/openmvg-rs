@@ -11,6 +11,7 @@ use crate::progress::{SfmProgressSink, SfmProgressStage, cancellation_point};
 use crate::two_view::PairMatches;
 use crate::workspace::selector::PairSelector;
 use crate::{PairId, Result, SfmError, SfmWorkspace};
+use std::sync::Arc;
 
 /// Match features for the selected pairs.
 ///
@@ -144,7 +145,7 @@ pub fn match_pairs_with_progress(
     let results = run()?;
 
     for (index, matches) in results {
-        workspace.matches.set(index, matches)?;
+        Arc::make_mut(&mut workspace.matches).set(index, matches)?;
     }
     progress.finish(SfmProgressStage::Matching);
     Ok(())

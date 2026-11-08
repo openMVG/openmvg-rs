@@ -5,7 +5,9 @@
 
 use super::triangulation::{PosedObservationPolicy, gather_posed};
 use super::*;
+use crate::workspace::store::SparseStore;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Result of peeling views that no longer have enough valid landmark observations
 /// after bundle adjustment. The caller may protect initial-pair or imported poses.
@@ -45,12 +47,9 @@ pub fn release_matching_data(workspace: &mut SfmWorkspace) -> Result<()> {
         }
     }
     workspace.release_descriptors()?;
-    for index in 0..workspace.keypoints.slot_count() {
-        workspace.keypoints.clear(index)?;
-    }
-    for index in 0..workspace.matches.slot_count() {
-        workspace.matches.clear(index)?;
-    }
+    // Replaced, not cleared in place: a clone sharing these stores keeps them, and none is copied.
+    workspace.keypoints = Arc::new(SparseStore::new(workspace.keypoints.slot_count()));
+    workspace.matches = Arc::new(SparseStore::new(workspace.matches.slot_count()));
     workspace.matching_data_released = true;
     Ok(())
 }

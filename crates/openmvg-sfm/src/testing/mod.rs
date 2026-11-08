@@ -123,7 +123,7 @@ pub fn apply_workspace_fixture_state(
                     "fixture model pair {pair} is not present in the graph"
                 ))
             })?;
-        workspace.geometric_models.set(pair_id.index(), model)?;
+        std::sync::Arc::make_mut(&mut workspace.geometric_models).set(pair_id.index(), model)?;
     }
     for pose in state.poses {
         workspace.set_pose(pose)?;

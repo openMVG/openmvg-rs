@@ -13,6 +13,7 @@ use crate::workspace::store::SparseStore;
 use crate::{FeatureSet, Reconstruction, SfmWorkspace, TrackSet, ViewGraph};
 use openmvg_core::camera::Camera;
 use openmvg_features::model::Keypoint;
+use std::sync::Arc;
 
 /// Pre-reconstruction workspace state shared by both persisted products.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -129,11 +130,17 @@ impl PreparedDto {
                 workspace.pair_graph_mut().deactivate_pair_and(pair_id)?;
             }
         }
-        restore_store(&mut workspace.keypoints, self.keypoints)?;
-        restore_store(&mut workspace.feature_sets, self.feature_sets)?;
-        restore_store(&mut workspace.matches, self.matches)?;
-        restore_store(&mut workspace.geometric_models, self.geometric_models)?;
-        workspace.tracks = self.tracks;
+        restore_store(Arc::make_mut(&mut workspace.keypoints), self.keypoints)?;
+        restore_store(
+            Arc::make_mut(&mut workspace.feature_sets),
+            self.feature_sets,
+        )?;
+        restore_store(Arc::make_mut(&mut workspace.matches), self.matches)?;
+        restore_store(
+            Arc::make_mut(&mut workspace.geometric_models),
+            self.geometric_models,
+        )?;
+        workspace.tracks = Arc::new(self.tracks);
         Ok(workspace)
     }
 }

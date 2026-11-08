@@ -42,6 +42,7 @@ use openmvg_core::camera::Camera;
 use openmvg_features::model::{ExtractedFeatures, Keypoint};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 /// Mutable state for feature extraction, matching, verification, and reconstruction.
 ///
@@ -70,16 +71,19 @@ pub struct SfmWorkspace {
     camera_models: Vec<Camera>,
     intrinsic_priors: Vec<crate::model::IntrinsicPrior>,
     pair_graph: PairGraph,
-    pub(crate) features: SparseStore<ExtractedFeatures>,
-    pub(crate) keypoints: SparseStore<Vec<Keypoint>>,
-    pub(crate) feature_sets: SparseStore<FeatureSet>,
-    pub(crate) matches: SparseStore<PairMatches>,
-    pub(crate) geometric_models: SparseStore<GeometricModel>,
+    // The front-end data (features, matches, models and tracks) is shared, not copied, by the
+    // clones that the engines keep as snapshots and candidates, which read it and never change
+    // it. A write goes through `Arc::make_mut`, which copies a store only while a clone shares it.
+    pub(crate) features: Arc<SparseStore<ExtractedFeatures>>,
+    pub(crate) keypoints: Arc<SparseStore<Vec<Keypoint>>>,
+    pub(crate) feature_sets: Arc<SparseStore<FeatureSet>>,
+    pub(crate) matches: Arc<SparseStore<PairMatches>>,
+    pub(crate) geometric_models: Arc<SparseStore<GeometricModel>>,
     pub(crate) matching_data_released: bool,
     pub(crate) rotation_estimates: Option<RotationEstimates>,
     pub(crate) camera_centers: Option<CameraCenters>,
     pub(crate) poses: SparseStore<PoseRecord>,
-    pub(crate) tracks: TrackSet,
+    pub(crate) tracks: Arc<TrackSet>,
     pub(crate) landmarks: Landmarks,
     pub(crate) components: Vec<ReconstructionComponent>,
     pub(crate) registration_failures: Vec<RegistrationFailure>,
@@ -110,16 +114,16 @@ impl SfmWorkspace {
         Self {
             run_seed: root_seed,
             max_parallel_workers,
-            features: SparseStore::new(view_count),
-            keypoints: SparseStore::new(view_count),
-            feature_sets: SparseStore::new(view_count),
-            matches: SparseStore::new(pair_count),
-            geometric_models: SparseStore::new(pair_count),
+            features: Arc::new(SparseStore::new(view_count)),
+            keypoints: Arc::new(SparseStore::new(view_count)),
+            feature_sets: Arc::new(SparseStore::new(view_count)),
+            matches: Arc::new(SparseStore::new(pair_count)),
+            geometric_models: Arc::new(SparseStore::new(pair_count)),
             matching_data_released: false,
             rotation_estimates: None,
             camera_centers: None,
             poses: SparseStore::new(pose_count),
-            tracks: TrackSet::default(),
+            tracks: Arc::default(),
             landmarks: Landmarks::default(),
             components: Vec::new(),
             registration_failures: Vec::new(),
@@ -266,16 +270,17 @@ impl SfmWorkspace {
 
     /// Store one view's extracted features and their keypoints.
     pub(crate) fn set_features(&mut self, index: usize, features: ExtractedFeatures) -> Result<()> {
-        self.keypoints.set(index, features.keypoints().to_vec())?;
-        self.features.set(index, features)?;
+        Arc::make_mut(&mut self.keypoints).set(index, features.keypoints().to_vec())?;
+        Arc::make_mut(&mut self.features).set(index, features)?;
         Ok(())
     }
 
     /// Drop every descriptor, keeping the keypoints that tracks and engines read.
+    ///
+    /// The store is replaced, not cleared in place, so a clone that shares it keeps its copy and
+    /// none is made.
     pub(crate) fn release_descriptors(&mut self) -> Result<()> {
-        for index in 0..self.features.slot_count() {
-            self.features.clear(index)?;
-        }
+        self.features = Arc::new(SparseStore::new(self.features.slot_count()));
         Ok(())
     }
 
@@ -603,8 +608,8 @@ impl SfmWorkspace {
         let matches = SparseStore::new(graph.len());
         let geometric_models = SparseStore::new(graph.len());
         self.pair_graph = graph;
-        self.matches = matches;
-        self.geometric_models = geometric_models;
+        self.matches = Arc::new(matches);
+        self.geometric_models = Arc::new(geometric_models);
         Ok(())
     }
 

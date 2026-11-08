@@ -606,7 +606,8 @@ mod tests {
             make_track(2, &[0, 2, 3]),
             make_track(3, &[0, 1, 2, 3]),
         ])
-        .expect("valid tracks");
+        .expect("valid tracks")
+        .into();
 
         let pair = workspace
             .pair_graph()

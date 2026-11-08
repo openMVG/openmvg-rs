@@ -26,8 +26,7 @@ mod triangulation;
 
 fn set_feature_pixels(workspace: &mut SfmWorkspace, pixels_by_view: Vec<Vec<Point2<f64>>>) {
     for (view, pixels) in pixels_by_view.into_iter().enumerate() {
-        workspace
-            .feature_sets
+        std::sync::Arc::make_mut(&mut workspace.feature_sets)
             .set(view, FeatureSet::try_new(pixels).unwrap())
             .unwrap();
     }
@@ -86,7 +85,8 @@ fn supported_workspace_for(camera: Camera, width: u32, height: u32) -> SfmWorksp
         )
         .expect("valid track"),
     ])
-    .expect("valid tracks");
+    .expect("valid tracks")
+    .into();
     set_feature_pixels(
         &mut workspace,
         vec![
@@ -172,7 +172,8 @@ fn two_missing_track_workspace() -> SfmWorkspace {
         )
         .expect("valid track"),
     ])
-    .expect("valid tracks");
+    .expect("valid tracks")
+    .into();
     set_feature_pixels(
         &mut workspace,
         vec![

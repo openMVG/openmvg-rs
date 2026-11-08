@@ -411,8 +411,7 @@ mod tests {
         let pixel = |view: usize, feature: usize| Point2::new(view as f64, feature as f64);
         for view in 0..3 {
             let pixels = (0..2).map(|feature| pixel(view, feature)).collect();
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(view, FeatureSet::try_new(pixels).unwrap())
                 .unwrap();
         }
@@ -425,7 +424,7 @@ mod tests {
                 .collect();
             Track::try_new(TrackId::new(id), observations).unwrap()
         };
-        workspace.tracks = TrackSet::try_new(vec![track(0), track(1)]).unwrap();
+        workspace.tracks = TrackSet::try_new(vec![track(0), track(1)]).unwrap().into();
         let landmark = |id: usize| {
             Landmark::active(
                 LandmarkId::new(id),
