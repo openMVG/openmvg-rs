@@ -4,7 +4,7 @@
 //! One transactional positioning-candidate attempt: solve translations, run the global finish,
 //! and record the admission decision.
 
-use crate::ba::backend::{BaFailureKind, BaPreflightDecision, BaPreflightDeferralReason};
+use crate::ba::backend::BaFailureKind;
 use crate::events::{EventEmitter, SfmEventBranch, SfmEventPhase, SfmEventTransition};
 use crate::pipelines::global::GlobalTranslationReport;
 use crate::progress::{SfmProgressSink, SfmProgressStage, cancellation_point};
@@ -144,17 +144,8 @@ impl CandidateAttemptContext {
         }
     }
 
-    fn preflight_deferred(
-        self,
-        preflight: crate::ba::backend::BaPreflightReport,
-        abort: bool,
-    ) -> CandidateRun {
-        let candidate = self.candidate;
+    fn preflight_deferred(self, preflight: crate::ba::backend::BaPreflightReport) -> CandidateRun {
         let incidence_core_unchanged = self.incidence_core_unchanged;
-        let abort_reason = abort.then(|| GlobalNoReconstructionReason::FixedRotationPreflight {
-            candidate,
-            report: Box::new(preflight.clone()),
-        });
         CandidateRun::NotAccepted {
             report: Box::new(
                 self.into_report(|translation| GlobalCandidateStatus::Deferred {
@@ -164,7 +155,7 @@ impl CandidateAttemptContext {
                     translation: Some(translation),
                 }),
             ),
-            abort_global: abort_reason,
+            abort_global: None,
             incidence_core_unchanged,
         }
     }
@@ -290,13 +281,8 @@ pub(super) fn run_candidate(
         }
     };
     if !preflight.should_proceed() {
-        let abort = matches!(
-            &preflight.decision,
-            BaPreflightDecision::Deferred(BaPreflightDeferralReason::WorkspaceLimit)
-                | BaPreflightDecision::NotApplicable(_)
-        );
         discard_candidate(events, branch, &candidate_workspace);
-        return Ok(context.preflight_deferred(preflight, abort));
+        return Ok(context.preflight_deferred(preflight));
     }
 
     let finish_result = finish_global_ba_retriangulate_prepared_with_events(

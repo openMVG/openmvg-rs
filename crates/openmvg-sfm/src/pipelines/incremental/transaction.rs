@@ -222,41 +222,12 @@ mod tests {
         ImageMeta, Landmark, LandmarkStatus, Landmarks, ObservationSupport, PoseRecord,
     };
     use crate::pipelines::incremental::{RegistrationFailure, RegistrationFailureReason};
-    use crate::workspace::reports::StageReport;
     use crate::{
         Camera, ComponentId, FeatureId, FeatureSet, IntrinsicId, LandmarkId, SfmWorkspace, Track,
         TrackId, TrackObservation, TrackSet, WorldToCameraPose,
     };
 
     use super::{BundleAdjustmentRollback, GrowthCommitTransaction};
-    use crate::ops::rollback::GeometryRollback;
-
-    #[test]
-    fn rollback_restores_workspace_reports_with_geometry() {
-        let mut workspace = SfmWorkspace::builder()
-            .image_meta(vec![ImageMeta::external_id("image", 64, 48)])
-            .camera_models(vec![Camera::try_pinhole(100.0, 100.0, 32.0, 24.0).unwrap()])
-            .shared_intrinsic(IntrinsicId::new(0))
-            .build()
-            .unwrap();
-        let snapshot = GeometryRollback::capture(&workspace);
-        workspace.reports.stages.push(StageReport {
-            stage: "mutated".to_owned(),
-            input_count: 1,
-            attempted_count: 1,
-            success_count: 1,
-            rejected_count: 0,
-            skipped_count: 0,
-            seed: None,
-            config_digest: String::new(),
-            warnings: Vec::new(),
-            rejection_reasons: Vec::new(),
-        });
-
-        snapshot.rollback(&mut workspace);
-
-        assert!(workspace.reports().stages.is_empty());
-    }
 
     #[test]
     fn growth_rollback_restores_only_the_touched_geometry() {

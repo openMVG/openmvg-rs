@@ -4,14 +4,18 @@
 //! Seed domains of the pipeline stages and the canonical JSON and SHA-256 hashing used to
 //! fingerprint configurations and reports.
 
+#[cfg(any(test, feature = "unstable-internals"))]
 use serde::Serialize;
+#[cfg(any(test, feature = "unstable-internals"))]
 use serde_json::Value;
+#[cfg(any(test, feature = "unstable-internals"))]
 use sha2::{Digest, Sha256};
 
+#[cfg(any(test, feature = "unstable-internals"))]
 use crate::{Result, SfmError};
 use openmvg_core::RunSeed;
 
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[cfg(any(test, feature = "unstable-internals"))]
 const HASH_PREFIX: &str = "sha256:";
 
 pub(crate) const DEFAULT_ROOT_SEED: RunSeed = RunSeed::ZERO;
@@ -27,7 +31,7 @@ pub(crate) const GLOBAL_MIXED_POSITIONING_SEED_DOMAIN: &str =
 ///
 /// Object keys are sorted recursively. Arrays retain their semantic order.
 /// Serialization failures, including non-finite JSON numbers, are propagated.
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[cfg(any(test, feature = "unstable-internals"))]
 pub(crate) fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let value = serde_json::to_value(value).map_err(|error| {
         SfmError::InvalidInput(format!("canonical JSON serialization failed: {error}"))
@@ -38,13 +42,13 @@ pub(crate) fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 /// Hash canonical JSON with SHA-256.
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[cfg(any(test, feature = "unstable-internals"))]
 pub fn stable_json_hash<T: Serialize>(value: &T) -> Result<String> {
     Ok(stable_hash_bytes(&canonical_json_bytes(value)?))
 }
 
 /// Hash bytes with SHA-256 and an explicit algorithm prefix.
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[cfg(any(test, feature = "unstable-internals"))]
 pub fn stable_hash_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(HASH_PREFIX.len() + digest.len() * 2);
@@ -56,7 +60,7 @@ pub fn stable_hash_bytes(bytes: &[u8]) -> String {
     encoded
 }
 
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[cfg(any(test, feature = "unstable-internals"))]
 fn canonicalize_json(value: Value) -> Value {
     match value {
         Value::Array(values) => Value::Array(values.into_iter().map(canonicalize_json).collect()),

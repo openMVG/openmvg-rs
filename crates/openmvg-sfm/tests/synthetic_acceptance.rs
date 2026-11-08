@@ -57,7 +57,7 @@ fn algorithm_synthetic_acceptance_runs_real_geometry_stages() {
     workspace.release_matching_data().unwrap();
     openmvg_sfm::unstable::ops::reconstruction::triangulate(
         &mut workspace,
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         config.gauge_scale_policy(),
     )
     .unwrap();

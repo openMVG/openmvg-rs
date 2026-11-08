@@ -220,6 +220,36 @@ solves again instead of rejecting its full bundle adjustment.
   The hidden `UncertaintyModel` exists only with `unstable-internals`, whose covariance kernels
   report it.
 
+#### `openmvg-sfm`
+
+- Breaking: `SfmError::MissingFeatures`, which no operation returned. A step that runs before
+  feature extraction returns `SfmError::MissingPrerequisite`.
+- Breaking, with `unstable-internals`: the `PairProposer` stage trait, with
+  `SfmWorkspace::propose_pairs`, `SfmWorkspace::propose_pairs_report` and `PairProposalReport`.
+  Only a unit-test stub implemented it; the front end matches every image pair.
+- Breaking, with `unstable-internals`: `adapters::triangulation::DltTriangulator`, a
+  perspective-only triangulator that only tests used. `TrackTriangulatorAdapter::all_observations`
+  also fits every observation of a track, through any camera model.
+- Breaking, with `unstable-test-support`: the synthetic scene generator of `testing`
+  (`SyntheticSceneBuilder`, `SyntheticSceneGenerator`, `SyntheticSceneConfig`, `SyntheticScene`,
+  `SceneType` and `CameraArrangement`). Only `testing::oracle::synthetic_oracle_fixture` used it,
+  and the fixture does not change.
+- Breaking, with `unstable-internals`: `PoseSet` and `LandmarkSet`, with `SfmWorkspace::poses`
+  and `SfmWorkspace::landmarks_view`, which no code called. `SfmWorkspace::pose_store` and
+  `SfmWorkspace::landmarks` read the same data.
+- Breaking, with `unstable-internals`: `reports::QualityReport::validate`, which only its own
+  tests called on reports the library builds.
+- Breaking, with `unstable-internals`: `SfmWorkspace::reports` with `reports::WorkspaceReports`,
+  `reports::StageReport` and `reports::RejectionSummary`. No stage ever wrote them, so the
+  accessor always returned empty reports.
+- Breaking, with `unstable-internals`: bundle-adjustment outcomes that no backend returned:
+  `BaSolveStatus::NumericalFailure`, every `BaUnsupportedCapability` variant but `Other`,
+  `BaPreflightDeferralReason::WorkspaceLimit` and `ExactObservabilityRequiresDirect`, and
+  `BaPreflightDecision::NotApplicable`. The Global no-reconstruction reason
+  `GlobalNoReconstructionReason::FixedRotationPreflight`, which only those two preflight
+  decisions produced, goes with them; a deferred fixed-rotation preflight still defers its
+  candidate and the cascade moves on.
+
 ### Fixed
 
 #### `openmvg-ba`

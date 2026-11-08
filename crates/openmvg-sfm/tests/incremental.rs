@@ -119,7 +119,7 @@ fn observed_incremental_events_are_ordered_and_behavior_neutral() {
         &mut unobserved,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
         None,
     )
@@ -137,7 +137,7 @@ fn observed_incremental_events_are_ordered_and_behavior_neutral() {
         &mut observed,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
         Some(&mut sink),
     )
@@ -492,7 +492,7 @@ fn configured_seed_ba_requires_backend_before_reconstruction() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap_err();
@@ -519,7 +519,7 @@ fn seed_ba_rejects_underconstrained_seed_before_calling_backend() {
         &SevenMatchMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap_err();
@@ -554,7 +554,7 @@ fn seed_ba_uses_fixed_unit_baseline_before_p3p_growth() {
         &SeedBaOrderRegistrar {
             ba_calls: &backend.calls,
         },
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap();
@@ -617,7 +617,7 @@ fn rejected_seed_ba_geometry_rolls_back_seed_state() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&BehindCameraSeedBa),
     )
     .unwrap_err();
@@ -644,7 +644,7 @@ fn seed_ba_reprojection_regression_rolls_back_seed_state() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&RmseRegressingSeedBa),
     )
     .unwrap_err();
@@ -673,7 +673,7 @@ fn rejected_final_ba_retains_pre_final_reconstruction_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -687,7 +687,7 @@ fn rejected_final_ba_retains_pre_final_reconstruction_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap();
@@ -748,7 +748,7 @@ fn numerical_final_ba_failure_rolls_back_without_aborting_reconstruction() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect("a numerical final-BA failure retains the growth reconstruction");
@@ -778,7 +778,7 @@ fn invalid_configuration_final_ba_failure_is_propagated() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect_err("an invalid final-BA configuration must abort reconstruction");
@@ -810,7 +810,7 @@ fn invalid_configuration_periodic_ba_failure_is_propagated() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect_err("an invalid BA configuration must not be hidden as a rejected proposal");
@@ -840,7 +840,7 @@ fn final_refinement_rollback_event_exposes_the_restored_workspace() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -876,7 +876,7 @@ fn final_refinement_rollback_event_exposes_the_restored_workspace() {
         &mut workspace,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
         Some(&mut sink),
     )
@@ -925,7 +925,7 @@ fn incremental_driver_reconstructs_three_camera_scene() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -1001,7 +1001,7 @@ impl Triangulator for FailMultiViewTriangulation {
                 "injected track-update failure".to_owned(),
             ));
         }
-        DltTriangulator::default().triangulate(observations)
+        TrackTriangulatorAdapter::all_observations().triangulate(observations)
     }
 }
 
@@ -1052,7 +1052,7 @@ impl Triangulator for NoStructureFromViewsZeroAndOne {
                 TriangulationRejectReason::RejectedByImplementation,
             ));
         }
-        DltTriangulator::default().triangulate(observations)
+        TrackTriangulatorAdapter::all_observations().triangulate(observations)
     }
 }
 
@@ -1178,7 +1178,7 @@ fn retriangulation_extends_seed_landmarks_to_third_view() {
             &InjectMatcher,
             &InjectVerifier,
             &GenRansacP3pRegistrar::default(),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             None,
         )
         .unwrap();
@@ -1229,7 +1229,7 @@ fn adaptive_growth_ba_reaches_the_backend_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&ba),
     )
     .unwrap();
@@ -1274,7 +1274,7 @@ fn failed_candidate_is_retried_only_after_the_growth_frontier_is_exhausted() {
         &InjectMatcher,
         &InjectVerifier,
         &registrar,
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -1312,7 +1312,7 @@ fn failed_frontier_without_retained_growth_is_not_retried() {
         &InjectMatcher,
         &InjectVerifier,
         &registrar,
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();

@@ -7,13 +7,12 @@ use openmvg_core::camera::Camera;
 
 use crate::model::{Landmarks, PoseRecord, ReconstructionComponent};
 use crate::pipelines::incremental::RegistrationFailure;
-use crate::workspace::reports::WorkspaceReports;
 use crate::workspace::store::SparseStore;
 
-/// Rollback state for mutations to reconstruction geometry and its derived reports.
+/// Rollback state for mutations to reconstruction geometry.
 ///
 /// This snapshot covers poses, landmarks, components, registration failures,
-/// camera models, and workspace reports. It does not capture front-end features, matches,
+/// and camera models. It does not capture front-end features, matches,
 /// geometric models, tracks, rotation estimates, or camera-center estimates.
 #[derive(Debug)]
 pub(crate) struct GeometryRollback {
@@ -22,7 +21,6 @@ pub(crate) struct GeometryRollback {
     components: Vec<ReconstructionComponent>,
     registration_failures: Vec<RegistrationFailure>,
     camera_models: Vec<Camera>,
-    reports: WorkspaceReports,
 }
 
 impl GeometryRollback {
@@ -33,7 +31,6 @@ impl GeometryRollback {
             components: workspace.components().to_vec(),
             registration_failures: workspace.registration_failures().to_vec(),
             camera_models: workspace.camera_models().to_vec(),
-            reports: workspace.reports.clone(),
         }
     }
 
@@ -42,7 +39,6 @@ impl GeometryRollback {
         workspace.landmarks = self.landmarks;
         workspace.components = self.components;
         workspace.registration_failures = self.registration_failures;
-        workspace.reports = self.reports;
         workspace.restore_camera_models(self.camera_models);
     }
 }

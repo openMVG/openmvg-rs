@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pair-proposal and matching contracts: [`PairProposer`], [`PairMatcher`], and the
-//! [`PreparedPairMatcher`] state built once per matching stage.
+//! Matching contracts: [`PairMatcher`] and the [`PreparedPairMatcher`] state built once per
+//! matching stage.
 
 use openmvg_core::RunSeed;
 
@@ -87,12 +87,6 @@ impl std::fmt::Debug for PairMatcherPreparation<'_> {
             .field("root_seed", &self.root_seed)
             .finish_non_exhaustive()
     }
-}
-
-/// Propose a sparse image-pair graph from already extracted features.
-pub trait PairProposer: Send + Sync {
-    /// Candidate pairs to match; the pipeline deduplicates them into the pair graph.
-    fn propose_pairs(&self, features: FeaturesView<'_>) -> Result<Vec<ViewPair>>;
 }
 
 /// Matcher state prepared once for all selected pairs in one matching stage.

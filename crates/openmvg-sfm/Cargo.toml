@@ -32,7 +32,7 @@ image = { workspace = true, optional = true }
 kamadak-exif = { workspace = true, optional = true }
 indicatif = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
@@ -40,7 +40,7 @@ thiserror = { workspace = true }
 [features]
 default = ["parallel"]
 observer = []
-unstable-internals = ["observer"]
+unstable-internals = ["observer", "dep:serde_json"]
 unstable-test-support = ["unstable-internals"]
 parallel = [
     "dep:rayon",
@@ -51,11 +51,13 @@ parallel = [
 image-io = [
     "dep:image",
     "dep:kamadak-exif",
+    "dep:serde_json",
 ]
 # Terminal progress bars (`progress::ConsoleProgress`); native only.
 console-progress = ["dep:indicatif"]
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]

@@ -4,7 +4,7 @@
 //! Reusable operations on an [`SfmWorkspace`], shared by both engines.
 //!
 //! ```text
-//! Front end:     features → pairs → matching → verification → (radial_calibration) → tracks
+//! Front end:     features → matching → verification → (radial_calibration) → tracks
 //!                frontend runs the sequence above
 //! Graph:         view_graph conditioning, probes
 //! Averaging:     averaging (rotations, translations)
@@ -36,11 +36,6 @@ pub mod frontend;
 pub(crate) mod matching;
 #[cfg(feature = "parallel")]
 mod memory;
-#[cfg_attr(
-    not(any(feature = "image-io", feature = "unstable-internals")),
-    allow(dead_code)
-)]
-pub(crate) mod pairs;
 pub mod probes;
 #[cfg_attr(
     not(any(feature = "image-io", feature = "unstable-internals")),

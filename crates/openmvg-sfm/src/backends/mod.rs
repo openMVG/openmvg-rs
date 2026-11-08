@@ -30,9 +30,7 @@ pub use averaging::{
     CameraCenters, RotationAveragingFn, RotationEstimates, TranslationAveragingFn,
 };
 pub use features::{FeatureContext, FeatureExtractor};
-pub use matching::{
-    PairContext, PairMatcher, PairMatcherPreparation, PairProposer, PreparedPairMatcher,
-};
+pub use matching::{PairContext, PairMatcher, PairMatcherPreparation, PreparedPairMatcher};
 pub use registration::{
     PoseRegistrar, PoseRegistrationContext, PoseRegistrationEstimate, PoseRegistrationObservation,
 };

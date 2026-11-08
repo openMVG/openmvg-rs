@@ -251,7 +251,7 @@ impl BundleAdjustmentBackend for GaugeCheckingUnsupportedBackend {
         self.adjust_calls.fetch_add(1, Ordering::SeqCst);
         Ok(BaBackendStatus::NotApplicable(BaNotApplicable::new(
             "UnsupportedBA",
-            BaUnsupportedCapability::Gauge,
+            BaUnsupportedCapability::Other,
             "injected unsupported gauge",
         )))
     }

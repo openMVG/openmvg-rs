@@ -6,7 +6,7 @@
 
 use crate::ops::reconstruction::CameraResidualPolicy;
 use crate::two_view::ResidualUnit;
-use crate::{Result, SfmError, SfmWorkspace, TrackId, ViewPair};
+use crate::{SfmWorkspace, TrackId, ViewPair};
 use openmvg_core::camera::CameraModel;
 
 /// Fraction of samples at or below a threshold — the error CDF evaluated there.
@@ -265,115 +265,6 @@ pub struct QualityReport {
 }
 
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-impl QualityReport {
-    /// Validate count domains and normalized coverage values.
-    pub fn validate(&self) -> Result<()> {
-        validate_count(self.featured_view_count, self.view_count, "featured images")?;
-        validate_count(
-            self.registered_view_count,
-            self.view_count,
-            "registered images",
-        )?;
-        validate_count(self.matched_pair_count, self.pair_count, "matched pairs")?;
-        if self.matching_data_released
-            && (self.featured_view_count != 0 || self.matched_pair_count != 0)
-        {
-            return Err(SfmError::InvalidInput(
-                "quality report marks matching data released but retained counts are non-zero"
-                    .to_owned(),
-            ));
-        }
-        validate_count(self.active_pair_count, self.pair_count, "active pairs")?;
-        validate_count(self.verified_pair_count, self.pair_count, "verified pairs")?;
-        validate_count(self.landmark_count, self.track_count, "landmarks")?;
-        validate_fraction(
-            self.registered_fraction,
-            fraction(self.registered_view_count, self.view_count),
-            "registered image fraction",
-        )?;
-        validate_fraction(
-            self.active_pair_coverage,
-            fraction(self.active_pair_count, self.pair_count),
-            "active pair coverage",
-        )?;
-        validate_fraction(
-            self.verified_pair_coverage,
-            fraction(self.verified_pair_count, self.pair_count),
-            "verified pair coverage",
-        )?;
-        validate_stats(
-            &self.inlier_ratio_stats,
-            self.verified_pair_count,
-            "inlier ratios",
-            Some(1.0),
-        )?;
-        validate_stats(
-            &self.track_length_stats,
-            self.track_count,
-            "track lengths",
-            None,
-        )?;
-        validate_stats(
-            &self.landmark_reprojection_error_stats,
-            self.landmark_count,
-            "landmark reprojection errors",
-            None,
-        )?;
-        self.observation_reprojection_error_stats.validate()?;
-        validate_count(
-            self.bearing_quality.invalid_landmark_count,
-            self.landmark_count,
-            "invalid bearing-quality landmarks",
-        )?;
-        let valid_bearing_landmarks = self
-            .landmark_count
-            .saturating_sub(self.bearing_quality.invalid_landmark_count);
-        validate_stats(
-            &self.bearing_quality.mean_error_stats_rad,
-            valid_bearing_landmarks,
-            "mean bearing errors",
-            Some(std::f64::consts::PI),
-        )?;
-        validate_stats(
-            &self.bearing_quality.max_error_stats_rad,
-            valid_bearing_landmarks,
-            "maximum bearing errors",
-            Some(std::f64::consts::PI),
-        )?;
-        for &(pair, score) in &self.top_offending_pairs {
-            if pair.first() == pair.second()
-                || pair.first().index() >= self.view_count
-                || pair.second().index() >= self.view_count
-                || !score.is_finite()
-                || !(0.0..=1.0).contains(&score)
-            {
-                return Err(SfmError::InvalidInput(
-                    "quality report contains an invalid offending-pair score".to_owned(),
-                ));
-            }
-        }
-        for &(track, score) in &self.top_offending_tracks {
-            if track.index() >= self.track_count || !score.is_finite() || score < 0.0 {
-                return Err(SfmError::InvalidInput(
-                    "quality report contains an invalid offending-track score".to_owned(),
-                ));
-            }
-        }
-        for &(track, score) in &self.bearing_quality.top_offending_tracks {
-            if track.index() >= self.track_count
-                || !score.is_finite()
-                || !(0.0..=std::f64::consts::PI).contains(&score)
-            {
-                return Err(SfmError::InvalidInput(
-                    "quality report contains an invalid offending-bearing score".to_owned(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 fn bearing_quality_report(workspace: &SfmWorkspace) -> BearingQualityReport {
     let mut mean_errors = Vec::with_capacity(workspace.landmarks().active_count());
     let mut max_errors = Vec::with_capacity(workspace.landmarks().active_count());
@@ -441,45 +332,6 @@ fn bearing_quality_report(workspace: &SfmWorkspace) -> BearingQualityReport {
         invalid_landmark_count,
         top_offending_tracks: top_offenders,
     }
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-fn validate_count(observed: usize, domain: usize, label: &str) -> Result<()> {
-    if observed > domain {
-        return Err(SfmError::InvalidInput(format!(
-            "quality report has {observed} {label} in a domain of {domain}"
-        )));
-    }
-    Ok(())
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-fn validate_fraction(observed: f64, expected: f64, label: &str) -> Result<()> {
-    if !observed.is_finite()
-        || !(0.0..=1.0).contains(&observed)
-        || (observed - expected).abs() > 1e-12
-    {
-        return Err(SfmError::InvalidInput(format!(
-            "quality report has inconsistent {label}: {observed}, expected {expected}"
-        )));
-    }
-    Ok(())
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-fn validate_stats(
-    stats: &ErrorStats,
-    expected_count: usize,
-    label: &str,
-    upper_bound: Option<f64>,
-) -> Result<()> {
-    stats.validate()?;
-    if stats.count != expected_count || upper_bound.is_some_and(|bound| stats.max > bound) {
-        return Err(SfmError::InvalidInput(format!(
-            "quality report contains invalid {label} statistics"
-        )));
-    }
-    Ok(())
 }
 
 /// Reprojection error of every observation that supports an active landmark, in pixel-equivalent
@@ -716,7 +568,6 @@ mod quality_tests {
         let landmarks = &report.landmark_reprojection_error_stats;
         assert_eq!(landmarks.count, 1);
         assert!((landmarks.rmse - 1.0).abs() < 1e-12);
-        report.validate().unwrap();
     }
 
     #[test]
@@ -793,14 +644,5 @@ mod quality_tests {
 
         assert!(report.top_offending_tracks.is_empty());
         assert_eq!(report.track_length_stats.count, 0);
-    }
-
-    #[test]
-    fn quality_validation_rejects_counts_outside_their_domain() {
-        let workspace = SfmWorkspace::builder().build().unwrap();
-        let mut report = quality_report(&workspace);
-        report.registered_view_count = 1;
-
-        assert!(report.validate().is_err());
     }
 }

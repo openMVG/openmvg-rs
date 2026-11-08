@@ -752,7 +752,7 @@ mod tests {
 
     use nalgebra::{Point3, Rotation3};
 
-    use crate::adapters::triangulation::DltTriangulator;
+    use crate::adapters::triangulation::TrackTriangulatorAdapter;
     use crate::model::{ImageMeta, PoseRecord};
     use crate::{
         Camera, ComponentId, FeatureId, FeatureSet, IntrinsicId, Track, TrackObservation, TrackSet,
@@ -845,7 +845,7 @@ mod tests {
     fn clean_geometry_has_small_heldout_residuals() {
         let report = validate_track_scale_consistency(
             &workspace(2.0),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             test_config(),
         )
         .unwrap();
@@ -903,7 +903,7 @@ mod tests {
     fn independent_camera_scale_error_is_localized() {
         let report = validate_track_scale_consistency(
             &workspace(4.0),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             test_config(),
         )
         .unwrap();

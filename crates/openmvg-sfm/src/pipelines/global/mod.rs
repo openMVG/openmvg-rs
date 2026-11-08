@@ -91,13 +91,12 @@
 //!
 //! No admitted core is not an error: the run returns the prepared workspace and a
 //! [`GlobalCompletionReport::NoReconstruction`] whose reason is one of
-//! `RotationConsensusRejected`, `NoCandidateAdmitted`, `ResourceCapacity`,
-//! `FixedRotationPreflight` or `IndependentTrackValidation`. Per-attempt failures (a stage error
+//! `RotationConsensusRejected`, `NoCandidateAdmitted`, `ResourceCapacity` or
+//! `IndependentTrackValidation`. Per-attempt failures (a stage error
 //! on the attempt's data, a deferred BA preflight, a rejected admission) are recorded in the
 //! report and the cascade moves on; a stage error on the data is invalid input, a missing
 //! prerequisite such as multi-view tracks, or a bundle adjustment failure the finish could roll
-//! back. A resource-capacity failure, or a BA preflight that is not applicable or exceeds the
-//! workspace limit, ends the cascade. The run returns an error for
+//! back. A resource-capacity failure ends the cascade. The run returns an error for
 //! missing tracks or verified models, an invalid configuration, a workspace that already has poses
 //! or landmarks, two views that share one `PoseId`, a cancellation, and any other stage error,
 //! such as an internal backend failure, which no later attempt can correct. Views outside the

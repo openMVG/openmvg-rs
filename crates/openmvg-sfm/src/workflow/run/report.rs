@@ -94,8 +94,7 @@ impl GlobalEmptyReason {
             GlobalNoReconstructionReason::IndependentTrackValidation { .. } => {
                 Self::TrackValidationFailed
             }
-            GlobalNoReconstructionReason::ResourceCapacity { .. }
-            | GlobalNoReconstructionReason::FixedRotationPreflight { .. } => Self::ResourceLimit,
+            GlobalNoReconstructionReason::ResourceCapacity { .. } => Self::ResourceLimit,
         }
     }
 }

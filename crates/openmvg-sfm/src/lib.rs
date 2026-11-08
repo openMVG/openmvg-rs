@@ -341,9 +341,7 @@ pub mod unstable {
     pub use crate::workspace::pair_graph::{Neighbor, PairGraph};
     pub use crate::workspace::selector::{PairSelector, ViewSelector};
     pub use crate::workspace::store::SparseStore;
-    pub use crate::workspace::views::{
-        FeaturesView, LandmarkSet, MatchesView, PairModelsView, PoseSet,
-    };
+    pub use crate::workspace::views::{FeaturesView, MatchesView, PairModelsView};
     // Descriptors enter only through the unstable workspace and backend APIs.
     pub use openmvg_features::model::{DescriptorSet, ExtractedFeatures};
 
@@ -404,9 +402,9 @@ pub mod unstable {
         };
         pub use crate::backends::{
             CameraCenters, FeatureContext, FeatureExtractor, GeometricVerifier, PairContext,
-            PairMatcher, PairMatcherPreparation, PairProposer, PoseRegistrar,
-            PoseRegistrationContext, PoseRegistrationEstimate, PoseRegistrationObservation,
-            PosedPixelObservation, PreparedPairMatcher, RotationEstimates, TriangulatedLandmark,
+            PairMatcher, PairMatcherPreparation, PoseRegistrar, PoseRegistrationContext,
+            PoseRegistrationEstimate, PoseRegistrationObservation, PosedPixelObservation,
+            PreparedPairMatcher, RotationEstimates, TriangulatedLandmark,
             TriangulationRejectReason, TriangulationVerdict, Triangulator, VerificationContext,
         };
         pub use crate::ops::reconstruction::bundle::bundle_adjustment_report;
@@ -424,21 +422,18 @@ pub mod unstable {
         pub use crate::evaluation::*;
     }
 
-    /// Workspace-level quality, stage, and manifest reports, produced only by the
+    /// Workspace-level quality and manifest reports, produced only by the
     /// unstable [`SfmWorkspace`] API.
     pub mod reports {
         pub use crate::workspace::quality::{
             BearingQualityReport, ErrorStats, QualityReport, ThresholdRate,
         };
-        pub use crate::workspace::reports::{
-            RejectionSummary, RunManifest, StageReport, WorkspaceReports,
-        };
+        pub use crate::workspace::reports::RunManifest;
     }
 
     /// Core SfM data-transfer and reconstruction types.
     pub mod types {
         pub use crate::model::observation_support::ObservationSupport;
-        pub use crate::ops::pairs::PairProposalReport;
         pub use crate::ops::tracks::TrackBuildReport;
         pub use crate::two_view::*;
     }

@@ -4,7 +4,7 @@
 //! Synthetic fixtures and ground-truth-initialized validation runners for tests and benchmarks.
 //!
 //! The `unstable-test-support` feature exposes this module for OpenMVG's in-tree validation: the
-//! synthetic scene builders, the [`oracle`] fixture and runners (and data types such as
+//! synthetic [`oracle`] fixture and runners (and data types such as
 //! [`oracle::OracleObservation`]), the stable hashing and seed
 //! derivation in [`determinism`], and the bundle-adjustment, registration, and engine-backend
 //! fault-injection [`seams`]. None of it is covered by semver; any item may change or disappear
@@ -136,10 +136,7 @@ pub fn apply_workspace_fixture_state(
 mod synthetic;
 
 #[cfg(feature = "unstable-test-support")]
-pub use synthetic::{
-    CameraArrangement, SceneType, SyntheticScene, SyntheticSceneBuilder, SyntheticSceneConfig,
-    SyntheticSceneGenerator,
-};
+use synthetic::{SyntheticSceneBuilder, SyntheticSceneConfig};
 
 /// Build a checked BA proposal for orchestration contract tests.
 #[allow(clippy::too_many_arguments)]

@@ -602,7 +602,6 @@ mod post_fixed_rotation_cleanup_tests {
             let poses_before = workspace.pose_store().clone();
             let landmarks_before = workspace.landmarks().clone();
             let components_before = workspace.components().to_vec();
-            let reports_before = workspace.reports().clone();
             let backend = ExactCleanupBackend::failing(failure);
 
             let pair_parallax = PairParallax::measure(&workspace);
@@ -630,10 +629,6 @@ mod post_fixed_rotation_cleanup_tests {
             assert_eq!(workspace.pose_store(), &poses_before);
             assert_eq!(workspace.landmarks(), &landmarks_before);
             assert_eq!(workspace.components(), components_before);
-            assert_eq!(
-                serde_json::to_value(workspace.reports()).unwrap(),
-                serde_json::to_value(&reports_before).unwrap()
-            );
             assert_eq!(translation.ba.backend_name, "ExactCleanupBackend");
         }
     }
@@ -676,10 +671,6 @@ mod post_fixed_rotation_cleanup_tests {
         assert_eq!(transactional.pose_store(), candidate_owned.pose_store());
         assert_eq!(transactional.landmarks(), candidate_owned.landmarks());
         assert_eq!(transactional.components(), candidate_owned.components());
-        assert_eq!(
-            serde_json::to_value(transactional.reports()).unwrap(),
-            serde_json::to_value(candidate_owned.reports()).unwrap()
-        );
     }
 
     #[test]

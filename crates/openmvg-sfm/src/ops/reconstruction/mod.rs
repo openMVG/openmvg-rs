@@ -239,7 +239,9 @@ pub(crate) use cleanup::{
     refresh_primary_component, remove_poses, remove_underdetermined_poses,
     remove_unsupported_poses, retain_posed_landmark_support, retain_primary_bundle_component,
 };
-pub(crate) use residual::{CameraResidualPolicy, camera_bearing_error_rad, camera_pixel_residual};
+#[cfg(test)]
+use residual::camera_pixel_residual;
+pub(crate) use residual::{CameraResidualPolicy, camera_bearing_error_rad};
 pub use track_growth::RetriangulationReport;
 pub(crate) use track_growth::retriangulate_incremental;
 pub(crate) use track_growth::{

@@ -22,8 +22,8 @@ use crate::TrackSet;
 use crate::ba::backend::BundleAdjustmentBackend;
 use crate::ba::config::BundleAdjustConfig;
 use crate::backends::{
-    CameraCenters, FeatureExtractor, GeometricVerifier, PairMatcher, PairProposer,
-    RotationEstimates, Triangulator,
+    CameraCenters, FeatureExtractor, GeometricVerifier, PairMatcher, RotationEstimates,
+    Triangulator,
 };
 use crate::config::GaugeScalePolicy;
 use crate::model::{Landmarks, PoseRecord, ReconstructionComponent, ViewRecord};
@@ -32,10 +32,9 @@ use crate::progress::SfmProgressSink;
 use crate::two_view::{GeometricModel, PairMatches};
 use crate::workspace::builder::SfmWorkspaceBuilder;
 use crate::workspace::pair_graph::PairGraph;
-use crate::workspace::reports::WorkspaceReports;
 use crate::workspace::selector::{PairSelector, ViewSelector};
 use crate::workspace::store::SparseStore;
-use crate::workspace::views::{FeaturesView, LandmarkSet, MatchesView, PairModelsView, PoseSet};
+use crate::workspace::views::{FeaturesView, MatchesView, PairModelsView};
 use crate::{FeatureId, FeatureSet, IntrinsicId, PoseId, Result, ViewId, ops};
 use openmvg_core::RunSeed;
 use openmvg_core::camera::Camera;
@@ -87,7 +86,6 @@ pub struct SfmWorkspace {
     pub(crate) landmarks: Landmarks,
     pub(crate) components: Vec<ReconstructionComponent>,
     pub(crate) registration_failures: Vec<RegistrationFailure>,
-    pub(crate) reports: WorkspaceReports,
 }
 
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
@@ -127,7 +125,6 @@ impl SfmWorkspace {
             landmarks: Landmarks::default(),
             components: Vec::new(),
             registration_failures: Vec::new(),
-            reports: WorkspaceReports::default(),
             views,
             intrinsic_priors: vec![crate::model::IntrinsicPrior::default(); camera_models.len()],
             camera_models,
@@ -399,11 +396,6 @@ impl SfmWorkspace {
         })
     }
 
-    /// Read-only pose table keyed by [`PoseId`].
-    pub fn poses(&self) -> PoseSet<'_> {
-        PoseSet::new(&self.poses)
-    }
-
     /// Multi-view feature tracks; empty until [`Self::build_tracks`] runs or the builder imports
     /// tracks.
     pub fn tracks(&self) -> &TrackSet {
@@ -415,11 +407,6 @@ impl SfmWorkspace {
         &self.landmarks
     }
 
-    /// Read-only, landmark-ID-keyed access to the landmarks.
-    pub fn landmarks_view(&self) -> LandmarkSet<'_> {
-        LandmarkSet::new(&self.landmarks)
-    }
-
     /// Connected, separately gauged parts of the current reconstruction.
     pub fn components(&self) -> &[ReconstructionComponent] {
         &self.components
@@ -428,11 +415,6 @@ impl SfmWorkspace {
     /// Registration attempts that did not produce a pose, in recording order.
     pub fn registration_failures(&self) -> &[RegistrationFailure] {
         &self.registration_failures
-    }
-
-    /// Stage and quality reports recorded in this workspace.
-    pub fn reports(&self) -> &WorkspaceReports {
-        &self.reports
     }
 
     pub(crate) fn record_registration_failure(&mut self, failure: RegistrationFailure) {
@@ -531,24 +513,6 @@ impl SfmWorkspace {
         Ok(self)
     }
 
-    /// Install the pairs returned by `proposer` as the pair graph; see
-    /// [`Self::propose_pairs_report`].
-    pub fn propose_pairs(&mut self, proposer: &dyn PairProposer) -> Result<&mut Self> {
-        let _ = ops::pairs::propose_pairs(self, proposer)?;
-        Ok(self)
-    }
-
-    /// Install the pairs returned by `proposer` as the pair graph and report the proposal.
-    ///
-    /// Requires features for every view and an empty pair graph with no pair-dependent or
-    /// reconstruction state; fails if the proposer returns no usable pair.
-    pub fn propose_pairs_report(
-        &mut self,
-        proposer: &dyn PairProposer,
-    ) -> Result<crate::ops::pairs::PairProposalReport> {
-        ops::pairs::propose_pairs(self, proposer)
-    }
-
     /// Match features for the selected pairs with `matcher` and store the putative matches.
     pub fn match_pairs(
         &mut self,
@@ -571,6 +535,7 @@ impl SfmWorkspace {
         Ok(self)
     }
 
+    #[cfg_attr(not(feature = "image-io"), allow(dead_code))]
     pub(crate) fn ensure_pair_graph_uninitialized(&self) -> Result<()> {
         let downstream_state_exists = !self.pair_graph.is_empty()
             || self.matches.populated_count() != 0
@@ -594,6 +559,7 @@ impl SfmWorkspace {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "image-io"), allow(dead_code))]
     pub(crate) fn install_pair_graph_before_matching(&mut self, graph: PairGraph) -> Result<()> {
         self.ensure_pair_graph_uninitialized()?;
         if graph.view_count() != self.views.len() {
