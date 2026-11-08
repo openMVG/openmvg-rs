@@ -14,11 +14,12 @@
 //! ┌────────────────────────────────────────────────────────────────────────────┐
 //! │ Step 1: Initial pair                                                       │
 //! └────────────────────────────────────────────────────────────────────────────┘
-//! select_initial_pair_for_incremental scores every verified pair (parallax band,
-//! rotation-cycle closure, component size, frontier, support) and takes the best.
+//! initial_pair_candidates_for_incremental scores every verified pair (parallax band,
+//! rotation-cycle closure, component size, frontier, support) and ranks them.
 //! bootstrap_pair_seed: view A = identity, view B = relative pose at unit baseline;
 //! triangulate_incremental (2 observations, no reprojection cull);
 //! refine_two_view_seed (BA, view A fixed); calibrate_guessed_seed_focals.
+//! A failed pair is rolled back and the next one with an untried view is bootstrapped.
 //!   │
 //!   ▼
 //! ┌────────────────────────────────────────────────────────────────────────────┐
@@ -91,8 +92,10 @@
 //! `FrontierExhausted`, `AllCandidatesRejected` or `MaxIterations`, and the report lists each
 //! view left unregistered in [`UnregisteredViewDiagnostic`]. The run returns an error for missing
 //! tracks or verified models, an invalid configuration,
-//! [`SfmError::NoInitialPairCandidate`](crate::SfmError::NoInitialPairCandidate), an initial pair
-//! with no triangulatable track, or two views that share one `PoseId`. Any error restores the
+//! [`SfmError::NoInitialPairCandidate`](crate::SfmError::NoInitialPairCandidate), the best
+//! initial pair's error when no candidate seeds the run (each candidate tried brings a view that
+//! no failed attempt used, so at most `views - 1` attempts), or two views that share one
+//! `PoseId`. Any error restores the
 //! workspace to its state at entry. A periodic or final BA step whose result regresses the
 //! reconstruction (fewer than half the landmarks, a higher bearing RMSE, more invalid
 //! observations, or more pose-edge violations) or fails recoverably is rolled back, and the run
@@ -131,7 +134,8 @@ pub(crate) use driver::incremental_sfm_pretracked_with_events;
 pub use driver::incremental_sfm_with;
 #[cfg(feature = "unstable-internals")]
 pub use initial_pair::{
-    InitialPairHypothesis, InitialPairReasonCode, InitialPairScoreBreakdown, select_initial_pair,
+    InitialPairHypothesis, InitialPairReasonCode, InitialPairScoreBreakdown, RejectedInitialPair,
+    select_initial_pair,
 };
 pub use next_view::GrowthConfig;
 #[cfg(feature = "unstable-internals")]

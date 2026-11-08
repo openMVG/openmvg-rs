@@ -51,6 +51,13 @@ solves again instead of rejecting its full bundle adjustment.
 - The native adjuster solves pixel residuals through fixed fisheye and spherical cameras, where
   it returned `SolveError::Unsupported` and asked for angular residuals.
 
+#### `openmvg-sfm`
+
+- An Incremental run whose best-ranked initial pair fails tries the next pairs of the ranking,
+  each with a view that no failed attempt used, where it failed with that pair's error; it still
+  returns that error when no pair seeds it. `IncrementalInitializationReport::rejected_seeds`
+  lists the pairs that failed before `seed`, with their errors.
+
 ### Changed
 
 #### `openmvg-core`
@@ -266,6 +273,15 @@ solves again instead of rejecting its full bundle adjustment.
   with `SparseBundleAdjustmentError::IterativeSchurToleranceInvalid` whatever solver it selects.
 - With `unstable-internals`, the final cost and RMSE of a sparse solve with point deactivation
   cover the observations of the points still active, where the RMSE divided by every observation.
+
+#### `openmvg-sfm`
+
+- Incremental registration of a view with lens distortion drops an observation whose pixel has
+  no bearing, such as a corner past the fold of a strong barrel distortion, and counts it as an
+  outlier, where the whole run failed with `InvalidInput`.
+- An Incremental registration that estimated a focal length and was then rejected for lack of
+  support restores the camera's previous focal length, where the rejected estimate stayed in the
+  camera model.
 
 ## [0.1.0] - 2026-10-24
 

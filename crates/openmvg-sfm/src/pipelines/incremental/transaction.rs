@@ -5,7 +5,7 @@
 
 use crate::model::{Landmark, PoseRecord, ReconstructionComponent};
 use crate::workspace::store::SparseStore;
-use crate::{LandmarkId, Result, SfmError, ViewId};
+use crate::{IntrinsicId, LandmarkId, Result, SfmError, ViewId};
 use nalgebra::Point3;
 use openmvg_core::camera::Camera;
 
@@ -115,13 +115,16 @@ impl BundleAdjustmentRollback {
 
 /// Rollback state for one camera registration and its scoped track update.
 ///
-/// Registration changes only the proposed pose slot, failure-log entries, landmarks whose
+/// Registration changes only the proposed pose slot, the camera model of the image's intrinsic
+/// group (a registrar may estimate its focal length), failure-log entries, landmarks whose
 /// immutable tracks observe that image, and a dense suffix of newly triangulated landmarks. Capturing that
 /// explicit mutation domain avoids cloning the complete reconstruction for every registered view.
 #[derive(Debug)]
 pub(crate) struct GrowthCommitTransaction {
     pose_id: crate::PoseId,
     pose: Option<PoseRecord>,
+    intrinsic_id: IntrinsicId,
+    camera: Camera,
     landmarks: Vec<Landmark>,
     landmark_len: usize,
     registration_failure_len: usize,
@@ -139,6 +142,20 @@ impl GrowthCommitTransaction {
             index: image.index(),
         })?;
         let pose = workspace.pose_by_id(pose_id).cloned();
+        let intrinsic_id = workspace
+            .view(image)
+            .ok_or(SfmError::InvalidId {
+                kind: ViewId::kind(),
+                index: image.index(),
+            })?
+            .intrinsic_id;
+        let camera = workspace
+            .camera_model(intrinsic_id)
+            .ok_or(SfmError::InvalidId {
+                kind: IntrinsicId::kind(),
+                index: intrinsic_id.index(),
+            })?
+            .clone();
 
         let landmarks = workspace
             .tracks()
@@ -161,6 +178,8 @@ impl GrowthCommitTransaction {
         Ok(Self {
             pose_id,
             pose,
+            intrinsic_id,
+            camera,
             landmarks,
             landmark_len: workspace.landmarks().len(),
             registration_failure_len: workspace.registration_failures().len(),
@@ -186,6 +205,7 @@ impl GrowthCommitTransaction {
                 workspace.poses.clear(self.pose_id.index())?;
             }
         }
+        workspace.replace_camera_model(self.intrinsic_id, self.camera)?;
         workspace
             .registration_failures
             .truncate(self.registration_failure_len);
@@ -379,6 +399,51 @@ mod tests {
         transaction.rollback(&mut workspace).unwrap();
 
         assert_eq!(workspace.pose_store().get(1), Some(&original_pose));
+    }
+
+    #[test]
+    fn growth_rollback_restores_the_focal_a_rejected_registration_wrote() {
+        let camera = Camera::try_pinhole(100.0, 100.0, 32.0, 24.0).unwrap();
+        let mut workspace = SfmWorkspace::builder()
+            .image_meta(vec![
+                ImageMeta::external_id("image-0", 64, 48),
+                ImageMeta::external_id("image-1", 64, 48),
+            ])
+            .camera_models(vec![camera.clone()])
+            .shared_intrinsic(IntrinsicId::new(0))
+            .build()
+            .unwrap();
+        workspace
+            .set_pose(PoseRecord {
+                id: crate::PoseId::new(0),
+                pose: WorldToCameraPose::identity(),
+                component: Some(ComponentId::new(0)),
+            })
+            .unwrap();
+        crate::ops::reconstruction::refresh_primary_component(&mut workspace);
+        let view = crate::ViewId::new(1);
+        let transaction = GrowthCommitTransaction::capture(&workspace, view).unwrap();
+        crate::pipelines::incremental::registration::commit_registration_outcome(
+            &mut workspace,
+            crate::pipelines::incremental::registration::RegistrationVerdict::Registered(
+                crate::pipelines::incremental::registration::RegistrationReport {
+                    view,
+                    method: "test".to_owned(),
+                    attempted_observations: 4,
+                    inliers: 4,
+                    focal_px: Some(140.0),
+                    residual_median: openmvg_core::AngularResidual::try_new(0.0).unwrap(),
+                    pose: WorldToCameraPose::identity(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_ne!(workspace.camera_models(), std::slice::from_ref(&camera));
+
+        transaction.rollback(&mut workspace).unwrap();
+
+        assert_eq!(workspace.camera_models(), [camera]);
+        assert!(!workspace.has_pose(view));
     }
 
     #[test]

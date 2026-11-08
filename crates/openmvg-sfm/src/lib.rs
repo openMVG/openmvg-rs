@@ -377,8 +377,8 @@ pub mod unstable {
             IncrementalInitializationReport, IncrementalSfmReport, IncrementalTermination,
             InitialPairHypothesis, InitialPairReasonCode, InitialPairScoreBreakdown,
             PostRegistrationSupportDiagnostic, RegistrationCandidate, RegistrationConfig,
-            RegistrationFailure, RegistrationReport, RegistrationVerdict, register_view,
-            registration_candidates, select_initial_pair,
+            RegistrationFailure, RegistrationReport, RegistrationVerdict, RejectedInitialPair,
+            register_view, registration_candidates, select_initial_pair,
         };
     }
 

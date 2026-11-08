@@ -1034,6 +1034,115 @@ fn single_view_track_update_failure_rolls_back_the_reconstruction() {
     workspace.validate().unwrap();
 }
 
+/// Triangulates nothing from views 0 and 1 alone, so an initial pair (0, 1) has no structure.
+struct NoStructureFromViewsZeroAndOne;
+
+impl Triangulator for NoStructureFromViewsZeroAndOne {
+    fn triangulate(
+        &self,
+        observations: &[PosedPixelObservation<'_>],
+    ) -> Result<TriangulationVerdict> {
+        let mut views = observations
+            .iter()
+            .map(|observation| observation.view.index())
+            .collect::<Vec<_>>();
+        views.sort_unstable();
+        if views == [0, 1] {
+            return Ok(TriangulationVerdict::Rejected(
+                TriangulationRejectReason::RejectedByImplementation,
+            ));
+        }
+        DltTriangulator::default().triangulate(observations)
+    }
+}
+
+#[test]
+fn a_failed_best_initial_pair_falls_back_to_the_next_candidate() {
+    let mut workspace = three_camera_workspace();
+    let config = openmvg_sfm::testing::minimal_incremental_config()
+        .with_initial_pair(InitialPairPolicy::BestPair(
+            InitialPairConfig::default().with_min_inliers(8),
+        ))
+        .with_min_registration_support(4)
+        .with_registration_min_inliers(4)
+        .with_triangulation_min_observations(2);
+    prepare_frontend(
+        &mut workspace,
+        &InjectExtractor,
+        &InjectMatcher,
+        &InjectVerifier,
+    )
+    .unwrap();
+    let best = select_initial_pair(&workspace, config.initial_pair()).unwrap();
+    assert_eq!(best.views, [ViewId::new(0), ViewId::new(1)]);
+
+    let report = incremental_sfm_with(
+        &mut workspace,
+        &config,
+        &GenRansacP3pRegistrar::default(),
+        &NoStructureFromViewsZeroAndOne,
+        None,
+        None,
+    )
+    .expect("the next initial pair seeds the run");
+
+    assert_eq!(
+        report.initialization.seed.views,
+        [ViewId::new(0), ViewId::new(2)]
+    );
+    let [rejected] = report.initialization.rejected_seeds.as_slice() else {
+        panic!("only the best pair failed");
+    };
+    assert_eq!(rejected.views, [ViewId::new(0), ViewId::new(1)]);
+    assert!(rejected.reason.contains("triangulatable"));
+    assert_eq!(report.registered_view_count, 3);
+}
+
+/// Every pair of three views fails: the second attempt brings view 2, and the third pair has no
+/// view that a failed attempt did not use, so it is not tried.
+#[test]
+fn initial_pair_attempts_stop_when_no_candidate_brings_an_untried_view() {
+    struct CountingNoStructure(AtomicUsize);
+    impl Triangulator for CountingNoStructure {
+        fn triangulate(
+            &self,
+            observations: &[PosedPixelObservation<'_>],
+        ) -> Result<TriangulationVerdict> {
+            if observations.len() == 2 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(TriangulationVerdict::Rejected(
+                TriangulationRejectReason::RejectedByImplementation,
+            ))
+        }
+    }
+    let mut workspace = three_camera_workspace();
+    let config = openmvg_sfm::testing::minimal_incremental_config()
+        .with_initial_pair(InitialPairPolicy::BestPair(
+            InitialPairConfig::default().with_min_inliers(8),
+        ))
+        .with_triangulation_min_observations(2);
+    let triangulator = CountingNoStructure(AtomicUsize::new(0));
+
+    let error = incremental_from_frontend(
+        &mut workspace,
+        &config,
+        &InjectExtractor,
+        &InjectMatcher,
+        &InjectVerifier,
+        &GenRansacP3pRegistrar::default(),
+        &triangulator,
+        None,
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("triangulatable"));
+    // Two attempts of eight shared tracks each.
+    assert_eq!(triangulator.0.load(Ordering::SeqCst), 16);
+    assert_eq!(workspace.pose_store().populated_count(), 0);
+    assert!(workspace.landmarks().is_empty());
+}
+
 #[test]
 fn retriangulation_extends_seed_landmarks_to_third_view() {
     // With re-triangulation on, the seed's two-view landmarks must be re-fit to three
