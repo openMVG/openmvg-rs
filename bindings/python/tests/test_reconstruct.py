@@ -331,10 +331,11 @@ def test_unreadable_input_raises_permission_error(scene: Path) -> None:
     assert caught.value.filename == str(image)
 
 
-def test_one_worker_gives_the_same_reconstruction(rendered: Path, tmp_path: Path) -> None:
+def test_worker_count_does_not_change_the_reconstruction(rendered: Path, tmp_path: Path) -> None:
+    # Explicit counts: the default pool can have a single thread on a small runner.
     reconstruct(rendered, progress=False, max_workers=1).write_colmap(tmp_path / "one")
-    reconstruct(rendered, progress=False).write_colmap(tmp_path / "all")
-    assert colmap_bytes(tmp_path / "one") == colmap_bytes(tmp_path / "all")
+    reconstruct(rendered, progress=False, max_workers=2).write_colmap(tmp_path / "two")
+    assert colmap_bytes(tmp_path / "one") == colmap_bytes(tmp_path / "two")
 
 
 def test_progress_draws_nothing_when_stderr_is_not_a_terminal(

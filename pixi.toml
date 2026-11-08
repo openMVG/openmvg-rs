@@ -10,7 +10,10 @@ run = "cargo run"
 build = "cargo build"
 clean = "cargo clean"
 fmt = "cargo fmt"
-test = "cargo test"
+# The routine CI test profile, which CI runs as is: the supported crates with every feature their
+# integration tests require. `test-basic` is plain `cargo test`, which skips those tests.
+test = "cargo test --locked --features openmvg/full,openmvg-sfm/console-progress,openmvg-sfm/unstable-test-support,openmvg-geometry/unstable-test-support,openmvg-ba/unstable-internals,openmvg-cli/tui"
+test-basic = "cargo test"
 test-global-cleanup-adversarial = "cargo test --locked -p openmvg-sfm --lib post_fixed_rotation_cleanup_tests"
 doc = "cargo doc"
 cargo = "cargo"

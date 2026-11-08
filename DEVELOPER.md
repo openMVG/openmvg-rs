@@ -15,7 +15,8 @@ curl -fsSL https://pixi.sh/install.sh | bash
 |---------|-------------|
 | `pixi run build` | Build the supported crates |
 | `pixi run cargo check --all-targets` | Check supported crate libraries, tests and examples |
-| `pixi run test` | Run the supported crates' default tests |
+| `pixi run test` | Run the supported crates' tests as CI does, integration-test features included |
+| `pixi run test-basic` | Run the supported crates' tests with default features only |
 | `pixi run cargo clippy --all-targets --all-features -- -D warnings` | Lint the supported crates and their opt-in configurations |
 | `pixi run fmt` | Format code with rustfmt |
 | `pixi run doc` | Generate documentation |
