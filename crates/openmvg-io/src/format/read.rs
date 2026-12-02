@@ -403,10 +403,15 @@ fn decode(
         .collect()
 }
 
-/// Open the table file `name` under `root` and apply the §8 checks; return the canonical table,
-/// or every problem found before decoding stopped.
-pub(crate) fn load_table(root: &Path, name: &str, rows: u64) -> Result<Table, Vec<Violation>> {
-    let spec = schema::table_spec(name);
+/// Open the table file `name` under `root` and apply the §8 checks against `spec`, the schema of
+/// the table in the dataset's version; return the canonical table, or every problem found before
+/// decoding stopped.
+pub(crate) fn load_table(
+    root: &Path,
+    name: &str,
+    spec: &'static TableSpec,
+    rows: u64,
+) -> Result<Table, Vec<Violation>> {
     let file_name = format!("{name}.parquet");
     let path = root.join(&file_name);
     // The file type is checked before the file is opened: opening a FIFO blocks until a writer
@@ -558,7 +563,13 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let table = load_table(scratch.path(), TABLE, rows as u64).unwrap();
+        let table = load_table(
+            scratch.path(),
+            TABLE,
+            schema::table_spec(TABLE),
+            rows as u64,
+        )
+        .unwrap();
         for (name, expected) in &columns[..63] {
             assert_eq!(
                 table.values(name).unwrap().array(),
@@ -594,7 +605,12 @@ mod tests {
                     vec![(rows, vec![Chunk::of("x", INT64, Vec::new())])],
                 );
                 crafted::put(scratch.path(), TABLE, &file);
-                let result = load_table(scratch.path(), TABLE, rows as u64);
+                let result = load_table(
+                    scratch.path(),
+                    TABLE,
+                    schema::table_spec(TABLE),
+                    rows as u64,
+                );
                 assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
                 assert!(
                     message(&result).contains("decodes to 0 rows"),
@@ -618,7 +634,12 @@ mod tests {
                     TABLE,
                     &crafted::file(schema, rows, vec![(rows, chunks)]),
                 );
-                let result = load_table(scratch.path(), TABLE, rows as u64);
+                let result = load_table(
+                    scratch.path(),
+                    TABLE,
+                    schema::table_spec(TABLE),
+                    rows as u64,
+                );
                 assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
             },
         );
@@ -656,7 +677,7 @@ mod tests {
                 second.extend(crafted::dictionary_page(i32::MAX, &one));
                 for (pages, dictionary) in [(first, true), (second, false)] {
                     crafted::put(scratch.path(), TABLE, &table(pages, dictionary, 2));
-                    let result = load_table(scratch.path(), TABLE, 2);
+                    let result = load_table(scratch.path(), TABLE, schema::table_spec(TABLE), 2);
                     assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
                     assert!(
                         message(&result).contains("dictionary page"),
@@ -670,7 +691,7 @@ mod tests {
                     TABLE,
                     &table(crafted::dictionary_page(1, &one), true, 0),
                 );
-                let result = load_table(scratch.path(), TABLE, 0);
+                let result = load_table(scratch.path(), TABLE, schema::table_spec(TABLE), 0);
                 assert!(
                     !message(&result).contains("dictionary page"),
                     "{}",
@@ -701,7 +722,8 @@ mod tests {
                 schema.extend((0..columns).map(|i| crafted::required(&format!("c{i}"), INT64)));
                 let scratch = tempfile::tempdir().unwrap();
                 crafted::put(scratch.path(), TABLE, &crafted::file(schema, 0, Vec::new()));
-                let table = load_table(scratch.path(), TABLE, 0).unwrap();
+                let table =
+                    load_table(scratch.path(), TABLE, schema::table_spec(TABLE), 0).unwrap();
                 assert_eq!(table.columns.len(), columns);
                 assert_eq!(table.columns[columns - 1].name, format!("c{}", columns - 1));
             },
@@ -723,7 +745,7 @@ mod tests {
                 eprintln!("skipped: mkfifo is unavailable");
                 return;
             }
-            let result = load_table(scratch.path(), TABLE, 0);
+            let result = load_table(scratch.path(), TABLE, schema::table_spec(TABLE), 0);
             assert_eq!(rules(&result), [Rule::ParquetFile], "{}", message(&result));
             assert!(
                 message(&result).contains("not a regular file"),
@@ -744,7 +766,7 @@ mod tests {
             let mut schema = vec![crafted::root(1)];
             schema.extend(crafted::nested("m", annotation, INT32));
             crafted::put(scratch.path(), TABLE, &crafted::file(schema, 0, Vec::new()));
-            let result = load_table(scratch.path(), TABLE, 0);
+            let result = load_table(scratch.path(), TABLE, schema::table_spec(TABLE), 0);
             assert_eq!(rules(&result), expected, "{}", message(&result));
         }
     }

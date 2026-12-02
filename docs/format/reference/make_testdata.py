@@ -10,6 +10,8 @@ is checked with ``omvg.py`` before the script returns:
 - ``valid/<name>/`` must conform, and its manifest records the hashes recomputed from the
   files. ``reconstruction`` and ``reconstruction_plain`` hold the same values in different
   Parquet encodings, codecs, row groups, and column orders, so their hashes are equal.
+  ``reconstruction_0_1_draft`` is a 0.1-draft dataset; its ``expected.json`` records, under
+  ``upgraded``, the hashes of the 0.2 dataset that reading it gives (§3.1).
 - ``invalid/<name>/`` breaks exactly the rule named in ``expected.json`` and no other. Its
   manifest records honest hashes unless the hash itself is the broken rule.
 - ``projection.json`` lists camera-frame points and the pixels of Appendix A.
@@ -78,7 +80,8 @@ def reconstruction_tables() -> dict:
         "k3": [None, None, 0.002, None],
         "k4": [None, None, -0.0003, None],
         "p1": [None, 0.0005, None, None],
-        "calibrated": [True, False, None, None],
+        # Every source; the SPHERICAL camera must have none.
+        "intrinsics_source": ["calibration", "metadata", "guess", None],
     }
     views = {
         "id": [0, 1, 2, 3, 4],
@@ -168,7 +171,7 @@ def full_tables() -> dict:
         "fy": 500.0,
         "cx": 319.5,
         "cy": 239.5,
-        "calibrated": True,
+        "intrinsics_source": "calibration",
     }
     gt = [
         (np.eye(3), np.zeros(3)),
@@ -379,8 +382,9 @@ def raw_write(
     sort: bool = True,
     manifest_edit: Callable[[dict], dict] | None = None,
     file_edit: Callable[[Path], None] | None = None,
+    version: str = omvg.VERSION,
 ) -> None:
-    """Write tables and an honest manifest without validation."""
+    """Write tables and an honest manifest of ``version`` without validation."""
     directory.mkdir(parents=True)
     hashes = {}
     for name, table in tables.items():
@@ -395,9 +399,9 @@ def raw_write(
             directory / f"{name}.parquet",
             compression="snappy",
         )
-    core = omvg.manifest_core(omvg.VERSION, profiles, "unknown", extensions, [])
+    core = omvg.manifest_core(version, profiles, "unknown", extensions, [])
     manifest = {
-        "omvg": omvg.VERSION,
+        "omvg": version,
         "generator": "make_testdata.py",
         "profiles": list(profiles),
         "length_unit": "unknown",
@@ -418,6 +422,27 @@ def raw_write(
     (directory / "manifest.json").write_text(text, encoding="utf-8")
     if file_edit is not None:
         file_edit(directory)
+
+
+def relabel(directory: Path, version: str) -> None:
+    """Declare ``version`` in the manifest, with the content hash it gives. Table hashes do not
+    depend on the version (§7.3), so they stay."""
+    path = directory / "manifest.json"
+    m = json.loads(path.read_text("utf-8"))
+    m["omvg"] = version
+    rehash_content(m, version)
+    path.write_text(json.dumps(m, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def rehash_content(m: dict, version: str) -> dict:
+    """Set the content hash of the manifest ``m`` from its table hashes, with ``version`` in
+    ``manifest_core``, and return ``m``."""
+    core = omvg.manifest_core(
+        version, m["profiles"], m["length_unit"], m["extensions_used"], m["extensions_required"]
+    )
+    hashes = {name: bytes.fromhex(entry["hash"][7:]) for name, entry in m["tables"].items()}
+    m["content_hash"] = omvg._hex(omvg.content_hash(core, hashes))
+    return m
 
 
 def rewrite(directory: Path, name: str, edit: Callable[[pa.Table], pa.Table], **options) -> None:
@@ -574,6 +599,7 @@ def _spherical_size(t: dict) -> None:
         ("cy", None),
         ("width", 2048),
         ("height", 1000),
+        ("intrinsics_source", None),
     ):
         cams = with_value(cams, column, 0, value)
     t["cameras"] = cams
@@ -632,6 +658,21 @@ def _set_rows(table: str, edits: dict[str, object], row: int = 0) -> Callable[[d
 
 def _file_edit(edit: Callable[[Path], None]) -> dict:
     return {"file_edit": edit}
+
+
+def _calibrated_0_1_draft(t: dict) -> None:
+    """The cameras of a 0.1-draft dataset: ``calibrated`` true instead of ``intrinsics_source``
+    calibration, which it upgrades to."""
+    cameras = t["cameras"].drop_columns(["intrinsics_source"])
+    t["cameras"] = cameras.append_column("calibrated", pa.array([True]))
+
+
+def _hash_upgraded_cameras(m: dict) -> dict:
+    """Record as the cameras hash of a 0.1-draft manifest the hash of its upgraded table, the
+    cameras of ``full_tables``, with a content hash that matches it."""
+    upgraded = canonical(full_tables())["cameras"]
+    m["tables"]["cameras"]["hash"] = omvg._hex(omvg.table_hash("cameras", upgraded))
+    return rehash_content(m, "0.1-draft")
 
 
 def _tamper_points(directory: Path) -> None:
@@ -727,7 +768,7 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
         "manifest.file",
         "manifest.json repeats a member",
         None,
-        {"manifest_edit": lambda m: json.dumps(m)[:-1] + ', "omvg": "0.1-draft"}'},
+        {"manifest_edit": lambda m: json.dumps(m)[:-1] + f', "omvg": "{omvg.VERSION}"}}'},
     ),
     (
         "manifest_nan",
@@ -746,9 +787,9 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
     (
         "manifest_version",
         "manifest.version",
-        "omvg names an unknown version",
+        "omvg names a version this reader does not know",
         None,
-        _manifest(lambda m: m.update(omvg="0.2")),
+        _manifest(lambda m: m.update(omvg="9.9")),
     ),
     (
         "manifest_profiles_unsorted",
@@ -885,6 +926,20 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
         "a value of an unknown extension table changed after it was hashed",
         _add_example_scores,
         {"extensions": EXTENSIONS, **_file_edit(_tamper_example_scores)},
+    ),
+    (
+        "hash_content_0_1_draft",
+        "hash.content",
+        "a 0.1-draft dataset's content_hash was computed with 0.2 in manifest_core",
+        _calibrated_0_1_draft,
+        {"version": "0.1-draft", "manifest_edit": lambda m: rehash_content(m, omvg.VERSION)},
+    ),
+    (
+        "hash_table_0_1_draft",
+        "hash.table",
+        "a 0.1-draft cameras table hash was computed on the table upgraded to 0.2",
+        _calibrated_0_1_draft,
+        {"version": "0.1-draft", "manifest_edit": _hash_upgraded_cameras},
     ),
     # Parquet (§8).
     (
@@ -1191,6 +1246,32 @@ INVALID: list[tuple[str, str, str, Callable[[dict], None] | None, dict]] = [
                 "cy": None,
                 "width": 2049,
                 "height": 1024,
+                "intrinsics_source": None,
+            },
+        ),
+        {},
+    ),
+    (
+        "camera_intrinsics_source",
+        "camera.intrinsics_source",
+        "a camera names an unknown intrinsics_source",
+        _set_rows("cameras", {"intrinsics_source": "exif"}),
+        {},
+    ),
+    (
+        "camera_intrinsics_source_spherical",
+        "camera.intrinsics_source",
+        "a SPHERICAL camera has an intrinsics_source",
+        _set_rows(
+            "cameras",
+            {
+                "model": "SPHERICAL",
+                "fx": None,
+                "fy": None,
+                "cx": None,
+                "cy": None,
+                "width": 2048,
+                "height": 1024,
             },
         ),
         {},
@@ -1393,6 +1474,7 @@ def write_valid(out: Path) -> None:
             encodings="plain",
             row_group_size=1,
         )
+    write_0_1_draft(valid / "reconstruction_0_1_draft", out / "upgraded", common)
     omvg.write(valid / "full", full_tables(), profiles=FULL_PROFILES, **common)
     omvg.write(valid / "empty", empty_tables(), profiles=["dataset"], **common)
     omvg.write(
@@ -1403,7 +1485,8 @@ def write_valid(out: Path) -> None:
         **common,
     )
     descriptions = {
-        "reconstruction": "one camera of each model, a shared pose, an unregistered view, nulls, -0.0, a non-ASCII path, extra columns",
+        "reconstruction": "one camera of each model, each intrinsics_source value, a shared pose, an unregistered view, nulls, -0.0, a non-ASCII path, extra columns",
+        "reconstruction_0_1_draft": "a 0.1-draft dataset: the values of reconstruction with calibrated true, false, null, and true on the SPHERICAL camera, which read as intrinsics_source calibration, metadata, null, and null, and an all-null extra column intrinsics_source",
         "reconstruction_plain": "the values of reconstruction with no compression, plain encodings, one-row row groups, all-null columns present, and reversed column order",
         "full": "every table, every pair model including null, a pair with null inlier flags, partial ground truth (view 3 has none and no image)",
         "empty": "empty keypoints and matches tables",
@@ -1411,14 +1494,38 @@ def write_valid(out: Path) -> None:
     }
     for vector in sorted(valid.iterdir()):
         expected = {"description": descriptions[vector.name]}
+        if vector.name == "reconstruction_0_1_draft":
+            expected["upgraded"] = omvg.compute_hashes(out / "upgraded")
         (vector / "expected.json").write_text(
             json.dumps(expected, indent=2) + "\n", encoding="utf-8"
         )
+    shutil.rmtree(out / "upgraded")
     a = json.loads((valid / "reconstruction" / "manifest.json").read_text())
     b = json.loads((valid / "reconstruction_plain" / "manifest.json").read_text())
     assert (a["tables"], a["content_hash"]) == (b["tables"], b["content_hash"]), (
         "encoding changed a hash"
     )
+
+
+def write_0_1_draft(path: Path, upgraded: Path, common: dict) -> None:
+    """The values of ``reconstruction`` as a 0.1-draft dataset at ``path``, whose cameras record
+    ``calibrated``, and at ``upgraded`` the 0.2 dataset that reading it must give (§3.1)."""
+    tables = reconstruction_tables()
+    cameras = {c: v for c, v in tables["cameras"].items() if c != "intrinsics_source"}
+    old = {**tables, "cameras": {**cameras, "calibrated": [True, False, None, True]}}
+    new = {
+        **tables,
+        "cameras": {**cameras, "intrinsics_source": ["calibration", "metadata", None, None]},
+    }
+    # 0.1-draft and 0.2 encode and hash every table alike, so the 0.2 writer, with calibrated as
+    # an extra column, writes the 0.1-draft files.
+    omvg.write(path, old, profiles=["reconstruction"], length_unit="meter", **common)
+    relabel(path, "0.1-draft")
+    # An all-null extra column named intrinsics_source, which the upgraded column replaces. It
+    # leaves the hashes unchanged (§7.3).
+    nulls = pa.nulls(len(cameras["id"]), pa.string())
+    rewrite(path, "cameras", lambda t: t.append_column("intrinsics_source", nulls))
+    omvg.write(upgraded, new, profiles=["reconstruction"], length_unit="meter", **common)
 
 
 def write_invalid(out: Path) -> None:

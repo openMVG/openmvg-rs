@@ -15,13 +15,13 @@ use std::path::{Component, Path};
 
 use nalgebra::{Matrix3, Point2, Point3, Vector3};
 use openmvg_core::camera::CameraModel;
-use openmvg_sfm::model::{ImageMeta, PairGeometry, ViewRecord};
+use openmvg_sfm::model::{ImageMeta, IntrinsicPrior, PairGeometry, ViewRecord};
 use openmvg_sfm::{
-    Camera, FeatureMatch, Keypoint, Reconstruction, RelativePose, ViewGraph, ViewId, ViewPair,
-    WorldToCameraPose,
+    Camera, FeatureMatch, IntrinsicId, Keypoint, Reconstruction, RelativePose, ViewGraph, ViewId,
+    ViewPair, WorldToCameraPose,
 };
 
-use super::cameras::{CameraRow, cameras_table};
+use super::cameras::{CameraRow, IntrinsicsSource, cameras_table};
 use super::columns::{TableBuilder, id, int32};
 use crate::error::{Error, Result};
 use crate::format::checks::Tables;
@@ -37,16 +37,20 @@ const GENERATOR: &str = concat!("openmvg-io ", env!("CARGO_PKG_VERSION"));
 /// The dataset holds the camera models, the views, the keypoints of every view, the putative
 /// matches of every pair with their inlier flags, and one `pairs` row per pair: the verified
 /// two-view model of an accepted pair, and a null model for a rejected one. Every match of a
-/// rejected pair is written as an outlier.
+/// rejected pair is written as an outlier. Each camera's `intrinsics_source` is `calibration`
+/// when the graph has calibrated intrinsics, and otherwise `guess` or `metadata` after its
+/// [`IntrinsicPrior`]; a spherical camera has none. A calibration has no guessed focal length,
+/// so a calibrated graph with a non-spherical [`IntrinsicPrior::Guess`] camera is refused.
 ///
 /// The extraction method and the root seed are not part of the format and are not written.
 ///
 /// # Errors
 ///
 /// - [`Error::Exists`] if `path` exists.
-/// - [`Error::Unsupported`] if views sharing a camera model have different image sizes, an image
-///   file lies outside the image root, an ID exceeds `2^63 − 1`, or a feature index, image size
-///   or count exceeds `2^31 − 1`.
+/// - [`Error::Unsupported`] if the graph has calibrated intrinsics and a guessed focal length,
+///   views sharing a camera model have different image sizes, an image file lies outside the
+///   image root, an ID exceeds `2^63 − 1`, or a feature index, image size or count exceeds
+///   `2^31 − 1`.
 /// - [`Error::Invalid`] if the tables would break a rule, such as two views with the same image.
 /// - [`Error::Io`] or [`Error::Encoding`] if the files cannot be written; nothing is published.
 /// - [`Error::Unsynced`] if the dataset was published but its directory could not be flushed.
@@ -63,6 +67,9 @@ pub fn write_view_graph(
             graph.camera_models(),
             views,
             graph.has_calibrated_intrinsics(),
+            &priors(graph.camera_models().len(), |intrinsic| {
+                graph.intrinsic_prior(intrinsic)
+            })?,
         )?,
     );
     insert(&mut tables, views_table(views, options)?);
@@ -88,7 +95,8 @@ pub fn write_view_graph(
 /// supporting observations. Each observation stores the
 /// index of its feature in the reconstruction, since the dataset holds no keypoints. Each point
 /// stores its mean reprojection error, recomputed from the written observations, or none when
-/// one of them does not project.
+/// one of them does not project. Each camera's `intrinsics_source` records where the values the
+/// run started from came from, as [`write_view_graph`] writes it.
 ///
 /// The dataset is published as a new directory in one step, so a reader never sees a partial
 /// dataset, and the write fails if `path` exists.
@@ -114,6 +122,9 @@ pub fn write_reconstruction(
             reconstruction.camera_models(),
             views,
             reconstruction.has_calibrated_intrinsics(),
+            &priors(reconstruction.camera_models().len(), |intrinsic| {
+                reconstruction.intrinsic_prior(intrinsic)
+            })?,
         )?,
     );
     insert(&mut tables, views_table(views, options)?);
@@ -156,8 +167,36 @@ pub(super) fn vector(value: &Vector3<f64>) -> [f64; 3] {
     [value.x, value.y, value.z]
 }
 
-/// One row per camera model, sized by the images of the views that use it.
-pub(super) fn cameras(cameras: &[Camera], views: &[ViewRecord], calibrated: bool) -> Result<Table> {
+/// The focal-length prior of each of `count` camera models.
+fn priors(
+    count: usize,
+    prior: impl Fn(IntrinsicId) -> Option<IntrinsicPrior>,
+) -> Result<Vec<IntrinsicPrior>> {
+    (0..count)
+        .map(|index| {
+            prior(IntrinsicId::new(index)).ok_or_else(|| {
+                Error::Unsupported(format!("camera model {index} has no focal-length prior"))
+            })
+        })
+        .collect()
+}
+
+/// One row per camera model, sized by the images of the views that use it, with the source of
+/// its values: `calibration` for `calibrated` models, and otherwise after its entry of `priors`,
+/// which holds one prior per camera model, or none when every focal length is trusted.
+pub(super) fn cameras(
+    cameras: &[Camera],
+    views: &[ViewRecord],
+    calibrated: bool,
+    priors: &[IntrinsicPrior],
+) -> Result<Table> {
+    if !priors.is_empty() && priors.len() != cameras.len() {
+        return Err(Error::Unsupported(format!(
+            "{} intrinsic priors for {} camera models",
+            priors.len(),
+            cameras.len()
+        )));
+    }
     let mut sizes = BTreeMap::new();
     for view in views {
         let size = (view.meta.width, view.meta.height);
@@ -184,7 +223,21 @@ pub(super) fn cameras(cameras: &[Camera], views: &[ViewRecord], calibrated: bool
             let camera = cameras.get(intrinsic).ok_or_else(|| {
                 Error::Unsupported(format!("camera model {intrinsic} does not exist"))
             })?;
-            let row = CameraRow::new(camera, int32(width)?, int32(height)?, calibrated)?;
+            let prior = priors
+                .get(intrinsic)
+                .copied()
+                .unwrap_or(IntrinsicPrior::Trusted);
+            if calibrated
+                && prior == IntrinsicPrior::Guess
+                && !matches!(camera, Camera::Spherical(_))
+            {
+                return Err(Error::Unsupported(format!(
+                    "camera model {intrinsic} is calibrated but its focal length is a guess; a \
+                     calibration has no guessed focal lengths"
+                )));
+            }
+            let source = IntrinsicsSource::new(calibrated, prior);
+            let row = CameraRow::new(camera, int32(width)?, int32(height)?, source)?;
             Ok((id(intrinsic)?, row))
         })
         .collect::<Result<Vec<_>>>()?;

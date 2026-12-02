@@ -1,5 +1,5 @@
 {
-  "omvg": "0.1-draft",
+  "omvg": "0.2",
   "generator": "make_testdata.py",
   "profiles": [
     "dataset"
@@ -31,5 +31,5 @@
       "hash": "sha256:1a15a1afc7ae955b9a08143c683972bc9429fd1e3bdee76c28ea11bc3301bde4"
     }
   },
-  "content_hash": "sha256:f8214145205e640aacdda8191af72b63d993b0ba0a96daabe55c33fdfc086b3f"
+  "content_hash": "sha256:47837c77efab46a5f0759f347599364148192307f5416ca225cfbc4382f489e9"
 }

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Reference reader, writer, and checker for the OMVG format, version 0.1-draft.
+"""Reference reader, writer, and checker for the OMVG format, version 0.2.
+
+The reader also reads every earlier version, 0.1-draft, and returns it upgraded to 0.2 (§3.1);
+the writer writes only 0.2.
 
 The normative text is ``docs/format/OMVG_FORMAT_SPEC.md``; section numbers in this module refer
 to it. Where this module and the specification disagree, the specification wins.
@@ -46,7 +49,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-VERSION = "0.1-draft"
+VERSION = "0.2"
+# Every version the reader reads, the current one first (§3.1).
+READ_VERSIONS = (VERSION, "0.1-draft")
 LENGTH_UNITS = ("unknown", "meter")
 ALLOWED_CODECS = ("SNAPPY", "UNCOMPRESSED")
 ROTATION_TOLERANCE = 1e-8
@@ -187,7 +192,7 @@ SCHEMA: dict[str, TableSpec] = {
             Column("k4", DOUBLE, True),
             Column("p1", DOUBLE, True),
             Column("p2", DOUBLE, True),
-            Column("calibrated", BOOLEAN, True),
+            Column("intrinsics_source", STRING, True),
         ),
     ),
     "views": TableSpec(
@@ -273,9 +278,46 @@ SCHEMA: dict[str, TableSpec] = {
 # A table §5 does not define: every column is an extra column, and there is no key.
 _EXTENSION_TABLE = TableSpec((), ())
 
+# The 0.1-draft `cameras` table: the nullable BOOLEAN `calibrated` instead of
+# `intrinsics_source` (§3.1).
+_CAMERAS_0_1_DRAFT = TableSpec(
+    SCHEMA["cameras"].key,
+    (*SCHEMA["cameras"].columns[:-1], Column("calibrated", BOOLEAN, True)),
+)
+
 
 def _spec(name: str) -> TableSpec:
     return SCHEMA.get(name, _EXTENSION_TABLE)
+
+
+def _stored_spec(name: str, version: str) -> TableSpec:
+    """The schema a stored table follows in a dataset of ``version``."""
+    if version == "0.1-draft" and name == "cameras":
+        return _CAMERAS_0_1_DRAFT
+    return _spec(name)
+
+
+def _upgrade(name: str, table: pa.Table, version: str) -> pa.Table:
+    """A stored table of ``version``, checked and hashed as stored, in the shape of this version
+    (§3.1). In 0.1-draft, ``cameras.calibrated`` becomes ``intrinsics_source``: true gives
+    ``calibration``, false ``metadata``, and null null; a SPHERICAL camera always gets null. It
+    replaces an extra column named ``intrinsics_source``, after hashing it as stored."""
+    if version != "0.1-draft" or name != "cameras":
+        return table
+    rows = table.select(["model", "calibrated"]).to_pylist()
+    sources = [
+        None
+        if row["calibrated"] is None or row["model"] == "SPHERICAL"
+        else "calibration"
+        if row["calibrated"]
+        else "metadata"
+        for row in rows
+    ]
+    if "intrinsics_source" in table.column_names:
+        table = table.drop_columns(["intrinsics_source"])
+    index = table.column_names.index("calibrated")
+    field = pa.field("intrinsics_source", arrow_type(STRING), nullable=True)
+    return table.set_column(index, field, pa.array(sources, arrow_type(STRING)))
 
 
 PROFILES: dict[str, tuple[str, ...]] = {
@@ -285,6 +327,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
 }
 
 CAMERA_MODELS = ("PINHOLE", "BROWN_CONRADY", "FISHEYE", "SPHERICAL")
+INTRINSICS_SOURCES = ("calibration", "metadata", "guess")
 PAIR_MODELS = ("essential", "fundamental", "homography", "rotation")
 
 # Columns that get min/max statistics (§8).
@@ -323,7 +366,9 @@ class Dataset:
     """A dataset read by ``read``: the manifest and every table it lists.
 
     Each §5 table holds every §5 column of its schema (absent nullable columns as all-null
-    columns) followed by its extra columns; any other table holds its columns as stored.
+    columns) followed by its extra columns; any other table holds its columns as stored. The
+    tables of an earlier version are upgraded to this version (§3.1), while the manifest stays
+    as stored, so ``manifest["omvg"]`` names the version the files follow.
     """
 
     manifest: dict
@@ -950,13 +995,19 @@ _CAMERA_COLUMNS = ("fx", "fy", "cx", "cy", "k1", "k2", "k3", "k4", "p1", "p2")
 
 
 def _camera_rules(table: pa.Table) -> list[Violation]:
-    """§6: the columns each model uses, the prefix rule, and the spherical image size."""
+    """§6: the columns each model uses, the prefix rule, the spherical image size, and the
+    intrinsics source."""
     out: list[Violation] = []
-    rows = table.select(["id", "model", "width", "height", *_CAMERA_COLUMNS]).to_pylist()
-    columns_bad, prefix_bad, model_bad, size_bad = [], [], [], []
+    rows = table.select(
+        ["id", "model", "width", "height", *_CAMERA_COLUMNS, "intrinsics_source"]
+    ).to_pylist()
+    columns_bad, prefix_bad, model_bad, size_bad, source_bad = [], [], [], [], []
     for row in rows:
         model = row["model"]
         present = {c for c in _CAMERA_COLUMNS if row[c] is not None}
+        source = row["intrinsics_source"]
+        if source is not None and (source not in INTRINSICS_SOURCES or model == "SPHERICAL"):
+            source_bad.append(row["id"])
         if model not in CAMERA_MODELS:
             model_bad.append(row["id"])
             continue
@@ -987,6 +1038,11 @@ def _camera_rules(table: pa.Table) -> list[Violation]:
         ("camera.columns", columns_bad, "parameter columns do not match the model"),
         ("camera.prefix", prefix_bad, "coefficients break the prefix rule"),
         ("camera.spherical_size", size_bad, "SPHERICAL needs an even width and height = width / 2"),
+        (
+            "camera.intrinsics_source",
+            source_bad,
+            f"intrinsics_source must be one of {INTRINSICS_SOURCES} or null, and null for SPHERICAL",
+        ),
     ):
         if ids:
             out.append(Violation(rule, "cameras", f"{what}: camera id(s) {ids[:5]}"))
@@ -1291,8 +1347,8 @@ def _check_manifest(m) -> list[Violation]:
             bad("manifest.member", f"missing required member {member!r}")
     if out:
         return out
-    if m["omvg"] != VERSION:
-        bad("manifest.version", f"omvg must be {VERSION!r}, found {m['omvg']!r}")
+    if m["omvg"] not in READ_VERSIONS:
+        bad("manifest.version", f"omvg must be one of {READ_VERSIONS}, found {m['omvg']!r}")
     profiles = m["profiles"]
     if not _sorted_names(profiles, _NAME) or not profiles:
         bad("manifest.profiles", "profiles must be a non-empty sorted array of distinct names")
@@ -1668,8 +1724,11 @@ def _check_pages(path: Path, md) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list[Violation]]:
-    """Open one table file and apply the §8 checks; return the canonical table."""
+def _load_table(
+    root: Path, name: str, rows: int, spec: TableSpec
+) -> tuple[pa.Table | None, list[Violation]]:
+    """Open one table file and apply the §8 checks against ``spec``, the schema of the table in
+    the dataset's version; return the canonical table."""
     out: list[Violation] = []
     path = root / f"{name}.parquet"
     try:
@@ -1713,7 +1772,6 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     for i in range(len(md.schema)):
         leaf = md.schema.column(i)
         leaves.setdefault(_column_of(leaf), []).append(leaf)
-    spec = _spec(name)
     found: dict[str, LType] = {}  # logical type of each column's Parquet type
     types: dict[str, LType] = {}  # logical type each column is read as
     for column, group in leaves.items():
@@ -1823,18 +1881,21 @@ def _load(path: str | os.PathLike) -> tuple[dict | None, dict[str, pa.Table], li
 
     tables: dict[str, pa.Table] = {}
     broken: set[str] = set()
+    version = manifest["omvg"]
     for name, entry in manifest["tables"].items():
-        table, problems = _load_table(root, name, entry["rows"])
+        table, problems = _load_table(root, name, entry["rows"], _stored_spec(name, version))
         if table is not None:
             problems += _structural_checks(name, table)
+        if not problems:
+            if _hex(table_hash(name, table)) != entry["hash"]:
+                violations.append(
+                    Violation("hash.table", name, "table hash does not match the manifest")
+                )
+            table = _upgrade(name, table, version)
         violations += problems
         if problems:
             broken.add(name)
             continue
-        if _hex(table_hash(name, table)) != entry["hash"]:
-            violations.append(
-                Violation("hash.table", name, "table hash does not match the manifest")
-            )
         tables[name] = table
     violations += validate_tables(tables, broken, manifest["profiles"])
     return manifest, tables, violations
@@ -1846,7 +1907,9 @@ def check(path: str | os.PathLike) -> list[Violation]:
 
 
 def read(path: str | os.PathLike) -> Dataset:
-    """Read and fully verify the dataset at ``path``."""
+    """Read and fully verify the dataset at ``path``. A dataset of an earlier version is checked
+    under its own rules and returned upgraded to this version (§3.1); its manifest is returned
+    as stored."""
     manifest, tables, violations = _load(path)
     if violations:
         raise OmvgError(violations)
@@ -1861,7 +1924,8 @@ def compute_hashes(path: str | os.PathLike) -> dict:
     manifest = _parse_manifest((root / "manifest.json").read_bytes())
     hashes = {}
     for name, entry in manifest["tables"].items():
-        table, problems = _load_table(root, name, entry["rows"])
+        spec = _stored_spec(name, manifest.get("omvg"))
+        table, problems = _load_table(root, name, entry["rows"], spec)
         if table is not None:
             problems += _structural_checks(name, table)
         if problems:
@@ -2019,7 +2083,13 @@ def _write_parquet(
 
 
 def _fsync(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
+    # Windows flushes only a handle opened for writing, and cannot open a directory at all.
+    if os.name == "nt":
+        if path.is_dir():
+            return
+        fd = os.open(path, os.O_RDWR)
+    else:
+        fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -2243,6 +2313,19 @@ def conformance(testdata: str | os.PathLike) -> list[str]:
         if found:
             failures.append(f"valid/{vector.name}: {[str(v) for v in found]}")
             continue
+        # A vector of an earlier version lists the hashes of its tables as read, upgraded (§3.1).
+        upgraded = json.loads((vector / "expected.json").read_text("utf-8")).get("upgraded")
+        if upgraded is not None:
+            dataset = read(vector)
+            hashes = {name: table_hash(name, t) for name, t in dataset.tables.items()}
+            m = dataset.manifest
+            core = manifest_core(VERSION, m["profiles"], m["length_unit"], m["extensions_used"], [])
+            found = {
+                "tables": {name: _hex(h) for name, h in sorted(hashes.items())},
+                "content_hash": _hex(content_hash(core, hashes)),
+            }
+            if found != upgraded:
+                failures.append(f"valid/{vector.name}: read as {found}, expected {upgraded}")
     a = json.loads((root / "valid/reconstruction/manifest.json").read_text("utf-8"))
     b = json.loads((root / "valid/reconstruction_plain/manifest.json").read_text("utf-8"))
     if (a["tables"], a["content_hash"]) != (b["tables"], b["content_hash"]):

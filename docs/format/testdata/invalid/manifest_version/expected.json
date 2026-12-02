@@ -1,4 +1,4 @@
 {
   "rule": "manifest.version",
-  "description": "omvg names an unknown version"
+  "description": "omvg names a version this reader does not know"
 }

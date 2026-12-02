@@ -26,7 +26,8 @@ named `unstable-*` have no semver guarantee and can change in any release:
 Unpublished applications and visualization adapters, and externally maintained research,
 benchmark and validation tools, have no public release compatibility commitment.
 
-The OMVG community format remains `0.1-draft`; its evolution rules are stated in the
+The OMVG community format is version `0.2`, a draft until 1.0. Readers also read the earlier
+`0.1-draft` datasets, and writers write only `0.2`; the evolution rules are stated in the
 [format specification](docs/format/OMVG_FORMAT_SPEC.md). The Rust API and the draft storage
 format have separate compatibility rules.
 

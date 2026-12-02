@@ -1,5 +1,5 @@
 {
-  "omvg": "0.1-draft",
+  "omvg": "0.2",
   "generator": "make_testdata.py",
   "profiles": [
     "benchmark",
@@ -16,7 +16,7 @@
   "tables": {
     "cameras": {
       "rows": 1,
-      "hash": "sha256:11823d530f944dae66e500e4931842cba653233241a13a5cf9f14159de23a268"
+      "hash": "sha256:7a945df674051e060198eb00d6574100dea5e28ae2dfcf21ae6aabaa7420d120"
     },
     "gt_poses": {
       "rows": 3,
@@ -24,7 +24,7 @@
     },
     "keypoints": {
       "rows": 40,
-      "hash": "sha256:ceb0f60d3c72246600cdb8b884dcbe0b9dac78b541cb4605a2ea9dd0a5009597"
+      "hash": "sha256:29e3731af5e8287d1ecb54c288e3545aac0c09501e14652100ac67d47f606b95"
     },
     "matches": {
       "rows": 54,
@@ -32,11 +32,11 @@
     },
     "observations": {
       "rows": 32,
-      "hash": "sha256:0cc8e0454495625e8ad8ed86ecaf336507e55c7d82da036cf926253c21681492"
+      "hash": "sha256:a33464d1dd6c976be1b24416ca0296f267e8b145ab87c07e011a98047c851159"
     },
     "pairs": {
       "rows": 5,
-      "hash": "sha256:203669c7d6c4288feffab08cb5abb2485739097b71558fe1e5a070eace6cba3c"
+      "hash": "sha256:f275415f9a9e42ae68d6caaf608f25183a661d29c11bc11aac732dd5ef073aaf"
     },
     "points": {
       "rows": 8,
@@ -44,12 +44,12 @@
     },
     "poses": {
       "rows": 4,
-      "hash": "sha256:b78596c0b4bd9e80b35b170212f043c3fc9fa97bce77fa176e199f5829bdb042"
+      "hash": "sha256:164b32eb34f99177d05d9ce16b92a27f6b7cbaeefca956230ec5c5aa19f448df"
     },
     "views": {
       "rows": 4,
       "hash": "sha256:9cf8125a8ae375bc53ad8fd28ace8cbd37e72c47fa48ae060b616cae469cff32"
     }
   },
-  "content_hash": "sha256:33f19b97a51e0afbeea5a63b7b6a987ec7d4877e5a98dad43f752c19956c0720"
+  "content_hash": "sha256:1c200f2fdc97f2e3a6c50cf02d38cbb58c0f34d3c628754cf54131ce9113a475"
 }

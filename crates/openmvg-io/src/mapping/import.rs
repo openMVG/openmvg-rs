@@ -25,14 +25,14 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use nalgebra::{Matrix3, Point2, Point3, Rotation3, UnitVector3, Vector3};
-use openmvg_sfm::model::{ImageMeta, PairGeometry, ViewRecord};
+use openmvg_sfm::model::{ImageMeta, IntrinsicPrior, PairGeometry, ViewRecord};
 use openmvg_sfm::{
     Camera, FeatureId, FeatureMatch, IntrinsicId, Keypoint, PoseId, Reconstruction,
     ReconstructionParts, RelativePose, ViewGraph, ViewGraphParts, ViewId, ViewPair,
     WorldToCameraPose,
 };
 
-use super::cameras::camera_from_row;
+use super::cameras::{IntrinsicsSource, camera_from_row};
 use super::columns::Rows;
 use crate::error::{Error, Result};
 use crate::format::checks::Tables;
@@ -44,11 +44,13 @@ use crate::options::{LengthUnit, ReadOptions};
 ///
 /// The dataset must conform and declare the `dataset` profile. Camera models, views, and pose
 /// blocks are renumbered densely in ascending ID order, and only the camera models some view
-/// uses are kept. Each view's image is the file `image` below the image root, named by
-/// `image`, or an external image named by the view's ID when `image` is null; its size is its
-/// camera's. An image file that exists must resolve inside the image root once symbolic links
-/// are followed; a missing one is accepted. The check runs once, at read time, so a file
-/// replaced afterwards is not covered.
+/// uses are kept. The graph has calibrated intrinsics unless some non-spherical camera is not
+/// `calibration`, so a graph of spherical cameras only has them, and a camera model's prior is
+/// [`IntrinsicPrior::Guess`] for `guess` and [`IntrinsicPrior::Trusted`] otherwise. Each view's
+/// image is the file `image` below the image root, named by `image`, or an external image named
+/// by the view's ID when `image` is null; its size is its camera's. An image file that exists
+/// must resolve inside the image root once symbolic links are followed; a missing one is
+/// accepted. The check runs once, at read time, so a file replaced afterwards is not covered.
 ///
 /// Keypoint coordinates are rounded to `f32`; a null `scale` or `orientation` reads as zero.
 /// A pair is accepted when its `pairs` row names a model, which then needs an inlier flag on
@@ -60,8 +62,8 @@ use crate::options::{LengthUnit, ReadOptions};
 ///
 /// - [`Error::Invalid`] with every rule broken if the dataset does not conform (a required
 ///   extension is one such rule), or if an image resolves outside the image root.
-/// - [`Error::Unsupported`] if the dataset lacks the `dataset` profile, cannot resolve an image path, mixes calibrated and uncalibrated cameras, holds a pair whose
-///   matches are unverified, a
+/// - [`Error::Unsupported`] if the dataset lacks the `dataset` profile, cannot resolve an image
+///   path, mixes `calibration` cameras with others, holds a pair whose matches are unverified, a
 ///   model without inlier flags, or inliers without a model, or holds a keypoint, match, or
 ///   relative pose the SfM types reject, such as a keypoint coordinate outside `f32`.
 /// - [`Error::Sfm`] if the SfM types reject a camera model or the assembled graph.
@@ -75,7 +77,8 @@ pub fn read_view_graph(path: impl AsRef<Path>, options: &ReadOptions) -> Result<
         views.records.len(),
     )?;
     let mut parts = ViewGraphParts::new(options.root_seed, views.models, views.records, keypoints)
-        .with_calibrated_intrinsics(views.calibrated);
+        .with_calibrated_intrinsics(views.calibrated)
+        .with_intrinsic_priors(views.priors);
     for (pair, matches, verified) in pairs(&tables, &views.view_index)? {
         parts = parts.with_pair(pair, matches, verified);
     }
@@ -107,8 +110,8 @@ pub struct StoredReconstruction {
 /// - [`Error::Invalid`] with every rule broken if the dataset does not conform, which covers a
 ///   required extension, a pose without a view, and an observation of an unknown point or of an
 ///   unregistered view.
-/// - [`Error::Unsupported`] if the dataset lacks the `reconstruction` profile, mixes calibrated
-///   and uncalibrated cameras, or holds a pose the SfM types reject.
+/// - [`Error::Unsupported`] if the dataset lacks the `reconstruction` profile, mixes
+///   `calibration` cameras with others, or holds a pose the SfM types reject.
 /// - [`Error::Sfm`] if the SfM types reject a camera model or the assembled reconstruction, for
 ///   example a point with fewer than two observations.
 pub fn read_reconstruction(
@@ -124,7 +127,8 @@ pub fn read_reconstruction(
         views.models,
         views.records,
     )
-    .with_calibrated_intrinsics(views.calibrated);
+    .with_calibrated_intrinsics(views.calibrated)
+    .with_intrinsic_priors(views.priors);
 
     let poses = Rows::new(table(&tables, "poses")?);
     for (row, pose_id) in poses.indices("id")?.into_iter().enumerate() {
@@ -167,6 +171,7 @@ pub(super) struct ViewSet {
     pub(super) models: Vec<Camera>,
     pub(super) records: Vec<ViewRecord>,
     pub(super) calibrated: bool,
+    pub(super) priors: Vec<IntrinsicPrior>,
     pub(super) view_index: BTreeMap<usize, usize>,
     pose_index: BTreeMap<usize, usize>,
 }
@@ -191,11 +196,15 @@ impl ViewSet {
                 .copied()
                 .ok_or_else(|| Error::Unsupported(format!("camera {camera} does not exist")))
         };
-        let models = used
+        let used_rows = used
             .iter()
-            .map(|&camera| camera_from_row(&cameras, camera_row(camera)?))
+            .map(|&camera| camera_row(camera))
+            .collect::<Result<Vec<_>>>()?;
+        let models = used_rows
+            .iter()
+            .map(|&row| camera_from_row(&cameras, row))
             .collect::<Result<Vec<Camera>>>()?;
-        let calibrated = calibration(&cameras, used.iter().map(|&camera| camera_row(camera)))?;
+        let (calibrated, priors) = intrinsics_sources(&cameras, &used_rows)?;
 
         let view_poses = views.indices("pose_id")?;
         let pose_index = row_index(view_poses.iter().copied().collect::<BTreeSet<_>>());
@@ -240,6 +249,7 @@ impl ViewSet {
             models,
             records,
             calibrated,
+            priors,
             view_index,
             pose_index,
         })
@@ -350,19 +360,36 @@ pub(super) fn table<'a>(tables: &'a Tables, name: &str) -> Result<&'a Table> {
         .ok_or_else(|| Error::Unsupported(format!("the dataset has no {name} table")))
 }
 
-/// Whether the camera rows are a known calibration: all calibrated, or none.
-fn calibration(cameras: &Rows<'_>, rows: impl Iterator<Item = Result<usize>>) -> Result<bool> {
-    let mut flags = BTreeSet::new();
-    for row in rows {
-        flags.insert(cameras.boolean("calibrated", row?));
-    }
-    match (flags.contains(&Some(true)), flags.len()) {
-        (false, _) => Ok(false),
-        (true, 1) => Ok(true),
-        (true, _) => Err(Error::Unsupported(
+/// Whether the camera rows are a known calibration, and the focal-length prior of each.
+///
+/// A calibration covers every camera or none: either every non-spherical row is `calibration`,
+/// or none is. A spherical row records no source (§6) and takes no part, so rows that are all
+/// spherical are a calibration: a spherical camera has nothing to estimate.
+fn intrinsics_sources(cameras: &Rows<'_>, rows: &[usize]) -> Result<(bool, Vec<IntrinsicPrior>)> {
+    let sources: Vec<Option<IntrinsicsSource>> = rows
+        .iter()
+        .map(|&row| {
+            cameras
+                .string("intrinsics_source", row)
+                .and_then(IntrinsicsSource::parse)
+        })
+        .collect();
+    let calibration: BTreeSet<bool> = rows
+        .iter()
+        .zip(&sources)
+        .filter(|(row, _)| cameras.string("model", **row) != Some("SPHERICAL"))
+        .map(|(_, source)| *source == Some(IntrinsicsSource::Calibration))
+        .collect();
+    if calibration.len() > 1 {
+        return Err(Error::Unsupported(
             "the views mix calibrated cameras with uncalibrated ones".to_owned(),
-        )),
+        ));
     }
+    let priors = sources
+        .iter()
+        .map(|source| source.map_or(IntrinsicPrior::Trusted, IntrinsicsSource::prior))
+        .collect();
+    Ok((!calibration.contains(&false), priors))
 }
 
 /// Map source IDs to their row or dense index, preserving iterator order.

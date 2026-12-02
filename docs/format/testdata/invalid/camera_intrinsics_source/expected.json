@@ -1,0 +1,4 @@
+{
+  "rule": "camera.intrinsics_source",
+  "description": "a camera names an unknown intrinsics_source"
+}

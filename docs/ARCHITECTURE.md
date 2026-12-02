@@ -59,7 +59,7 @@ The default workspace members are `openmvg-core`, `openmvg-geometry`, `openmvg-f
 | `openmvg-features` | Feature, descriptor, match, and track values; detection, description, matching, tracking | Stable feature library |
 | `openmvg-sfm` | Dataset/ViewGraph/Reconstruction values, Incremental/Global engines, reports, events, optional I/O and fixtures | Stable workflow library (the v0.1 SfM product) |
 | `openmvg-ba` | Checked BA contract, native kernels, and low-level nonlinear primitives | Stable numerical library |
-| `openmvg-io` | OMVG community format (manifest, Parquet tables, content hashes, and the SfM mapping) and COLMAP text export | Draft format, version `0.1-draft` |
+| `openmvg-io` | OMVG community format (manifest, Parquet tables, content hashes, and the SfM mapping) and COLMAP text export | Draft format, version `0.2` |
 | `openmvg` | Umbrella crate re-exporting `core`, `geometry`, `features`, `sfm`, and `io` | Recommended entry point |
 | `openmvg-cli` | The `openmvg-sfm` command over the stable SfM facade, and the `openmvg-sfm-configure` terminal app behind `tui` | Published binaries, source install |
 | Python bindings and Rerun | Application API and optional visualization | Unpublished Rust packages |

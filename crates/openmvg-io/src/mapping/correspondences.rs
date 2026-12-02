@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use openmvg_sfm::model::ViewRecord;
+use openmvg_sfm::model::{IntrinsicPrior, ViewRecord};
 use openmvg_sfm::{Camera, FeatureMatch, Keypoint, ViewId, ViewPair, WorldToCameraPose};
 
 use super::columns::{Rows, TableBuilder, id};
@@ -34,8 +34,13 @@ use crate::options::{LengthUnit, ReadOptions, WriteOptions};
 pub struct Correspondences {
     /// The camera models, indexed by the views' `IntrinsicId`.
     pub camera_models: Vec<Camera>,
-    /// Whether the camera models are known calibrations rather than initial guesses.
+    /// Whether the camera models are known calibrations rather than initial estimates.
     pub calibrated_intrinsics: bool,
+    /// The focal-length prior of each camera model, indexed like `camera_models`: which focal
+    /// lengths are placeholders. Empty means that every focal length is trusted, which is how
+    /// [`Correspondences::new`] starts; a read gives one prior per camera model, which
+    /// `DatasetBuilder::intrinsic_priors` takes.
+    pub intrinsic_priors: Vec<IntrinsicPrior>,
     /// The views, in ascending ID order.
     pub views: Vec<ViewRecord>,
     /// The keypoints of each view, in view order and feature order.
@@ -49,8 +54,8 @@ pub struct Correspondences {
 }
 
 impl Correspondences {
-    /// Views with their keypoints, no matches, uncalibrated cameras, and no ground truth, in an
-    /// unknown length unit.
+    /// Views with their keypoints, no matches, uncalibrated cameras with trusted focal lengths
+    /// (no intrinsic priors), and no ground truth, in an unknown length unit.
     #[must_use]
     pub fn new(
         camera_models: Vec<Camera>,
@@ -60,6 +65,7 @@ impl Correspondences {
         Self {
             camera_models,
             calibrated_intrinsics: false,
+            intrinsic_priors: Vec::new(),
             views,
             keypoints,
             pairs: Vec::new(),
@@ -68,10 +74,21 @@ impl Correspondences {
         }
     }
 
-    /// Mark the camera models as known calibrations, or as initial guesses.
+    /// Mark the camera models as known calibrations, or as initial estimates.
     #[must_use]
     pub fn with_calibrated_intrinsics(mut self, calibrated: bool) -> Self {
         self.calibrated_intrinsics = calibrated;
+        self
+    }
+
+    /// Set the focal-length prior of each camera model, in camera-model order; none means that
+    /// every focal length is trusted.
+    #[must_use]
+    pub fn with_intrinsic_priors(
+        mut self,
+        priors: impl IntoIterator<Item = IntrinsicPrior>,
+    ) -> Self {
+        self.intrinsic_priors = priors.into_iter().collect();
         self
     }
 
@@ -99,8 +116,9 @@ impl Correspondences {
 
 /// Read the dataset at `path` as putative correspondences.
 ///
-/// The dataset must conform and declare the `dataset` profile. Camera models, views, pose
-/// blocks, and keypoints are read as [`read_view_graph`](crate::read_view_graph) reads them.
+/// The dataset must conform and declare the `dataset` profile. Camera models with their
+/// calibration and priors, views, pose blocks, and keypoints are read as
+/// [`read_view_graph`](crate::read_view_graph) reads them.
 /// Every match is kept with its distance, whatever its inlier flag; the flags, the `pairs`
 /// table, and pairs without matches are not read. The `gt_poses` rows, if any, become the
 /// ground truth, in the length unit of the manifest.
@@ -109,8 +127,8 @@ impl Correspondences {
 ///
 /// - [`Error::Invalid`] with every rule broken if the dataset does not conform, which covers a
 ///   required extension.
-/// - [`Error::Unsupported`] if the dataset lacks the `dataset` profile, mixes calibrated and uncalibrated cameras, or holds a keypoint, match, or pose the SfM types
-///   reject.
+/// - [`Error::Unsupported`] if the dataset lacks the `dataset` profile, mixes `calibration`
+///   cameras with others, or holds a keypoint, match, or pose the SfM types reject.
 /// - [`Error::Sfm`] if the SfM types reject a camera model.
 pub fn read_correspondences(
     path: impl AsRef<Path>,
@@ -154,6 +172,7 @@ pub fn read_correspondences(
     Ok(Correspondences {
         camera_models: views.models,
         calibrated_intrinsics: views.calibrated,
+        intrinsic_priors: views.priors,
         views: views.records,
         keypoints,
         pairs,
@@ -164,8 +183,10 @@ pub fn read_correspondences(
 
 /// Write `correspondences` as a new dataset at `path`.
 ///
-/// The dataset holds the camera models, the views, the keypoints of every view, and every match
-/// with a null inlier flag, so a reader verifies the pairs itself; it has no `pairs` table. With
+/// The dataset holds the camera models, with their `intrinsics_source` written as
+/// [`write_view_graph`](crate::write_view_graph) writes it, the views, the keypoints of every
+/// view, and every match with a null inlier flag, so a reader verifies the pairs itself; it has
+/// no `pairs` table. With
 /// ground truth it also holds `gt_poses` and declares the `benchmark` profile besides `dataset`,
 /// which then needs a distinct image for each view with a ground-truth pose. Lengths are
 /// labeled with `length_unit`, unless `options` relabels them.
@@ -173,7 +194,8 @@ pub fn read_correspondences(
 /// # Errors
 ///
 /// - [`Error::Exists`] if `path` exists.
-/// - [`Error::Unsupported`] if the keypoints are not one list per view, or fails like
+/// - [`Error::Unsupported`] if the keypoints are not one list per view or the intrinsic priors
+///   neither empty nor one per camera model, or fails like
 ///   [`write_view_graph`](crate::write_view_graph).
 /// - [`Error::Invalid`] if the tables would break a rule, such as a match of an unknown feature.
 /// - [`Error::Io`] or [`Error::Encoding`] if the files cannot be written; nothing is published.
@@ -198,6 +220,7 @@ pub fn write_correspondences(
             &correspondences.camera_models,
             views,
             correspondences.calibrated_intrinsics,
+            &correspondences.intrinsic_priors,
         )?,
     );
     insert(&mut tables, views_table(views, options)?);

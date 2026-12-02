@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use arrow_array::Array;
 
 use super::rule::{Rule, Violation};
-use super::schema::{Bound, CAMERA_MODELS, LType, PAIR_MODELS, SCHEMA};
+use super::schema::{Bound, CAMERA_MODELS, INTRINSICS_SOURCES, LType, PAIR_MODELS, SCHEMA};
 use super::table::{Table, Values};
 
 /// Tolerance on ‖RᵀR − I‖_F and |det R − 1| (§4).
@@ -402,7 +402,8 @@ fn table_rules(table: &Table) -> Vec<Violation> {
 const CAMERA_COLUMNS: [&str; 10] = ["fx", "fy", "cx", "cy", "k1", "k2", "k3", "k4", "p1", "p2"];
 const INTRINSICS: &[&str] = &["fx", "fy", "cx", "cy"];
 
-/// §6: the columns each model uses, the prefix rule, and the spherical image size.
+/// §6: the columns each model uses, the prefix rule, the spherical image size, and the
+/// intrinsics source.
 fn camera_rules(table: &Table) -> Vec<Violation> {
     let ids = table.ints("id");
     let (widths, heights) = (table.ints("width"), table.ints("height"));
@@ -413,9 +414,16 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
         .iter()
         .map(|c| (*c, table.values(c)))
         .collect();
-    let (mut model_bad, mut columns_bad, mut prefix_bad, mut size_bad) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let sources = table.values("intrinsics_source");
+    let (mut model_bad, mut columns_bad, mut prefix_bad, mut size_bad, mut source_bad) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for row in 0..table.rows {
+        let model = models.str(row);
+        if let Some(source) = sources.and_then(|values| values.str(row))
+            && (!INTRINSICS_SOURCES.contains(&source) || model == Some("SPHERICAL"))
+        {
+            source_bad.push(ids[row]);
+        }
         let is_set = |c: &str| {
             coefficients
                 .iter()
@@ -426,7 +434,7 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
             .copied()
             .filter(|c| is_set(c))
             .collect();
-        let Some(model) = models.str(row).filter(|m| CAMERA_MODELS.contains(m)) else {
+        let Some(model) = model.filter(|m| CAMERA_MODELS.contains(m)) else {
             model_bad.push(ids[row]);
             continue;
         };
@@ -481,6 +489,13 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
             Rule::CameraSphericalSize,
             size_bad,
             "SPHERICAL needs an even width and height = width / 2".to_owned(),
+        ),
+        (
+            Rule::CameraIntrinsicsSource,
+            source_bad,
+            format!(
+                "intrinsics_source must be one of {INTRINSICS_SOURCES:?} or null, and null for SPHERICAL"
+            ),
         ),
     ] {
         if !ids.is_empty() {

@@ -7,10 +7,11 @@
 //! manifest.json ──> §3 checks ──> content hash
 //!        │
 //!        v
-//! each listed table ──> §8 file checks ──> structural checks ──> table hash
-//!        │                                 (a failing table is broken)
+//! each listed table ──> §8 file checks ──> structural checks ──> table hash ──> upgrade
+//!        │               (the schema of the   (a failing table is broken)    (an earlier
+//!        │                manifest's version)                                  version only)
 //!        v
-//! table rules and cross-table rules over the unbroken §5 tables
+//! table rules and cross-table rules over the unbroken §5 tables, in the current version
 //! ```
 
 pub(crate) mod checks;
@@ -22,6 +23,7 @@ mod read;
 mod rule;
 pub(crate) mod schema;
 pub(crate) mod table;
+pub(crate) mod version;
 pub(crate) mod write;
 
 #[cfg(test)]
@@ -36,8 +38,9 @@ pub use rule::{Rule, Violation};
 use checks::{Broken, Tables};
 use manifest::Manifest;
 
-/// The version of the OMVG format specification this crate implements.
-pub const FORMAT_VERSION: &str = "0.1-draft";
+/// The version of the OMVG format specification this crate implements and writes. The readers
+/// also read every earlier version, `0.1-draft`, and upgrade it in memory.
+pub const FORMAT_VERSION: &str = "0.2";
 
 /// A dataset as loaded: its manifest when the manifest passed §3, the tables that loaded and
 /// passed their structural checks, and every rule broken.
@@ -71,7 +74,8 @@ pub(crate) fn load(root: &Path) -> Loaded {
     let mut tables = Tables::new();
     let mut broken = Broken::new();
     for entry in &manifest.tables {
-        let problems = match read::load_table(root, &entry.name, entry.rows) {
+        let spec = manifest.version.table_spec(&entry.name);
+        let problems = match read::load_table(root, &entry.name, spec, entry.rows) {
             Ok(table) => {
                 let problems = checks::structural_checks(&table);
                 if problems.is_empty() {
@@ -82,7 +86,7 @@ pub(crate) fn load(root: &Path) -> Loaded {
                             "table hash does not match the manifest",
                         ));
                     }
-                    tables.insert(entry.name.clone(), table);
+                    tables.insert(entry.name.clone(), manifest.version.upgrade(table));
                 }
                 problems
             }

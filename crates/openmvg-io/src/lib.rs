@@ -8,9 +8,11 @@
 //! content hashes that any implementation can verify. This crate reads and writes it
 //! for the `openmvg-sfm` types, so a prepared view graph or a finished reconstruction can be
 //! stored, shared with other tools, and read back with its geometry intact. The normative text
-//! is the OMVG format specification, version `0.1-draft`, at `docs/format/OMVG_FORMAT_SPEC.md`
+//! is the OMVG format specification, version `0.2`, at `docs/format/OMVG_FORMAT_SPEC.md`
 //! in the [repository](https://github.com/openMVG/openmvg-rs). The format is a draft and may
-//! change before version 1.0.
+//! change before version 1.0. The readers also read datasets of the earlier version
+//! `0.1-draft`, checked under its own rules and upgraded in memory as section 3.1 of the
+//! specification states; the writers write only `0.2`.
 //!
 //! A dataset declares one or more *profiles*, and each profile names the tables it must hold
 //! besides the cameras and views: `dataset` holds keypoints, and optionally matches and pairs;
@@ -133,6 +135,16 @@
 //! | `ViewGraph` | Cameras, views, keypoints, matches, and the inlier flags and two-view model of each verified pair | Pair weights, which the front end sets to one and the reader sets back to one; the extraction method |
 //! | Both | Image files, when written and read with the same image root | The root seed and a reconstruction's engine, which [`ReadOptions`] gives; an image source that is not a file, which reads back as a file path |
 //!
+//! Each camera's `intrinsics_source` records where its values come from: `calibration` when the
+//! value has calibrated intrinsics, and otherwise `guess` for a camera model whose focal-length
+//! prior is `IntrinsicPrior::Guess` and `metadata` for the others; a spherical camera records
+//! none. A calibration has no guessed focal length, so a value with calibrated intrinsics and a
+//! `Guess` prior is refused. Read back, a dataset has calibrated intrinsics unless some
+//! non-spherical camera is not `calibration`, so a dataset of spherical cameras only has them, and
+//! is refused when only some are; `guess` reads as `IntrinsicPrior::Guess`, and `metadata` or null
+//! as `IntrinsicPrior::Trusted`. A `0.1-draft` camera records `calibrated` instead, which reads as
+//! `calibration` when true, and as a trusted focal length when false or null.
+//!
 //! ## What the tables hold
 //!
 //! Each table is one Parquet file, which any Parquet reader opens. Pixels follow this library's
@@ -141,7 +153,7 @@
 //!
 //! | Table | One row per | Main columns |
 //! |---|---|---|
-//! | `cameras` | set of intrinsics, shared by the views that use it | `model`, `width`, `height`, `fx`, `fy`, `cx`, `cy`, distortion |
+//! | `cameras` | set of intrinsics, shared by the views that use it | `model`, `width`, `height`, `fx`, `fy`, `cx`, `cy`, distortion, `intrinsics_source` |
 //! | `views` | view | `camera_id`, `pose_id`, `image`, the path below the image root |
 //! | `poses` | registered pose, which several views can share | `rotation`, `center` |
 //! | `points` | 3D point | `xyz`, `error_px` |

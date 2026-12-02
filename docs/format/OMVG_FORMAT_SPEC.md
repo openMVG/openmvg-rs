@@ -1,6 +1,6 @@
 # OMVG format specification
 
-**Version:** `0.1-draft`. Breaking changes are allowed until 1.0.
+**Version:** `0.2` (draft until 1.0). Breaking changes are allowed until 1.0.
 
 **Scope:** a compact, language-neutral format for sharing multi-view datasets, benchmarks, and
 sparse reconstructions: a JSON manifest plus one Parquet file per table.
@@ -60,7 +60,7 @@ scene.omvg/
 
 ```json
 {
-  "omvg": "0.1-draft",
+  "omvg": "0.2",
   "generator": "openmvg-io 0.1.0",
   "profiles": ["reconstruction"],
   "length_unit": "unknown",
@@ -85,7 +85,7 @@ scene.omvg/
 
 | Member | Required | Value |
 |---|---|---|
-| `omvg` | yes | The spec version the dataset conforms to: `"0.1-draft"`. |
+| `omvg` | yes | The spec version the dataset conforms to: `"0.2"`, or an earlier version (§3.1). |
 | `profiles` | yes | Non-empty array of profile names (§5), sorted ascending, without duplicates. |
 | `length_unit` | yes | `"unknown"` or `"meter"`. |
 | `extensions_used` | yes | Array of extension names (§9), sorted ascending, without duplicates; `[]` when none. |
@@ -112,17 +112,46 @@ Rules:
   evaluation aligns them by a similarity. A view without a `gt_poses` row has no ground truth.
 - Readers MUST ignore unknown top-level members. They MUST NOT reject a dataset because of its
   `generator` or `dataset` members.
-- **Versions.** `omvg` is `MAJOR.MINOR`, and readers accept every minor version of a major
-  version they implement. A minor version only adds tables, nullable columns, profiles, and
-  manifest members; readers ignore the profiles they do not know and check those they know.
-  Until 1.0, `omvg` MUST equal `0.1-draft` exactly, and readers MUST reject a profile name that
-  §5 does not define.
+- **Versions.** `omvg` is `MAJOR.MINOR`. Readers read the current version and every earlier
+  version; writers write only the current version, `0.2` for this text. Readers MUST reject a
+  version they do not know. Before 1.0, a version may change any rule, and readers MUST reject
+  a profile name that §5 does not define. From 1.0, readers accept every minor version of a
+  major version they implement: a minor version only adds tables, nullable columns, profiles,
+  and manifest members, and readers ignore the profiles they do not know and check those they
+  know.
 - Readers MUST reject a dataset whose `extensions_required` names an extension they do not
   implement.
 - Every table required by a declared profile MUST be listed. Writers list only §5 tables and
   tables defined by an extension in `extensions_used`. When `extensions_used` is empty, readers
   MUST reject a listed table that §5 does not define. Otherwise readers check a listed table they
   do not know as §9 describes; it counts toward `content_hash`.
+
+### 3.1 Reading earlier versions
+
+A reader checks a dataset of an earlier version under the rules of that version, then upgrades
+it in memory to the current version. A read never rewrites the files. The hashes are verified as
+written: `manifest_core` names the version the manifest declares (§7.4), and each table hashes
+the columns it stores (§7.3).
+
+`0.1-draft` is the only earlier version, and it differs from `0.2` in one column. Its `cameras`
+table has the column `calibrated`, BOOLEAN, nullable, instead of `intrinsics_source`: `true`
+when the parameters are a calibration that a reconstruction keeps fixed, `false` when they are
+an estimate or a starting value that it refines, and null when the producer does not know, for
+every model, `SPHERICAL` included. A column named `intrinsics_source` in a `0.1-draft` `cameras`
+table is checked and hashed as an extra column. Its values take no part in the conversion:
+the upgraded intrinsics source comes only from the legacy calibration flag and the camera model.
+
+The upgrade puts `intrinsics_source` in the place of `calibrated`:
+
+| `calibrated` | `intrinsics_source` |
+|---|---|
+| `true` | `calibration` |
+| `false` | `metadata` |
+| null | null |
+| any value, on a `SPHERICAL` camera | null (§6) |
+
+`0.1-draft` cannot say that a focal length is a placeholder, so an upgraded camera is never
+`guess`.
 
 ## 4. Conventions
 
@@ -187,8 +216,8 @@ appear in any dataset whose references it satisfies.
 
 ### 5.1 `cameras`: key `id`
 
-A `cameras` row is one set of intrinsic parameters. Views that share calibration share a row,
-and a dataset with per-image calibration has one row per view.
+A `cameras` row is one set of intrinsic parameters. Views that share intrinsics share a row,
+and a dataset with per-image intrinsics has one row per view.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -200,7 +229,7 @@ and a dataset with per-image calibration has one row per view.
 | `k1`, `k2`, `k3` | DOUBLE, nullable | radial coefficients |
 | `k4` | DOUBLE, nullable | fourth fisheye coefficient |
 | `p1`, `p2` | DOUBLE, nullable | tangential coefficients |
-| `calibrated` | BOOLEAN, nullable | whether the parameters are a known calibration (§6) |
+| `intrinsics_source` | STRING, nullable | where the parameter values come from: `calibration`, `metadata`, or `guess` (§6) |
 
 §6 states which columns each model uses.
 
@@ -320,7 +349,7 @@ it. An exact relative model is `essential` on unit bearings, or the `rotation`/`
   model; for example, COLMAP rejects pairs whose motion is a watermark (Appendix B). Converters
   MAY keep the source label in an extra column.
 - Model diagnostics such as residual statistics, inlier thresholds, or solver names are not part
-  of 0.1. Writers MAY store them in extra columns.
+  of this version. Writers MAY store them in extra columns.
 
 ### 5.9 `gt_poses`: key `view_id`
 
@@ -353,9 +382,20 @@ similarity, or by a rigid transform when both datasets use `meter`.
 - **Null and zero differ.** A null coefficient is not part of the model; `0.0` is a modeled term
   whose current value is zero. Self-calibration refines modeled terms and leaves absent ones
   out, so the distinction is part of the data.
-- **Calibrated cameras.** `calibrated` is `true` when the parameters come from a calibration
-  that a reconstruction SHOULD keep fixed, `false` when they are an estimate or a starting guess
-  that it may refine, and null when the producer does not know. It applies to every model.
+- **Intrinsics source.** `intrinsics_source` says where the parameter values come from, and so
+  which of them a reconstruction keeps fixed and which it estimates:
+  - `calibration`: every parameter was measured, for example with a calibration target, or is
+    the ground truth of a benchmark. A reconstruction SHOULD keep them fixed.
+  - `metadata`: the focal length comes from trusted capture information, such as EXIF, a sensor
+    or lens database, or a user entry, and the other parameters are nominal. A reconstruction
+    refines them.
+  - `guess`: the focal length is a placeholder, for example 1.2 times the image size, or an EXIF
+    focal length that could not be converted to pixels. A reconstruction should estimate it.
+  - null: the producer does not know; each consumer applies its own default.
+
+  Readers MUST reject any other value. The column MUST be null for `SPHERICAL`, which has no
+  parameter to estimate. In the `reconstruction` profile it records the source of the values the
+  reconstruction started from, not of the refined values it stores.
 - `fx` and `fy` MUST be positive.
 - `SPHERICAL` is the equirectangular model: `width` MUST be even and `height` MUST equal
   `width / 2`.
@@ -440,7 +480,7 @@ with no whitespace, members in this order, and each string written as `"`, its c
 `"`. The character rules of §3 leave nothing to escape. For example:
 
 ```text
-{"omvg":"0.1-draft","profiles":["reconstruction"],"length_unit":"unknown","extensions_used":[],"extensions_required":[]}
+{"omvg":"0.2","profiles":["reconstruction"],"length_unit":"unknown","extensions_used":[],"extensions_required":[]}
 ```
 
 ```text
@@ -554,7 +594,8 @@ logical types.
 
 A conforming reader:
 
-1. validates the manifest (§3), including member types, character sets, ordering, and `rows`;
+1. validates the manifest (§3), including member types, character sets, ordering, and `rows`,
+   and reads every earlier version as §3.1 states;
 2. rejects unknown required extensions and an unknown table when no extension is used (§3, §9);
 3. verifies `content_hash` and the hashes of the tables it uses (§7);
 4. checks the file types (§2), the file structure and page bounds, the codec, the Parquet types,
@@ -576,11 +617,16 @@ Test vectors live in [`testdata/`](testdata/):
 
 - `valid/<vector>/` holds conforming datasets. Each vector's manifest gives its table and content
   hashes, and every implementation MUST reproduce them; `expected.json` gives its description.
+  `reconstruction_0_1_draft` is a `0.1-draft` dataset with each value of `calibrated` and an
+  all-null extra column `intrinsics_source`. Its `expected.json` also gives, under `upgraded`,
+  the hashes of the dataset as read: the table hashes of the upgraded tables, and the content
+  hash with `0.2` in `manifest_core`, which is what writing the read dataset as `0.2` records.
+  Every implementation MUST reproduce them.
   Together the vectors cover every
   table and logical type, a nullable column with some nulls, an omitted all-null column, an
   empty table, `−0.0`, a non-ASCII image path, extra columns (one with nulls, one list-typed),
   a table of an unknown extension, every pair model including null, a pair with null `inlier`
-  flags, partial ground truth, and one camera of each model.
+  flags, partial ground truth, one camera of each model, and each `intrinsics_source` value.
   `reconstruction_plain` stores the values of `reconstruction` uncompressed, with plain
   encodings, one-row row groups, every all-null column present, and the columns in reverse
   order; both have the same hashes.
@@ -695,8 +741,13 @@ of the formulas above.
   | `RADIAL_FISHEYE` `f, cx, cy, k1, k2` | `FISHEYE`, `fx = fy = f`, `k1`, `k2` |
 
   COLMAP's fisheye models compute `θ = atan(r)` on normalized coordinates and so cover only rays
-  with `Z > 0`. COLMAP's `prior_focal_length` marks a trusted focal prior that COLMAP still
-  refines, not a calibration, so `calibrated` stays null.
+  with `Z > 0`.
+- **Intrinsics source.** COLMAP's `prior_focal_length` marks a focal length that COLMAP trusts
+  but still refines: `prior_focal_length = 1` gives `metadata`, and `0` gives `guess`. COLMAP
+  records no calibration, so a converted camera is never `calibration`. In the other direction,
+  write `prior_focal_length = 0` for `guess` and `1` otherwise. COLMAP has no per-camera flag
+  that keeps parameters fixed, so to keep `calibration` cameras fixed, run its mapper with
+  `ba_refine_focal_length`, `ba_refine_principal_point`, and `ba_refine_extra_params` set to 0.
 
 The pixel, pose, two-view matrix, pair model, and pair ID rules were checked on the corpus of
 Appendix C.

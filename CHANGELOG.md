@@ -59,6 +59,10 @@ solves again instead of rejecting its full bundle adjustment.
 
 #### `openmvg-sfm`
 
+- `ViewGraph::intrinsic_prior` and `Reconstruction::intrinsic_prior` return the focal-length
+  prior of a camera model, as `Dataset::intrinsic_prior` does, and
+  `ViewGraphParts::with_intrinsic_priors` and `ReconstructionParts::with_intrinsic_priors` set
+  it, so a graph or reconstruction rebuilt from its parts keeps which focal lengths are guesses.
 - `Frontend::with_skip_undecodable_images` leaves an image whose pixels cannot be decoded without
   features, instead of failing the build, and `FrontendReport::skipped_images` lists it; its view
   still counts in `FrontendReport::view_count`. It is off by default.
@@ -68,6 +72,23 @@ solves again instead of rejecting its full bundle adjustment.
   lists the pairs that failed before `seed`, with their errors.
 
 ### Changed
+
+#### `openmvg-io`
+
+- The OMVG format is version `0.2`, and `FORMAT_VERSION` says so. The `cameras` column
+  `calibrated` is replaced by `intrinsics_source` (`calibration`, `metadata`, `guess`, or null),
+  checked by the rule `camera.intrinsics_source`. The writers write only `0.2`; the readers and
+  `check` still read `0.1-draft` datasets, whose `calibrated` reads as `calibration` when true
+  and `metadata` when false, without rewriting them. A `0.1-draft` extra column named
+  `intrinsics_source` is checked and hashed like any extra column, then replaced by the upgraded
+  one, whatever it holds.
+- `write_view_graph`, `write_reconstruction`, and `write_correspondences` record each camera
+  model's focal-length prior as `guess` or `metadata`, and the readers return it, in
+  `ViewGraph::intrinsic_prior`, `Reconstruction::intrinsic_prior`, and the new
+  `Correspondences::intrinsic_priors`, which `Correspondences::new` leaves empty: every focal
+  length trusted. The writers refuse calibrated intrinsics with a guessed focal length. A
+  dataset reads as calibrated unless some non-spherical camera is not `calibration`, so a
+  dataset of spherical cameras only is calibrated.
 
 #### `openmvg-core`
 
@@ -186,6 +207,11 @@ solves again instead of rejecting its full bundle adjustment.
 
 #### `openmvg-sfm`
 
+- `Frontend::build`, `Frontend::build_with_report`, `ViewGraph::build`, and `Frontend::verify`
+  return the graph even when no pair passes geometric verification or the verified pairs yield
+  no tracks, so it can be saved and inspected; the report gives both counts. The engines refuse
+  such a graph with the error the front end gave, and `openmvg-sfm --matches-only` writes its
+  match set.
 - `openmvg_sfm::ba` re-exports `BundleView` and `BundleState`, which `BundleProblem::builder`
   and `Solution::try_new` take; a reconstruction's bundle adjustment problem has one view per
   registered view.
@@ -492,7 +518,8 @@ solves again instead of rejecting its full bundle adjustment.
 - `openmvg-sfm` writes a new `reconstruction.omvg` to `reconstruction.omvg.new` and replaces
   the previous dataset only once the write succeeded, where it deleted the previous dataset first:
   a failed write, such as an image name that is not UTF-8, lost both. A `reconstruction.omvg`
-  symlink is replaced, not followed.
+  symlink is replaced, not followed. It deletes only a dataset whose manifest names `openmvg-io`
+  as its generator, where it deleted any folder at that path holding a `manifest.json`.
 - `openmvg-sfm-configure` looks for an embedded EXIF thumbnail in JPEG files only. For a TIFF it
   loaded the whole file into memory to read the EXIF; a TIFF preview now comes from the regular
   decode. It reads only the JPEG's APP1 `Exif` segment, at most 64 KiB, where a crafted JPEG could

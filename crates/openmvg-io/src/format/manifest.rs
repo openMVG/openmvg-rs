@@ -7,11 +7,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use super::FORMAT_VERSION;
 use super::hash::{self, Digest32};
 use super::json::Json;
 use super::rule::{Rule, Violation};
 use super::schema::{self, PROFILES};
+use super::version::Version;
 use crate::LengthUnit;
 
 /// Members every manifest carries, in the order the specification lists them.
@@ -37,6 +37,8 @@ pub(crate) struct TableEntry {
 /// implements no extension, so the checks leave it empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Manifest {
+    /// The version the dataset conforms to, which sets the rules its tables follow.
+    pub(crate) version: Version,
     pub(crate) profiles: Vec<String>,
     pub(crate) length_unit: LengthUnit,
     pub(crate) extensions_used: Vec<String>,
@@ -56,8 +58,9 @@ impl Manifest {
                 .join(",")
         }
         format!(
-            "{{\"omvg\":\"{FORMAT_VERSION}\",\"profiles\":[{}],\"length_unit\":\"{}\",\
+            "{{\"omvg\":\"{}\",\"profiles\":[{}],\"length_unit\":\"{}\",\
              \"extensions_used\":[{}],\"extensions_required\":[]}}",
+            self.version.name(),
             strings(&self.profiles),
             self.length_unit.name(),
             strings(&self.extensions_used),
@@ -198,11 +201,13 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
         return Err(out);
     };
 
-    if omvg.as_str() != Some(FORMAT_VERSION) {
+    let version = omvg.as_str().and_then(Version::parse);
+    if version.is_none() {
+        let known: Vec<&str> = Version::READ.iter().map(|v| v.name()).collect();
         bad(
             &mut out,
             Rule::ManifestVersion,
-            format!("omvg must be {FORMAT_VERSION:?}, found {omvg:?}"),
+            format!("omvg must be one of {known:?}, found {omvg:?}"),
         );
     }
     let profiles = sorted_names(profiles, schema::is_name).filter(|p| !p.is_empty());
@@ -279,12 +284,20 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
         return Err(out);
     }
     let (
+        Some(version),
         Some(profiles),
         Some(length_unit),
         Some((extensions_used, _)),
         Some(tables),
         Some(content_hash),
-    ) = (profiles, length_unit, extensions, entries, content_hash)
+    ) = (
+        version,
+        profiles,
+        length_unit,
+        extensions,
+        entries,
+        content_hash,
+    )
     else {
         return Err(out);
     };
@@ -321,6 +334,7 @@ pub(crate) fn check_manifest(m: &Json) -> Result<Manifest, Vec<Violation>> {
         return Err(out);
     }
     Ok(Manifest {
+        version,
         profiles,
         length_unit,
         extensions_used,
@@ -344,7 +358,7 @@ mod tests {
 
     fn manifest(edit: impl FnOnce(&mut serde_json::Value)) -> String {
         let mut value = serde_json::json!({
-            "omvg": FORMAT_VERSION,
+            "omvg": super::super::FORMAT_VERSION,
             "profiles": ["dataset"],
             "length_unit": "unknown",
             "extensions_used": [],
