@@ -22,7 +22,7 @@ use openmvg_geometry::essential::EssentialMatrix;
 
 use super::ViewGraph;
 use crate::adapters::verification::unit_bearing;
-use crate::model::{PairGeometry, ViewRecord};
+use crate::model::{IntrinsicPrior, PairGeometry, ViewRecord};
 use crate::two_view::{InlierMask, ModelEvidence, PairMatches};
 use crate::workspace::builder::SfmWorkspaceBuilder;
 use crate::{Camera, FeatureSet, PairId, Result, SfmError, SfmWorkspace, ViewPair};
@@ -42,6 +42,7 @@ pub struct ViewGraphParts {
     keypoints: Vec<Vec<Keypoint>>,
     pairs: Vec<PartPair>,
     calibrated_intrinsics: bool,
+    intrinsic_priors: Option<Vec<IntrinsicPrior>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +69,7 @@ impl ViewGraphParts {
             keypoints,
             pairs: Vec::new(),
             calibrated_intrinsics: false,
+            intrinsic_priors: None,
         }
     }
 
@@ -95,6 +97,17 @@ impl ViewGraphParts {
         self.calibrated_intrinsics = calibrated;
         self
     }
+
+    /// Set the focal-length prior of each camera model, in camera-model order, as
+    /// [`DatasetBuilder::intrinsic_priors`](crate::DatasetBuilder::intrinsic_priors) does.
+    /// Every model is [`Trusted`](IntrinsicPrior::Trusted) without this call.
+    pub fn with_intrinsic_priors(
+        mut self,
+        priors: impl IntoIterator<Item = IntrinsicPrior>,
+    ) -> Self {
+        self.intrinsic_priors = Some(priors.into_iter().collect());
+        self
+    }
 }
 
 impl ViewGraph {
@@ -108,7 +121,8 @@ impl ViewGraph {
     ///
     /// Fails like [`crate::DatasetBuilder::build`] if the camera models or their assignment do
     /// not match the views. Otherwise fails with [`SfmError::InvalidInput`] if a view ID differs
-    /// from its position or the keypoint lists do not match the views; and, naming the pair, if
+    /// from its position, the keypoint lists do not match the views, or the intrinsic priors are
+    /// not one per camera model; and, naming the pair, if
     /// pairs are out of order, repeated, or reference unknown views, matches are unsorted,
     /// repeated, or reference unknown features, an inlier mask does not have one flag per
     /// match, a geometry is invalid, or a missing essential pose cannot be recovered.
@@ -120,17 +134,21 @@ impl ViewGraph {
             keypoints,
             pairs,
             calibrated_intrinsics,
+            intrinsic_priors,
         } = parts;
         check_parts(&views, &keypoints, &pairs)?;
 
-        let mut workspace = SfmWorkspaceBuilder::new()
+        let mut builder = SfmWorkspaceBuilder::new()
             .root_seed(root_seed)
             .image_meta(views.iter().map(|view| view.meta.clone()))
             .camera_models(cameras)
             .view_intrinsics(views.iter().map(|view| view.intrinsic_id))
             .view_poses(views.iter().map(|view| view.pose_id))
-            .imported_pairs(pairs.iter().map(|pair| pair.views))
-            .build()?;
+            .imported_pairs(pairs.iter().map(|pair| pair.views));
+        if let Some(priors) = intrinsic_priors {
+            builder = builder.intrinsic_priors(priors);
+        }
+        let mut workspace = builder.build()?;
         for (index, view_keypoints) in keypoints.into_iter().enumerate() {
             let pixels = view_keypoints
                 .iter()

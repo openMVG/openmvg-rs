@@ -235,6 +235,28 @@ fn graph_round_trips_through_its_parts() {
 }
 
 #[test]
+fn intrinsic_priors_pass_through_the_parts_and_default_to_trusted() {
+    use crate::model::IntrinsicPrior;
+
+    let default = ViewGraph::try_from_parts(parts()).unwrap();
+    assert_eq!(
+        default.intrinsic_prior(IntrinsicId::new(0)),
+        Some(IntrinsicPrior::Trusted)
+    );
+    assert_eq!(default.intrinsic_prior(IntrinsicId::new(1)), None);
+
+    let guessed =
+        ViewGraph::try_from_parts(parts().with_intrinsic_priors([IntrinsicPrior::Guess])).unwrap();
+    assert_eq!(
+        guessed.intrinsic_prior(IntrinsicId::new(0)),
+        Some(IntrinsicPrior::Guess)
+    );
+
+    let message = error_message(parts().with_intrinsic_priors([IntrinsicPrior::Guess; 2]));
+    assert!(message.contains("intrinsic priors"), "{message}");
+}
+
+#[test]
 fn unrecoverable_essential_pose_names_the_pair() {
     let pose = relative_pose(0, 2);
     let no_inliers = base_parts().with_pair(

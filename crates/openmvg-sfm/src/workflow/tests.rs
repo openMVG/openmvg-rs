@@ -110,11 +110,10 @@ fn frontend_skips_radial_calibration_without_unknown_distortion() {
         let dataset = noise_dataset(root.path(), &config);
         let progress = RecordingProgress::default();
 
-        assert!(
-            Frontend::default()
-                .build_with_report(&dataset, &progress)
-                .is_err()
-        );
+        let (_, report) = Frontend::default()
+            .build_with_report(&dataset, &progress)
+            .unwrap();
+        assert_eq!(report.verified_pair_count, 0);
         assert_eq!(progress.records(), rejected_progress(None));
     }
 }
@@ -565,29 +564,33 @@ fn prepared_engines_borrow_without_mutating_the_graph() {
     let incremental = Incremental::default().run_prepared(&graph);
     let global = Global::default().run_prepared(&graph);
 
-    assert!(matches!(
-        incremental,
-        Err(crate::SfmError::MissingPrerequisite { .. })
-    ));
-    assert!(matches!(
-        global,
-        Err(crate::SfmError::MissingPrerequisite { .. })
-    ));
+    assert!(matches!(incremental, Err(crate::SfmError::InvalidInput(_))));
+    assert!(matches!(global, Err(crate::SfmError::InvalidInput(_))));
     assert!(graph.validate().is_ok());
 }
 
+/// A graph whose pairs all fail verification is still built, so it can be saved and inspected;
+/// the engines refuse it.
 #[test]
-fn frontend_rejects_images_without_verified_pairs() {
+fn engines_refuse_a_graph_without_verified_pairs() {
     let root = tempfile::TempDir::new().unwrap();
     let dataset = noise_dataset(root.path(), &ImageDatasetConfig::default());
 
-    let error = Frontend::default().build(&dataset).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("none of the 3 image pairs passed geometric verification"),
-        "{error}"
-    );
+    let (graph, report) = Frontend::default()
+        .build_with_report(&dataset, &())
+        .unwrap();
+    assert_eq!((graph.pair_count(), report.verified_pair_count), (3, 0));
+    for error in [
+        Incremental::default().run_prepared(&graph).unwrap_err(),
+        Global::default().run_prepared(&graph).unwrap_err(),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("none of the 3 image pairs passed geometric verification"),
+            "{error}"
+        );
+    }
 }
 
 /// One view of a camera translating sideways past two interleaved bands of a textured scene at
@@ -678,10 +681,10 @@ fn frontend_cancellation_at_every_notification_stops_before_the_next_stage() {
     assert!(
         Frontend::default()
             .build_with_report(&dataset, &complete)
-            .is_err()
+            .is_ok()
     );
 
-    // Cancellation wins over the verification failure the uncanceled run reports.
+    // Cancellation stops the run at every notification, the last one included.
     for limit in 0..=complete.notification_count() {
         let progress = CancelAfter::new(limit);
         let error = Frontend::default()

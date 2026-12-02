@@ -104,6 +104,31 @@ fn parts_rebuild_the_points_their_observations_and_the_run_metadata() {
 }
 
 #[test]
+fn intrinsic_priors_pass_through_the_parts_and_default_to_trusted() {
+    use crate::model::IntrinsicPrior;
+
+    let point = Point3::new(0.0, 0.0, 5.0);
+    let with_point = || parts().with_point(point, observed(point, &[0, 1]));
+    let default = Reconstruction::try_from_parts(with_point()).unwrap();
+    assert_eq!(
+        default.intrinsic_prior(IntrinsicId::new(0)),
+        Some(IntrinsicPrior::Trusted)
+    );
+    assert_eq!(default.intrinsic_prior(IntrinsicId::new(1)), None);
+
+    let guessed =
+        Reconstruction::try_from_parts(with_point().with_intrinsic_priors([IntrinsicPrior::Guess]))
+            .unwrap();
+    assert_eq!(
+        guessed.intrinsic_prior(IntrinsicId::new(0)),
+        Some(IntrinsicPrior::Guess)
+    );
+
+    let message = error_of(with_point().with_intrinsic_priors([]));
+    assert!(message.contains("intrinsic priors"), "{message}");
+}
+
+#[test]
 fn reprojection_error_is_the_mean_pixel_distance() {
     let point = Point3::new(0.0, 0.0, 5.0);
     let mut observations = observed(point, &[0, 1]);

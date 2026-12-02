@@ -51,15 +51,15 @@ the stable API of `openmvg-sfm` and `openmvg-io`, so a library user can reproduc
 | `--output DIR`, `--colmap`, `--no-progress` | Output directory (default `images/sfm_output`, refused when it is a symbolic link), COLMAP text model, progress bars |
 
 The output directory receives `reconstruction.ply`, `reconstruction.omvg` (an OMVG dataset folder
-that `omvg validate` checks; the format is a 0.1 draft and may change before 1.0), `colmap/sparse/0`
-with `--colmap`, `intrinsic_report.json` (how each image got its initial camera), and
-`sfm_report.json` (schema version 1: the grouping, the images skipped because they could not be
-read or decoded, front end, seed, the engine's `RunReport`, counts, and timings; `view_count`
-includes the views of the images that could not be decoded). A run that writes into the same
-directory again replaces the previous outputs and prints a note that it does. The command prints
-how many images it registered out of those that decode, and how many it skipped, such as
-`3 of 4 decodable images registered, 1 skipped (undecodable)`, then one line per refined camera
-group, and exits with 1, after writing the reports, when the Global engine finds no
+that `omvg validate` checks; the format is the 0.2 draft and may change before 1.0),
+`colmap/sparse/0` with `--colmap`, `intrinsic_report.json` (how each image got its initial
+camera), and `sfm_report.json` (schema version 1: the grouping, the images skipped because they
+could not be read or decoded, front end, seed, the engine's `RunReport`, counts, and timings;
+`view_count` includes the views of the images that could not be decoded). A run that writes into
+the same directory again replaces the previous outputs and prints a note that it does. The
+command prints how many images it registered out of those that decode, and how many it skipped,
+such as `3 of 4 decodable images registered, 1 skipped (undecodable)`, then one line per refined
+camera group, and exits with 1, after writing the reports, when the Global engine finds no
 reconstruction.
 
 ## openmvg-sfm-configure

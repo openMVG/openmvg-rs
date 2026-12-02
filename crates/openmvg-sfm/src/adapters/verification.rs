@@ -1,21 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Calibrated two-view geometric verification: five-point Essential GenRANSAC with a
-//! homography degeneracy check.
+//! Calibrated two-view geometric verification: five-point Essential GenRANSAC.
+//!
+//! A pair passes when an essential matrix explains enough of its matches. A homography that
+//! explains them too (a planar scene, or a baseline whose parallax stays under the threshold, as in
+//! small images) does not make that essential matrix wrong, so it does not reject the pair. For
+//! cameras without a perspective model, a pair whose inliers one rotation explains as well (no
+//! measurable baseline) is rejected.
 
 use nalgebra::Matrix3;
 use openmvg_core::{
     NormalizedImageThreshold,
     camera::{Camera, CameraModel, PinholeCamera},
 };
-use openmvg_geometry::correspondence::{BearingCorrespondence, PixelCorrespondence};
+use openmvg_geometry::correspondence::BearingCorrespondence;
 use openmvg_geometry::essential::EssentialMatrix;
 use openmvg_geometry::essential::{
     estimate_essential_angular_guided as estimate_essential_genransac_angular,
     estimate_essential_guided as estimate_essential_genransac,
 };
-use openmvg_geometry::homography::estimate_homography as estimate_homography_genransac;
 use openmvg_geometry::residuals::{
     sampson_error_essential, sampson_error_essential_pinhole_squared,
 };
@@ -36,10 +40,9 @@ use openmvg_features::model::ExtractedFeatures;
 const MIN_ESSENTIAL_MATCHES: usize = 8;
 const CANONICAL_MIN_INLIERS: usize = 16;
 const CANONICAL_MIN_INLIER_RATIO: f64 = 0.10;
-const HOMOGRAPHY_DOMINANCE_RATIO: f64 = 0.95;
-const HOMOGRAPHY_MAX_ITERATIONS: usize = 256;
+const ROTATION_DOMINANCE_RATIO: f64 = 0.95;
 /// Stable identifier for the calibrated verification policy used by public pipelines.
-pub const CALIBRATED_VERIFIER_POLICY_ID: &str = "calibrated_genransac_e5_h_degeneracy_v1";
+pub const CALIBRATED_VERIFIER_POLICY_ID: &str = "calibrated_genransac_e5_v2";
 /// Stable identifier for the calibrated angular-residual verification policy.
 const CALIBRATED_ANGULAR_VERIFIER_POLICY_ID: &str =
     "calibrated_genransac_angular_e5_rotation_degeneracy_v1";
@@ -200,14 +203,12 @@ impl GeometricVerifier for CalibratedVerifier {
                 threshold,
                 residual,
             },
-            self.threshold_px,
         )
     }
 }
 
 struct PreparedCalibratedCorrespondences {
     ordered_match_indices: Vec<usize>,
-    perspective_pixel_corrs: Option<Vec<PixelCorrespondence>>,
     bearing_corrs: Vec<BearingCorrespondence>,
     min_focal: Option<f64>,
 }
@@ -254,9 +255,6 @@ fn prepare_calibrated_correspondences(
     let ordered_match_indices = match_indices_by_quality(matches);
     let perspective = perspective_pinhole(camera_i).zip(perspective_pinhole(camera_j));
     let mut bearing_corrs = Vec::with_capacity(ordered_match_indices.len());
-    let mut perspective_pixel_corrs = perspective
-        .as_ref()
-        .map(|_| Vec::with_capacity(ordered_match_indices.len()));
     for &match_index in &ordered_match_indices {
         let matched = &matches.as_slice()[match_index];
         let key_i = fi
@@ -282,21 +280,6 @@ fn prepare_calibrated_correspondences(
                 SfmError::InvalidInput(format!("failed to form bearing correspondence: {error}"))
             })?,
         );
-        if let (Some(pixel_corrs), Some((pinhole_i, pinhole_j))) =
-            (&mut perspective_pixel_corrs, perspective)
-        {
-            let virtual_i = pinhole_i.project(&bearing_i).map_err(|error| {
-                SfmError::InvalidInput(format!(
-                    "failed to form perspective verification pixel: {error}"
-                ))
-            })?;
-            let virtual_j = pinhole_j.project(&bearing_j).map_err(|error| {
-                SfmError::InvalidInput(format!(
-                    "failed to form perspective verification pixel: {error}"
-                ))
-            })?;
-            pixel_corrs.push(PixelCorrespondence::new(virtual_i, virtual_j));
-        }
     }
     let min_focal = perspective.map(|(pinhole_i, pinhole_j)| {
         pinhole_i
@@ -307,7 +290,6 @@ fn prepare_calibrated_correspondences(
     });
     Ok(PreparedCalibratedCorrespondences {
         ordered_match_indices,
-        perspective_pixel_corrs,
         bearing_corrs,
         min_focal,
     })
@@ -343,7 +325,6 @@ fn finish_calibrated_verification(
     min_inliers: usize,
     min_inlier_ratio: f64,
     policy: CalibratedPostprocessPolicy,
-    threshold_px: PixelThreshold,
 ) -> Result<VerificationVerdict> {
     if estimate
         .inliers
@@ -380,21 +361,13 @@ fn finish_calibrated_verification(
             ),
         ));
     }
-    if let Some(pixel_corrs) = &prepared.perspective_pixel_corrs {
-        if homography_dominates(pixel_corrs, estimate.inliers.len(), threshold_px, ctx.seed)? {
-            return Ok(rejected(
-                ctx,
-                matches,
-                VerificationRejectReason::HomographyDominant,
-                estimate.inliers.len(),
-                "homography support is indistinguishable from epipolar support",
-            ));
-        }
-    } else if bearing_rotation_dominates(
-        &prepared.bearing_corrs,
-        estimate.inliers,
-        policy.threshold.value(),
-    ) {
+    if prepared.min_focal.is_none()
+        && bearing_rotation_dominates(
+            &prepared.bearing_corrs,
+            estimate.inliers,
+            policy.threshold.value(),
+        )
+    {
         return Ok(rejected(
             ctx,
             matches,
@@ -560,40 +533,7 @@ fn bearing_rotation_dominates(
                 <= angular_threshold
         })
         .count();
-    rotation_support as f64 >= HOMOGRAPHY_DOMINANCE_RATIO * essential_inliers.len() as f64
-}
-
-fn homography_dominates(
-    correspondences: &[PixelCorrespondence],
-    essential_inliers: usize,
-    threshold_px: PixelThreshold,
-    seed: crate::RunSeed,
-) -> Result<bool> {
-    if correspondences.len() < 4 || essential_inliers == 0 {
-        return Ok(false);
-    }
-
-    // Homography residual combines forward and backward transfer distances.
-    // Multiplying by sqrt(2) gives each direction the same nominal pixel bound
-    // as the calibrated epipolar test.
-    let homography_threshold =
-        PixelThreshold::try_new(threshold_px.value() * std::f64::consts::SQRT_2)
-            .map_err(|error| SfmError::InvalidInput(error.to_string()))?;
-    let options = RobustOptions::default()
-        .with_confidence(0.99)
-        .with_max_draws(HOMOGRAPHY_MAX_ITERATIONS)
-        .with_seed(seed.derive("sfm/geometric-verification/homography-dominance/v1", &[]));
-    let result = estimate_homography_genransac(correspondences, homography_threshold, &options);
-    match result {
-        Ok(result) => Ok((result.inliers().len() as f64)
-            >= HOMOGRAPHY_DOMINANCE_RATIO * essential_inliers as f64),
-        Err(RobustError::NoValidModel { .. } | RobustError::AllSamplesDegenerate { .. }) => {
-            Ok(false)
-        }
-        Err(error) => Err(SfmError::InvalidInput(format!(
-            "homography degeneracy check failed: {error}"
-        ))),
-    }
+    rotation_support as f64 >= ROTATION_DOMINANCE_RATIO * essential_inliers.len() as f64
 }
 
 #[cfg(test)]
@@ -634,54 +574,6 @@ mod tests {
         .unwrap()
     }
 
-    fn planar_correspondences() -> Vec<PixelCorrespondence> {
-        (0..8)
-            .flat_map(|row| {
-                (0..8).map(move |column| {
-                    let first = Point2::new(40.0 + column as f64 * 60.0, 30.0 + row as f64 * 45.0);
-                    let second = Point2::new(first.x + 12.0 + 0.002 * first.y, first.y - 7.0);
-                    PixelCorrespondence::new(first, second)
-                })
-            })
-            .collect()
-    }
-
-    fn varying_depth_correspondences() -> Vec<PixelCorrespondence> {
-        let focal = 800.0;
-        (0..8)
-            .flat_map(|row| {
-                (0..8).map(move |column| {
-                    let x = -1.2 + column as f64 * 0.35;
-                    let y = -0.9 + row as f64 * 0.28;
-                    let z = 3.0 + ((row * 5 + column * 3) % 11) as f64 * 0.45;
-                    let first = Point2::new(focal * x / z + 320.0, focal * y / z + 240.0);
-                    let second = Point2::new(focal * (x - 0.5) / z + 320.0, focal * y / z + 240.0);
-                    PixelCorrespondence::new(first, second)
-                })
-            })
-            .collect()
-    }
-
-    fn pure_rotation_correspondences() -> Vec<PixelCorrespondence> {
-        let focal = 800.0;
-        let rotation = Rotation3::from_axis_angle(&Vector3::y_axis(), 0.12);
-        (0..8)
-            .flat_map(|row| {
-                (0..8).map(move |column| {
-                    let first = Point2::new(80.0 + column as f64 * 65.0, 60.0 + row as f64 * 45.0);
-                    let bearing =
-                        Vector3::new((first.x - 320.0) / focal, (first.y - 240.0) / focal, 1.0);
-                    let rotated = rotation * bearing;
-                    let second = Point2::new(
-                        focal * rotated.x / rotated.z + 320.0,
-                        focal * rotated.y / rotated.z + 240.0,
-                    );
-                    PixelCorrespondence::new(first, second)
-                })
-            })
-            .collect()
-    }
-
     #[test]
     fn canonical_policy_has_stable_explicit_units() {
         let verifier = CalibratedVerifier::default();
@@ -719,116 +611,75 @@ mod tests {
         assert!((angular.value() - (4.0_f64 / 800.0).atan()).abs() < 1e-15);
     }
 
+    /// A plane with low relief, seen with a real baseline in a small image: a homography explains
+    /// every match within the pixel threshold, yet the essential matrix still gives the true pose,
+    /// so the pair passes with it.
     #[test]
-    fn planar_support_is_detected_deterministically() {
-        let correspondences = planar_correspondences();
-        let threshold = PixelThreshold::try_new(2.0).unwrap();
-        let first = homography_dominates(
-            &correspondences,
-            correspondences.len(),
-            threshold,
-            17.into(),
-        )
-        .unwrap();
-        let second = homography_dominates(
-            &correspondences,
-            correspondences.len(),
-            threshold,
-            17.into(),
-        )
-        .unwrap();
-        assert!(first);
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn varying_depth_is_not_homography_dominant() {
-        let correspondences = varying_depth_correspondences();
-        assert!(
-            !homography_dominates(
-                &correspondences,
-                correspondences.len(),
-                PixelThreshold::try_new(2.0).unwrap(),
-                17.into(),
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn pure_rotation_is_homography_dominant() {
-        let correspondences = pure_rotation_correspondences();
-        assert!(
-            homography_dominates(
-                &correspondences,
-                correspondences.len(),
-                PixelThreshold::try_new(2.0).unwrap(),
-                23.into(),
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn rescued_candidate_cannot_bypass_planar_homography_guard() {
-        let correspondences = planar_correspondences();
-        let pixels_i = correspondences
-            .iter()
-            .map(|correspondence| correspondence.point1)
+    fn planar_scene_with_a_baseline_verifies_with_the_true_pose() {
+        let camera = Camera::Pinhole(PinholeCamera::try_new(600.0, 600.0, 383.5, 287.5).unwrap());
+        let rotation = Rotation3::from_euler_angles(0.02, -0.08, 0.01);
+        let center = Vector3::new(1.0, 0.1, 0.0);
+        let points = (0..12)
+            .flat_map(|row| {
+                (0..12).map(move |column| {
+                    let x = -3.0 + column as f64 * 0.55;
+                    let y = -2.2 + row as f64 * 0.4;
+                    let relief = 0.15 * (0.9 * x + 1.7 * y).sin();
+                    Vector3::new(x, y, 10.0 + relief)
+                })
+            })
             .collect::<Vec<_>>();
-        let pixels_j = correspondences
+        let pixels_i = points
             .iter()
-            .map(|correspondence| correspondence.point2)
+            .map(|point| camera.project(point).unwrap())
             .collect::<Vec<_>>();
-        let features_i = feature_fixture(&pixels_i);
-        let features_j = feature_fixture(&pixels_j);
-        let matches = identity_matches(correspondences.len());
-        let camera = Camera::Pinhole(PinholeCamera::try_new(800.0, 800.0, 320.0, 240.0).unwrap());
-        let prepared = prepare_calibrated_correspondences(
-            &features_i,
-            &features_j,
-            &matches,
-            &camera,
-            &camera,
+        let pixels_j = points
+            .iter()
+            .map(|point| camera.project(&(rotation * (point - center))).unwrap())
+            .collect::<Vec<_>>();
+        let pixel_corrs = pixels_i
+            .iter()
+            .zip(&pixels_j)
+            .map(|(&first, &second)| {
+                openmvg_geometry::correspondence::PixelCorrespondence::new(first, second)
+            })
+            .collect::<Vec<_>>();
+        let homography = openmvg_geometry::homography::estimate_homography(
+            &pixel_corrs,
+            PixelThreshold::try_new(4.0 * std::f64::consts::SQRT_2).unwrap(),
+            &RobustOptions::default().with_seed(5_u64),
         )
         .unwrap();
-        let model =
-            EssentialMatrix::try_new(Matrix3::new(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0))
-                .unwrap();
-        let inliers = (0..correspondences.len()).collect::<Vec<_>>();
-        let outcome = finish_calibrated_verification(
-            &VerificationContext {
-                pair: crate::ViewPair::new(crate::ViewId::new(0), crate::ViewId::new(1)),
-                view_i: crate::ViewId::new(0),
-                view_j: crate::ViewId::new(1),
-                seed: 23.into(),
-            },
-            &matches,
-            &prepared,
-            CalibratedEstimate {
-                model: &model,
-                inliers: &inliers,
-                iterations: 1,
-            },
-            16,
-            0.1,
-            CalibratedPostprocessPolicy {
-                policy_id: CALIBRATED_VERIFIER_POLICY_ID,
-                estimator_name: "GenRANSAC Essential test",
-                threshold: AngularThreshold::try_new(2.0 / 800.0).unwrap().into(),
-                residual: EssentialResidual::Angular,
-            },
-            PixelThreshold::try_new(2.0).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(homography.inliers().len(), points.len());
 
-        assert!(matches!(
-            outcome,
-            VerificationVerdict::Rejected {
-                reason: VerificationRejectReason::HomographyDominant,
-                ..
-            }
-        ));
+        let outcome = CalibratedVerifier::default()
+            .verify_pair(
+                &VerificationContext {
+                    pair: crate::ViewPair::new(crate::ViewId::new(0), crate::ViewId::new(1)),
+                    view_i: crate::ViewId::new(0),
+                    view_j: crate::ViewId::new(1),
+                    seed: 31.into(),
+                },
+                &feature_fixture(&pixels_i),
+                &feature_fixture(&pixels_j),
+                &identity_matches(points.len()),
+                &camera,
+                &camera,
+            )
+            .unwrap();
+        let VerificationVerdict::Accepted { model, .. } = outcome else {
+            panic!("a planar scene with a baseline should verify: {outcome:?}");
+        };
+        let pose = model.relative_pose().unwrap();
+        let rotation_error = (pose.rotation_source_to_target() * rotation.inverse()).angle();
+        let true_translation = -(rotation * center).normalize();
+        let translation_error = pose
+            .translation_source_to_target()
+            .dot(&true_translation)
+            .clamp(-1.0, 1.0)
+            .acos();
+        assert!(rotation_error.to_degrees() < 0.1, "{rotation_error}");
+        assert!(translation_error.to_degrees() < 1.0, "{translation_error}");
     }
 
     #[test]
@@ -849,7 +700,6 @@ mod tests {
         let matches = identity_matches(bearing_corrs.len());
         let prepared = PreparedCalibratedCorrespondences {
             ordered_match_indices: (0..bearing_corrs.len()).collect(),
-            perspective_pixel_corrs: None,
             bearing_corrs,
             min_focal: None,
         };
@@ -879,7 +729,6 @@ mod tests {
                 threshold: AngularThreshold::try_new(1e-8).unwrap().into(),
                 residual: EssentialResidual::Angular,
             },
-            PixelThreshold::FOUR_PIXELS,
         )
         .unwrap();
 
@@ -909,7 +758,6 @@ mod tests {
                 .unwrap();
 
         assert!(prepared.min_focal.is_none());
-        assert!(prepared.perspective_pixel_corrs.is_none());
         assert!(prepared.bearing_corrs.iter().all(|correspondence| {
             correspondence
                 .bearing1()
@@ -944,7 +792,6 @@ mod tests {
         .unwrap();
 
         assert!(prepared.min_focal.is_none());
-        assert!(prepared.perspective_pixel_corrs.is_none());
     }
 
     #[test]

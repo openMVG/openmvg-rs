@@ -81,6 +81,16 @@ impl Reconstruction {
         self.calibrated_intrinsics
     }
 
+    /// Focal-length prior one camera model started the run with, inherited from the
+    /// [`ViewGraph`](crate::ViewGraph); `None` for an unknown model.
+    #[must_use]
+    pub fn intrinsic_prior(
+        &self,
+        intrinsic: crate::IntrinsicId,
+    ) -> Option<crate::model::IntrinsicPrior> {
+        self.workspace.intrinsic_prior(intrinsic)
+    }
+
     /// Root seed of the run that produced this reconstruction; persisted in its file.
     #[must_use]
     pub const fn root_seed(&self) -> openmvg_core::RunSeed {

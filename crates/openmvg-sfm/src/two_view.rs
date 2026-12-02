@@ -774,9 +774,6 @@ pub enum VerificationRejectReason {
     LowInlierRatio,
     /// The correspondences are degenerate for the model.
     DegenerateGeometry,
-    /// A homography explains the matches as well as the epipolar model (planar scene or pure
-    /// rotation), so the relative pose is ambiguous.
-    HomographyDominant,
     /// A single bearing rotation explains as much support as the epipolar model.
     RotationOnlyDominant,
     /// No decomposition of the model puts the inliers in front of both cameras.

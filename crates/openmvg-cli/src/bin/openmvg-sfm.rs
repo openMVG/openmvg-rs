@@ -15,7 +15,8 @@
 //!
 //! The front end runs exactly once. Global SfM returns only a reconstruction whose rotations and
 //! translations pass its consistency checks; when there is none, the command writes its reports
-//! and fails.
+//! and fails. With `--matches-only`, the command stops after the front end and writes the
+//! ViewGraph as `matches.omvg`: keypoints, every putative match, and the verification result.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -29,9 +30,9 @@ use openmvg_core::camera::CameraModelType;
 use openmvg_io::WriteOptions;
 use openmvg_sfm::config::{GlobalSfmConfig, IncrementalSfmConfig};
 use openmvg_sfm::image::{
-    ImageDatasetConfig, ImageIntrinsicPolicy, ImageProject, discover_dataset_images,
-    find_calibration_file, image_size, load_pinhole_intrinsics_matrix, prepare_image_paths,
-    prepare_image_project,
+    ImageDatasetConfig, ImageIntrinsicPolicy, ImageIntrinsicReport, ImageProject,
+    discover_dataset_images, find_calibration_file, image_size, load_pinhole_intrinsics_matrix,
+    prepare_image_paths, prepare_image_project,
 };
 use openmvg_sfm::progress::{ConsoleProgress, SfmProgressSink};
 use openmvg_sfm::reports::{FinalRoute, FrontendReport, RunReport};
@@ -43,7 +44,7 @@ use serde::Serialize;
 
 type DynResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Layout version of `sfm_report.json`.
+/// Layout version of `sfm_report.json` and `matches_report.json`.
 const REPORT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Parser)]
@@ -140,6 +141,27 @@ struct Cli {
     #[arg(long)]
     colmap: bool,
 
+    /// Stop after the front end: write its keypoints, every putative match, and which matches
+    /// verification kept as `matches.omvg` (OMVG `dataset` profile), with `matches_report.json`,
+    /// and reconstruct nothing. The match set is written even when no pair passes verification.
+    #[arg(long, conflicts_with_all = ["engine", "self_calibrate", "colmap"])]
+    matches_only: bool,
+
+    /// Reconstruct from the cameras, keypoints, and putative matches of this OMVG dataset (as
+    /// `--matches-only` writes) instead of extracting and matching features: the matches are
+    /// verified again with these cameras. `images` is the folder the dataset's image paths are
+    /// relative to; the reconstruction keeps the same image paths. No image is read. A calibrated
+    /// dataset stays fixed.
+    #[arg(
+        long,
+        value_name = "DATASET",
+        conflicts_with_all = [
+            "matches_only", "project", "intrinsics", "share_intrinsics", "camera_model",
+            "focal_scale", "detector", "matcher", "density", "max_dimension"
+        ]
+    )]
+    matches: Option<PathBuf>,
+
     /// Hide the front-end progress bars, which are drawn on stderr only when it is a terminal.
     #[arg(long)]
     no_progress: bool,
@@ -235,6 +257,8 @@ impl DensityArg {
 enum Grouping {
     Exif(ImageDatasetConfig),
     Project(ImageProject),
+    /// The cameras of an OMVG dataset given with `--matches`.
+    Matches(PathBuf),
 }
 
 /// An image of the folder that could not be read or decoded and was left out.
@@ -253,7 +277,9 @@ struct SfmReport<'a> {
     self_calibrate: bool,
     grouping: &'a Grouping,
     skipped_images: &'a [SkippedImage],
-    frontend: Frontend,
+    /// The front end that extracted and matched the features; none for `--matches`, whose
+    /// stored matches were only verified again.
+    frontend: Option<Frontend>,
     frontend_report: &'a FrontendReport,
     final_route: FinalRoute,
     /// Views of the graph, including those of the images the front end could not decode.
@@ -263,6 +289,22 @@ struct SfmReport<'a> {
     reconstruction: &'a RunReport,
     frontend_seconds: f64,
     reconstruction_seconds: f64,
+    total_seconds: f64,
+}
+
+/// `matches_report.json`: what the front end ran and what it matched.
+#[derive(Serialize)]
+struct MatchesReport<'a> {
+    schema_version: u32,
+    seed: u64,
+    grouping: &'a Grouping,
+    skipped_images: &'a [SkippedImage],
+    frontend: Frontend,
+    frontend_report: &'a FrontendReport,
+    view_count: usize,
+    pair_count: usize,
+    verified_pair_count: usize,
+    frontend_seconds: f64,
     total_seconds: f64,
 }
 
@@ -341,12 +383,14 @@ fn write_json(path: &Path, value: &impl Serialize) -> DynResult<()> {
 
 /// Outputs a run writes into its output directory; finding any of them means a previous run
 /// wrote there.
-const RUN_OUTPUTS: [&str; 5] = [
+const RUN_OUTPUTS: [&str; 7] = [
     "sfm_report.json",
     "intrinsic_report.json",
     "reconstruction.ply",
     "reconstruction.omvg",
     "colmap",
+    "matches.omvg",
+    "matches_report.json",
 ];
 
 /// Whether `output_dir` already holds the outputs of a previous run.
@@ -379,7 +423,8 @@ fn create_output_dir(output: Option<&Path>, images: &Path) -> DynResult<PathBuf>
     };
     if holds_previous_run(&output_dir) {
         eprintln!(
-            "note: replacing the outputs of a previous run in {}",
+            "note: {} holds the outputs of a previous run; this run replaces the files it writes \
+             and keeps the others",
             output_dir.display()
         );
     }
@@ -388,31 +433,43 @@ fn create_output_dir(output: Option<&Path>, images: &Path) -> DynResult<PathBuf>
 }
 
 /// Write `reconstruction` as an OMVG dataset at `path`, replacing the OMVG dataset a previous run
-/// left there; any other existing path is refused.
+/// left there; any other existing path is refused, a folder holding someone else's
+/// `manifest.json` included.
 ///
 /// The dataset is written to the sibling `<path>.new` first, so a failed write keeps the previous
 /// dataset. Only then is the previous one removed, and the new one renamed into its place.
 /// Removing a symlink removes the link, never what it points to.
 fn replace_omvg(reconstruction: &Reconstruction, path: &Path, image_root: &Path) -> DynResult<()> {
+    replace_omvg_with(path, |staged| {
+        openmvg_io::write_reconstruction(
+            reconstruction,
+            staged,
+            &WriteOptions::new().with_image_root(image_root),
+        )
+    })
+}
+
+/// Publish the OMVG dataset that `write` writes at the path it is given, in place of `path`, as
+/// [`replace_omvg`] describes.
+fn replace_omvg_with(
+    path: &Path,
+    write: impl FnOnce(&Path) -> openmvg_io::Result<()>,
+) -> DynResult<()> {
     let mut staged_name = path
         .file_name()
         .ok_or_else(|| format!("{} names no directory", path.display()))?
         .to_owned();
     staged_name.push(".new");
     let staged = path.with_file_name(staged_name);
-    let replaces = path.join("manifest.json").is_file();
+    let replaces = written_by_openmvg_io(path);
     if !replaces && std::fs::symlink_metadata(path).is_ok() {
         return Err(openmvg_io::Error::Exists(path.to_path_buf()).into());
     }
     // A dataset staged by a run that stopped before its rename.
-    if staged.join("manifest.json").is_file() {
+    if written_by_openmvg_io(&staged) {
         std::fs::remove_dir_all(&staged)?;
     }
-    openmvg_io::write_reconstruction(
-        reconstruction,
-        &staged,
-        &WriteOptions::new().with_image_root(image_root),
-    )?;
+    write(&staged)?;
     if replaces {
         std::fs::remove_dir_all(path)?;
     }
@@ -424,6 +481,16 @@ fn replace_omvg(reconstruction: &Reconstruction, path: &Path, image_root: &Path)
         )
     })?;
     Ok(())
+}
+
+/// Whether `path` is an OMVG dataset whose manifest names `openmvg-io` as its generator, the only
+/// kind of folder a run deletes.
+fn written_by_openmvg_io(path: &Path) -> bool {
+    std::fs::read(path.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|manifest| manifest.get("generator")?.as_str().map(str::to_owned))
+        .is_some_and(|generator| generator.starts_with("openmvg-io "))
 }
 
 /// Write the PLY point cloud, the OMVG dataset and, with `colmap`, the COLMAP model of
@@ -517,17 +584,29 @@ fn image_summary(
     )
 }
 
-fn run(cli: Cli) -> DynResult<()> {
-    if !cli.focal_scale.is_finite() || cli.focal_scale <= 0.0 {
-        return Err("--focal-scale must be finite and positive".into());
-    }
-    // A project names its images, and one it names must be readable and decodable; a plain
-    // folder leaves out the files a failed copy or download left behind. Headers are checked
-    // here, and pixels once, by the front end.
-    let frontend = cli
-        .frontend()?
-        .with_skip_undecodable_images(cli.project.is_none());
-    let total_started = Instant::now();
+/// The verified graph a run reconstructs, and what preparing it recorded.
+struct Prepared {
+    graph: ViewGraph,
+    /// The front end that extracted and matched the features, if one ran.
+    frontend: Option<Frontend>,
+    frontend_report: FrontendReport,
+    frontend_seconds: f64,
+    /// Images left out, unreadable ones first counted in `unreadable_count`.
+    skipped_images: Vec<SkippedImage>,
+    unreadable_count: usize,
+    /// Folder the image paths of the outputs are relative to.
+    image_root: PathBuf,
+    grouping: Grouping,
+    intrinsic_report: Vec<ImageIntrinsicReport>,
+    self_calibrate: bool,
+}
+
+/// Group the images of the folder into cameras and run the front end on them.
+fn prepare_from_images(
+    cli: &Cli,
+    frontend: Frontend,
+    progress: &dyn SfmProgressSink,
+) -> DynResult<Prepared> {
     let mut image_paths = discover_dataset_images(&cli.images)?;
     let mut skipped_images = Vec::new();
     if cli.project.is_none() {
@@ -598,11 +677,6 @@ fn run(cli: Cli) -> DynResult<()> {
     }
     let self_calibrate = cli.self_calibrate.unwrap_or(default_self_calibrate);
 
-    let console_progress = (!cli.no_progress).then(ConsoleProgress::stderr);
-    let progress: &dyn SfmProgressSink = match &console_progress {
-        Some(console_progress) => console_progress,
-        None => &(),
-    };
     let frontend_started = Instant::now();
     let (graph, frontend_report) = frontend.build_with_report(&dataset, progress)?;
     let frontend_seconds = frontend_started.elapsed().as_secs_f64();
@@ -611,6 +685,136 @@ fn run(cli: Cli) -> DynResult<()> {
     skipped_images.extend(undecodable_images(&frontend_report, &image_paths));
     // Folder order, which is path order, whichever check left an image out.
     skipped_images.sort_by(|a, b| a.path.cmp(&b.path));
+    let image_root = image_paths[0]
+        .parent()
+        .unwrap_or(cli.images.as_path())
+        .to_path_buf();
+    Ok(Prepared {
+        graph,
+        frontend: Some(frontend),
+        frontend_report,
+        frontend_seconds,
+        skipped_images,
+        unreadable_count,
+        image_root,
+        grouping,
+        intrinsic_report,
+        self_calibrate,
+    })
+}
+
+/// Read the cameras, views, keypoints, and putative matches of the OMVG dataset `matches` and
+/// verify the matches again; no image is read.
+fn prepare_from_matches(
+    cli: &Cli,
+    frontend: Frontend,
+    matches: &Path,
+    progress: &dyn SfmProgressSink,
+) -> DynResult<Prepared> {
+    let set = openmvg_io::read_correspondences(
+        matches,
+        &openmvg_io::ReadOptions::new().with_image_root(&cli.images),
+    )?;
+    if set.calibrated_intrinsics && cli.self_calibrate == Some(true) {
+        return Err("a calibrated dataset stays fixed; drop --self-calibrate true".into());
+    }
+    let dataset = Dataset::builder()
+        .root_seed(cli.seed)
+        .image_meta(set.views.iter().map(|view| view.meta.clone()))
+        .camera_models(set.camera_models.iter().cloned())
+        .view_intrinsics(set.views.iter().map(|view| view.intrinsic_id))
+        .view_poses(set.views.iter().map(|view| view.pose_id))
+        .intrinsic_priors(set.intrinsic_priors.iter().copied())
+        .calibrated_intrinsics(set.calibrated_intrinsics)
+        .build()?;
+    let frontend_started = Instant::now();
+    let (graph, frontend_report) = frontend.verify(&dataset, set.keypoints, set.pairs, progress)?;
+    Ok(Prepared {
+        graph,
+        frontend: None,
+        frontend_report,
+        frontend_seconds: frontend_started.elapsed().as_secs_f64(),
+        skipped_images: Vec::new(),
+        unreadable_count: 0,
+        image_root: cli.images.clone(),
+        grouping: Grouping::Matches(matches.to_path_buf()),
+        intrinsic_report: Vec::new(),
+        self_calibrate: cli.self_calibrate.unwrap_or(!set.calibrated_intrinsics),
+    })
+}
+
+fn run(cli: Cli) -> DynResult<()> {
+    if !cli.focal_scale.is_finite() || cli.focal_scale <= 0.0 {
+        return Err("--focal-scale must be finite and positive".into());
+    }
+    // A project names its images, and one it names must be readable and decodable; a plain
+    // folder leaves out the files a failed copy or download left behind. Headers are checked
+    // here, and pixels once, by the front end.
+    let frontend = cli
+        .frontend()?
+        .with_skip_undecodable_images(cli.project.is_none());
+    let total_started = Instant::now();
+    let console_progress = (!cli.no_progress).then(ConsoleProgress::stderr);
+    let progress: &dyn SfmProgressSink = match &console_progress {
+        Some(console_progress) => console_progress,
+        None => &(),
+    };
+    let Prepared {
+        graph,
+        frontend: frontend_ran,
+        frontend_report,
+        frontend_seconds,
+        skipped_images,
+        unreadable_count,
+        image_root,
+        grouping,
+        intrinsic_report,
+        self_calibrate,
+    } = match &cli.matches {
+        Some(matches) => prepare_from_matches(&cli, frontend, matches, progress)?,
+        None => prepare_from_images(&cli, frontend, progress)?,
+    };
+    let image_root = image_root.as_path();
+    if cli.matches_only {
+        let output_dir = create_output_dir(cli.output.as_deref(), &cli.images)?;
+        let matches = output_dir.join("matches.omvg");
+        replace_omvg_with(&matches, |staged| {
+            openmvg_io::write_view_graph(
+                &graph,
+                staged,
+                &WriteOptions::new().with_image_root(image_root),
+            )
+        })?;
+        let report = MatchesReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            seed: cli.seed,
+            grouping: &grouping,
+            skipped_images: &skipped_images,
+            frontend,
+            frontend_report: &frontend_report,
+            view_count: graph.views().len(),
+            pair_count: graph.pair_count(),
+            verified_pair_count: graph.verified_pair_count(),
+            frontend_seconds,
+            total_seconds: total_started.elapsed().as_secs_f64(),
+        };
+        write_json(&output_dir.join("matches_report.json"), &report)?;
+        println!(
+            "{} views, {} matched pairs, {} verified, {:.2}s frontend",
+            report.view_count, report.pair_count, report.verified_pair_count, frontend_seconds
+        );
+        if report.verified_pair_count == 0 || frontend_report.track_count == 0 {
+            eprintln!(
+                "warning: no verified pair or no track; no engine can reconstruct from these matches"
+            );
+        }
+        println!(
+            "OMVG ({} draft format, may change before 1.0): {}",
+            openmvg_io::FORMAT_VERSION,
+            matches.display()
+        );
+        return Ok(());
+    }
     // The cameras entering reconstruction, after radial pre-calibration.
     let input_cameras = graph.camera_models().to_vec();
 
@@ -625,7 +829,6 @@ fn run(cli: Cli) -> DynResult<()> {
     // A failed export, such as a COLMAP export refusing an image name, is returned once the
     // reports are written, so that the run keeps them and the outputs written before it.
     let exported = if has_reconstruction {
-        let image_root = image_paths[0].parent().unwrap_or(cli.images.as_path());
         write_outputs(&reconstruction, &output_dir, image_root, cli.colmap)
     } else {
         Ok(())
@@ -637,7 +840,7 @@ fn run(cli: Cli) -> DynResult<()> {
         self_calibrate,
         grouping: &grouping,
         skipped_images: &skipped_images,
-        frontend,
+        frontend: frontend_ran,
         frontend_report: &frontend_report,
         final_route,
         view_count: reconstruction.view_count(),
@@ -676,7 +879,8 @@ fn run(cli: Cli) -> DynResult<()> {
     print_intrinsics(&reconstruction, &input_cameras, self_calibrate);
     println!("PLY: {}", output_dir.join("reconstruction.ply").display());
     println!(
-        "OMVG (0.1-draft format, may change before 1.0): {}",
+        "OMVG ({} draft format, may change before 1.0): {}",
+        openmvg_io::FORMAT_VERSION,
         output_dir.join("reconstruction.omvg").display()
     );
     Ok(())
@@ -868,6 +1072,269 @@ mod tests {
         Ok(())
     }
 
+    /// Images where no pair verifies still give a match set, to inspect or verify elsewhere.
+    #[test]
+    fn matches_only_writes_a_match_set_without_verified_pairs() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let blank = image::GrayImage::new(128, 128);
+        blank.save(root.path().join("left.png"))?;
+        blank.save(root.path().join("right.png"))?;
+        let output = root.path().join("output");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            root.path().as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--matches-only".as_ref(),
+            "--no-progress".as_ref(),
+        ])?)?;
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("matches_report.json"))?)?;
+        assert_eq!(report["pair_count"], 1);
+        assert_eq!(report["verified_pair_count"], 0);
+        assert!(openmvg_io::check(output.join("matches.omvg")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn matches_only_writes_every_putative_match_and_no_reconstruction() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view-{view}.png")), view)?;
+        }
+        let output = root.path().join("output");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--matches-only".as_ref(),
+            "--no-progress".as_ref(),
+        ])?)?;
+
+        assert!(!output.join("reconstruction.omvg").exists());
+        assert!(!output.join("sfm_report.json").exists());
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("matches_report.json"))?)?;
+        assert_eq!(report["view_count"], 3);
+        assert_eq!(report["pair_count"], 3);
+        let correspondences = openmvg_io::read_correspondences(
+            output.join("matches.omvg"),
+            &openmvg_io::ReadOptions::new(),
+        )?;
+        assert_eq!(correspondences.views.len(), 3);
+        assert!(
+            correspondences
+                .keypoints
+                .iter()
+                .all(|keypoints| !keypoints.is_empty())
+        );
+        assert!(
+            correspondences
+                .pairs
+                .iter()
+                .any(|(_, matches)| !matches.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_from_stored_matches_verifies_them_again_without_the_front_end() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view-{view}.png")), view)?;
+        }
+        let stored = root.path().join("stored");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            stored.as_os_str(),
+            "--matches-only".as_ref(),
+            "--no-progress".as_ref(),
+        ])?)?;
+        let output = root.path().join("output");
+        let matches = stored.join("matches.omvg");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--matches".as_ref(),
+            matches.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--no-progress".as_ref(),
+        ])?)?;
+
+        let stored_report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(stored.join("matches_report.json"))?)?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("sfm_report.json"))?)?;
+        assert_eq!(report["grouping"]["matches"], matches.display().to_string());
+        assert!(
+            report["frontend"].is_null(),
+            "no front end ran: {}",
+            report["frontend"]
+        );
+        assert_eq!(report["view_count"], 3);
+        assert_eq!(report["frontend_report"]["extracted_view_count"], 3);
+        assert_eq!(
+            report["frontend_report"]["raw_match_count"],
+            stored_report["frontend_report"]["raw_match_count"]
+        );
+        assert!(output.join("reconstruction.omvg/manifest.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_match_set_keeps_guessed_focal_lengths_as_guesses() -> DynResult<()> {
+        use openmvg_sfm::model::IntrinsicPrior;
+
+        // No EXIF and no K.txt: every camera group starts from a guessed focal length.
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view-{view}.png")), view)?;
+        }
+        let stored = root.path().join("stored");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            stored.as_os_str(),
+            "--matches-only".as_ref(),
+            "--no-progress".as_ref(),
+        ])?)?;
+        let matches = stored.join("matches.omvg");
+        let set = openmvg_io::read_correspondences(&matches, &openmvg_io::ReadOptions::new())?;
+        assert!(!set.calibrated_intrinsics);
+        assert!(!set.intrinsic_priors.is_empty());
+        assert!(
+            set.intrinsic_priors
+                .iter()
+                .all(|prior| *prior == IntrinsicPrior::Guess),
+            "{:?}",
+            set.intrinsic_priors
+        );
+
+        let output = root.path().join("output");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--matches".as_ref(),
+            matches.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--no-progress".as_ref(),
+        ])?)?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("sfm_report.json"))?)?;
+        assert_eq!(report["self_calibrate"], true);
+        // The reconstruction records the guesses its run started from.
+        let reconstruction = openmvg_io::read_reconstruction(
+            output.join("reconstruction.omvg"),
+            &openmvg_io::ReadOptions::new(),
+        )?
+        .reconstruction;
+        let priors: Vec<_> = (0..reconstruction.camera_models().len())
+            .map(|intrinsic| {
+                reconstruction.intrinsic_prior(openmvg_sfm::IntrinsicId::new(intrinsic))
+            })
+            .collect();
+        assert_eq!(
+            priors,
+            vec![Some(IntrinsicPrior::Guess); set.intrinsic_priors.len()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_calibrated_match_set_stays_calibrated_and_fixed() -> DynResult<()> {
+        let root = tempfile::TempDir::new()?;
+        let images = root.path().join("images");
+        std::fs::create_dir(&images)?;
+        for view in 0..3 {
+            save_banded_view(&images.join(format!("view-{view}.png")), view)?;
+        }
+        std::fs::write(images.join("K.txt"), "300 0 127.5\n0 300 95.5\n0 0 1\n")?;
+        let stored = root.path().join("stored");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--output".as_ref(),
+            stored.as_os_str(),
+            "--matches-only".as_ref(),
+            "--no-progress".as_ref(),
+        ])?)?;
+        let matches = stored.join("matches.omvg");
+        let set = openmvg_io::read_correspondences(&matches, &openmvg_io::ReadOptions::new())?;
+        assert!(set.calibrated_intrinsics);
+
+        let refused = run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--matches".as_ref(),
+            matches.as_os_str(),
+            "--self-calibrate".as_ref(),
+            "true".as_ref(),
+            "--output".as_ref(),
+            root.path().join("refused").as_os_str(),
+            "--no-progress".as_ref(),
+        ])?);
+        assert!(refused.is_err_and(|error| error.to_string().contains("stays fixed")));
+
+        let output = root.path().join("output");
+        run(Cli::try_parse_from([
+            "openmvg-sfm".as_ref(),
+            images.as_os_str(),
+            "--matches".as_ref(),
+            matches.as_os_str(),
+            "--output".as_ref(),
+            output.as_os_str(),
+            "--no-progress".as_ref(),
+        ])?)?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("sfm_report.json"))?)?;
+        assert_eq!(report["self_calibrate"], false);
+        let reconstruction = openmvg_io::read_reconstruction(
+            output.join("reconstruction.omvg"),
+            &openmvg_io::ReadOptions::new(),
+        )?;
+        assert!(reconstruction.reconstruction.has_calibrated_intrinsics());
+        Ok(())
+    }
+
+    #[test]
+    fn matches_exclude_the_front_end_and_grouping_flags() {
+        for flag in [
+            &["--matches-only"][..],
+            &["--detector", "sift"],
+            &["--max-dimension", "800"],
+            &["--intrinsics", "K.txt"],
+            &["--project", "p.json"],
+        ] {
+            let args = [&["openmvg-sfm", "images", "--matches", "m.omvg"][..], flag].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{flag:?}");
+        }
+    }
+
+    #[test]
+    fn matches_only_excludes_the_reconstruction_flags() {
+        for flag in [
+            &["--engine", "global"][..],
+            &["--colmap"],
+            &["--self-calibrate", "true"],
+        ] {
+            let args = [&["openmvg-sfm", "images", "--matches-only"][..], flag].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{flag:?}");
+        }
+    }
+
     /// COLMAP cuts an image name at its first space, so the export refuses such names; the run
     /// reports that and keeps its other outputs.
     #[test]
@@ -961,6 +1428,26 @@ mod tests {
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<std::io::Result<_>>()?;
         assert_eq!(names, ["reconstruction.omvg"]);
+        Ok(())
+    }
+
+    /// Only a dataset that openmvg-io wrote is replaced: a folder that merely holds a
+    /// `manifest.json` is refused and left as it was.
+    #[test]
+    fn a_folder_with_another_manifest_is_refused() -> DynResult<()> {
+        let reconstruction = one_view_reconstruction()?;
+        let root = tempfile::TempDir::new()?;
+        let dataset = root.path().join("reconstruction.omvg");
+        std::fs::create_dir(&dataset)?;
+        std::fs::write(dataset.join("manifest.json"), r#"{"name": "my web app"}"#)?;
+        std::fs::write(dataset.join("index.html"), "<html></html>")?;
+        let kept = dataset_files(&dataset)?;
+
+        let Err(error) = replace_omvg(&reconstruction, &dataset, Path::new("/data")) else {
+            return Err("a foreign folder was replaced".into());
+        };
+        assert!(error.to_string().contains("exists"), "{error}");
+        assert_eq!(dataset_files(&dataset)?, kept);
         Ok(())
     }
 
