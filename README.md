@@ -75,7 +75,7 @@ From Rust, use the library through the umbrella crate, which re-exports every la
 
 ```toml
 [dependencies]
-openmvg = { version = "0.1", features = ["sfm-image-io", "io"] }
+openmvg = { version = "0.2", features = ["sfm-image-io", "io"] }
 ```
 
 Reconstruct a folder of images, then save the points and cameras as a PLY point cloud and as

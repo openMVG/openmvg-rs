@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! openmvg = { version = "0.1", features = ["sfm-image-io", "io"] }
+//! openmvg = { version = "0.2", features = ["sfm-image-io", "io"] }
 //! ```
 //!
 //! ## Example

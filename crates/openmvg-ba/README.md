@@ -6,7 +6,7 @@ observed.
 
 ```toml
 [dependencies]
-openmvg-ba = "0.1"
+openmvg-ba = "0.2"
 ```
 
 Two fixed cameras see nine points; refine the points from a start 5 cm off on each axis, and

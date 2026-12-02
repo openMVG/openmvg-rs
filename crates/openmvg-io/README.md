@@ -6,10 +6,10 @@ Arrow and Parquet.
 
 ```toml
 [dependencies]
-openmvg-io = "0.1"
+openmvg-io = "0.2"
 # The example below also builds the reconstruction with these; add
 # `features = ["image-io"]` to openmvg-sfm to reconstruct a folder of images first.
-openmvg-sfm = "0.1"
+openmvg-sfm = "0.2"
 nalgebra = "0.35"
 ```
 

@@ -40,7 +40,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! openmvg-geometry = { version = "0.1", features = ["faer"] }
+//! openmvg-geometry = { version = "0.2", features = ["faer"] }
 //! ```
 //!
 //! Without `faer`, call [`average_rotations_dense`] with the same arguments; it suits small

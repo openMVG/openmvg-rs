@@ -100,7 +100,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! openmvg-features = { version = "0.1", default-features = false, features = ["libm"] }
+//! openmvg-features = { version = "0.2", default-features = false, features = ["libm"] }
 //! ```
 //!
 //! Randomized APIs take explicit seeds; the crate never reads host entropy. The binary Hamming

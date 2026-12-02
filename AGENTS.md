@@ -38,7 +38,7 @@ Ordinary root Cargo commands cover the supported v0.1 source crates via
 | `openmvg-io` | Reader, writer, and validator of the draft OMVG community format |
 | `openmvg-cli` | The `openmvg-sfm` command over the stable SfM facade; the `openmvg-sfm-configure` terminal app behind the non-default `tui` feature |
 
-All workspace packages use version `0.1.0`. Serialized v0.1 reports, ViewGraph
+All workspace packages use version `0.2.0`. Serialized v0.1 reports, ViewGraph
 files, and Reconstruction files use schema version `1`.
 
 ## Stable architecture

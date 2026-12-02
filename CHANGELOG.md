@@ -8,6 +8,8 @@ break the API. [MIGRATION.md](MIGRATION.md) states the compatibility rules.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 Bundle adjustment changes after 0.1.0: problems gain a view table and camera rigs,
 self-calibration accepts more problems, the linear solver choice no longer depends on the thread
 count, and multi-view solves no longer depend on the units of the scene. A rank-deficient solve

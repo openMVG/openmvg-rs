@@ -1932,7 +1932,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openmvg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "openmvg-core",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-ba"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "faer",
  "nalgebra",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "image",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "proptest",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-features"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "libm",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-geometry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "approx",
  "arrayvec",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-rs-python"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "numpy",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "openmvg-sfm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "indicatif",
