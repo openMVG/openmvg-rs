@@ -1020,12 +1020,19 @@ fn alp_extraction_matches_fixed_fixture_bits() {
     // This fixture covers anchor geometry, public scale, and descriptors for
     // the scale response operators, scale ownership and spatial competition
     // within one level of the anchor sigma.
-    // Transcendental implementations differ between std and libm, so these
-    // complete fingerprints are x86-64 regression locks for both profiles.
-    // Generated coefficient bits are covered independently on every target.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    // With `std`, transcendental functions come from the platform's C math
+    // library (glibc here); without it, from the pure-Rust libm, except where
+    // std's inherent methods shadow it in test builds (see `math_compat`). Each
+    // complete fingerprint is therefore a regression lock for x86-64 Linux with
+    // glibc. Generated coefficient bits are covered independently on every target.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu",
+        feature = "std"
+    ))]
     assert_eq!(hash, 0xd8d0_b617_f47d_58b4);
-    #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "std")))]
     assert_eq!(hash, 0xab38_f111_a08d_0466);
 }
 

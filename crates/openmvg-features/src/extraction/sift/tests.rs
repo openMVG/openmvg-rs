@@ -459,10 +459,16 @@ fn sift_output_fingerprint_is_stable() {
 
     assert_eq!(result.keypoints.len(), 21);
     // Standard-library and libm transcendental implementations differ in
-    // their final bits, so lock both supported x86-64 arithmetic profiles.
-    #[cfg(feature = "std")]
+    // their final bits, and std's come from the platform's C math library, so
+    // each fingerprint locks x86-64 Linux with glibc (see the ALP fingerprint test).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu",
+        feature = "std"
+    ))]
     assert_eq!(hash, 0x58b3_fef6_ecfa_040f);
-    #[cfg(not(feature = "std"))]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "std")))]
     assert_eq!(hash, 0x76f4_4c37_906d_6aa7);
 }
 
