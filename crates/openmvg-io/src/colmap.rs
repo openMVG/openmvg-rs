@@ -868,7 +868,7 @@ mod tests {
         let reconstruction = reconstruct(&engine_graph(), "incremental");
         for binary in ["cameras.bin", "images.bin", "points3D.bin"] {
             let scratch = tempfile::tempdir().unwrap();
-            let dir = scratch.path().join("sparse/0");
+            let dir = scratch.path().join("sparse").join("0");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(binary), "binary").unwrap();
 
