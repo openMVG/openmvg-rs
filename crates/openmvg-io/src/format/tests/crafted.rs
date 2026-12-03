@@ -15,7 +15,9 @@
 //! the test instead of exhausting the machine.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// A Thrift value in the compact protocol.
@@ -104,13 +106,17 @@ impl T {
 
 // Parquet enum values.
 pub(crate) const INT32: i32 = 1;
+#[cfg(unix)]
 pub(crate) const INT64: i32 = 2;
 const REQUIRED: i32 = 0;
 const OPTIONAL: i32 = 1;
 const REPEATED: i32 = 2;
+#[cfg(unix)]
 const DATA_PAGE: i32 = 0;
+#[cfg(unix)]
 const DICTIONARY_PAGE: i32 = 2;
 const PLAIN: i32 = 0;
+#[cfg(unix)]
 const RLE: i32 = 3;
 /// The converted types `MAP` and `LIST`.
 pub(crate) const CONVERTED_MAP: i32 = 1;
@@ -125,6 +131,7 @@ pub(crate) fn root(children: usize) -> T {
 }
 
 /// A required top-level primitive column.
+#[cfg(unix)]
 pub(crate) fn required(name: &str, physical: i32) -> T {
     T::Struct(vec![
         (1, T::I32(physical)),
@@ -157,6 +164,7 @@ pub(crate) fn nested(name: &str, converted: i32, physical: i32) -> [T; 3] {
 }
 
 /// A page header followed by its data, the page sizes being the data's length.
+#[cfg(unix)]
 fn page(kind: i32, header_field: i16, header: T, data: &[u8]) -> Vec<u8> {
     let size = data.len() as i32;
     let mut out = T::Struct(vec![
@@ -171,12 +179,14 @@ fn page(kind: i32, header_field: i16, header: T, data: &[u8]) -> Vec<u8> {
 }
 
 /// A plain dictionary page that claims `num_values` values over `data`.
+#[cfg(unix)]
 pub(crate) fn dictionary_page(num_values: i32, data: &[u8]) -> Vec<u8> {
     let header = T::Struct(vec![(1, T::I32(num_values)), (2, T::I32(PLAIN))]);
     page(DICTIONARY_PAGE, 7, header, data)
 }
 
 /// A plain version 1 data page of a required column, holding `num_values` values in `data`.
+#[cfg(unix)]
 pub(crate) fn data_page(num_values: i32, data: &[u8]) -> Vec<u8> {
     let header = T::Struct(vec![
         (1, T::I32(num_values)),
@@ -200,6 +210,7 @@ pub(crate) struct Chunk {
 
 impl Chunk {
     /// A chunk of the top-level column `name` holding `pages`.
+    #[cfg(unix)]
     pub(crate) fn of(name: &str, physical: i32, pages: Vec<u8>) -> Chunk {
         Chunk {
             physical,
@@ -268,6 +279,7 @@ pub(crate) fn file(schema: Vec<T>, rows: i64, groups: Vec<(i64, Vec<Chunk>)>) ->
 }
 
 /// Limits of a guarded test's child process.
+#[cfg(unix)]
 pub(crate) struct Limits {
     /// Address space, in GiB.
     pub(crate) memory_gib: u64,
@@ -278,12 +290,14 @@ pub(crate) struct Limits {
 }
 
 /// The environment variable that tells a child process which guarded test to run in place.
+#[cfg(unix)]
 const GUARDED: &str = "OPENMVG_IO_GUARDED_TEST";
 
 /// Run `body` as the test `test` of `module` (pass `module_path!()`) in a child process of
 /// this test binary under `limits`, and fail unless the child passes. The child runs the same
 /// test, which then calls `body` directly, with its temporary files in a directory this
 /// process removes. Skipped, with a note, where `sh` is unavailable.
+#[cfg(unix)]
 pub(crate) fn guarded(module: &str, test: &str, limits: Limits, body: impl FnOnce()) {
     let module = module.split_once("::").map_or(module, |(_, rest)| rest);
     let name = format!("{module}::{test}");
@@ -351,6 +365,7 @@ pub(crate) fn put(root: &Path, name: &str, bytes: &[u8]) {
 }
 
 /// Make a FIFO at `path` with the `mkfifo` program; false where it is unavailable.
+#[cfg(unix)]
 pub(crate) fn mkfifo(path: &Path) -> bool {
     Command::new("mkfifo")
         .arg(path)

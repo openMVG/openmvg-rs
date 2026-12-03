@@ -24,7 +24,9 @@ use crate::format::load;
 use crate::format::table::{Column, Table, Values};
 use crate::format::version::Version;
 use crate::format::write::ManifestFields;
-use crate::{Error, LengthUnit, ReadOptions, Rule, Violation, WriteOptions, check};
+use crate::{Error, LengthUnit, ReadOptions, WriteOptions, check};
+#[cfg(unix)]
+use crate::{Rule, Violation};
 
 const POINT_COUNT: usize = 24;
 

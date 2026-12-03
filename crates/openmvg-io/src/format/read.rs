@@ -516,7 +516,9 @@ pub(crate) fn load_table(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::crafted::{self, Chunk, INT32, INT64, Limits};
+    use super::super::tests::crafted::{self, INT32};
+    #[cfg(unix)]
+    use super::super::tests::crafted::{Chunk, INT64, Limits};
     use super::*;
 
     /// A table that §5 does not define, so that only the §8 checks apply.
