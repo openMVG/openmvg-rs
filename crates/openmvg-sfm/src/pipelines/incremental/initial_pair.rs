@@ -223,6 +223,15 @@ pub struct InitialPairScoreBreakdown {
     pub reasons: Vec<InitialPairReasonCode>,
 }
 
+/// A higher-ranked initial pair that failed to seed an Incremental run.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RejectedInitialPair {
+    /// The two views of the pair.
+    pub views: Vec<ViewId>,
+    /// The error that ended the attempt.
+    pub reason: String,
+}
+
 /// A qualitative property recorded for an initial-pair hypothesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -308,18 +317,24 @@ pub fn select_initial_pair(
         .ok_or(SfmError::NoInitialPairCandidate)
 }
 
-pub(crate) fn select_initial_pair_for_incremental(
+/// Every initial-pair hypothesis of the Incremental engine, best first.
+///
+/// # Errors
+///
+/// [`SfmError::NoInitialPairCandidate`] if no pair qualifies.
+pub(crate) fn initial_pair_candidates_for_incremental(
     workspace: &SfmWorkspace,
     config: &IncrementalSfmConfig,
-) -> crate::Result<InitialPairHypothesis> {
-    seed_candidates_with_registration_support(
+) -> crate::Result<Vec<InitialPairHypothesis>> {
+    let candidates = seed_candidates_with_registration_support(
         workspace,
         config.initial_pair(),
         config.min_registration_support(),
-    )?
-    .into_iter()
-    .next()
-    .ok_or(SfmError::NoInitialPairCandidate)
+    )?;
+    if candidates.is_empty() {
+        return Err(SfmError::NoInitialPairCandidate);
+    }
+    Ok(candidates)
 }
 
 fn best_pair_candidates(
@@ -591,7 +606,8 @@ mod tests {
             make_track(2, &[0, 2, 3]),
             make_track(3, &[0, 1, 2, 3]),
         ])
-        .expect("valid tracks");
+        .expect("valid tracks")
+        .into();
 
         let pair = workspace
             .pair_graph()

@@ -293,6 +293,22 @@ mod tests {
     }
 
     #[test]
+    fn a_derivative_that_overflows_is_not_finite_even_where_the_pixel_is() {
+        // A subnormal depth: the angles are finite, the derivatives scale with its reciprocal.
+        let camera = SphericalCamera::try_new(1024).unwrap();
+        let point = Vector3::new(0.0, 0.0, 1e-310);
+        assert!(
+            camera
+                .project(&point)
+                .is_ok_and(|pixel| pixel.coords.iter().all(|value| value.is_finite()))
+        );
+        assert_eq!(
+            camera.project_with_jacobian(&point),
+            Err(ProjectionError::NonFinite)
+        );
+    }
+
+    #[test]
     fn image_center_is_positive_camera_z() {
         let camera = SphericalCamera::try_new(1024).unwrap();
         let ray = camera.unproject(&camera.principal_point()).unwrap();

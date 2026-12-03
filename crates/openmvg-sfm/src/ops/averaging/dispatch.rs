@@ -202,6 +202,39 @@ pub(crate) fn run_global_translation_from_validated_rotations(
     )
 }
 
+/// Whether `translation_scope` solves the translations over exactly the edges that
+/// [`GlobalTranslationScope::AllActiveEdges`](crate::config::GlobalTranslationScope) solves them
+/// over, in the same order, so that both scopes pose the same translation problem.
+pub(crate) fn translation_scope_keeps_every_edge(
+    workspace: &SfmWorkspace,
+    rotations: ValidatedGlobalRotations<'_>,
+    min_translation_parallax_deg: Option<f64>,
+    translation_scope: crate::config::GlobalTranslationScope,
+    min_edge_isotropy: f64,
+) -> Result<bool> {
+    let domain = |scope| {
+        let (edges, models) = active_geometric_models(workspace)?;
+        translation_domain(
+            workspace,
+            rotations.estimates(),
+            edges,
+            models,
+            min_translation_parallax_deg,
+            scope,
+            min_edge_isotropy,
+        )
+    };
+    Ok(
+        match (
+            domain(crate::config::GlobalTranslationScope::AllActiveEdges),
+            domain(translation_scope),
+        ) {
+            (Ok(all), Ok(scoped)) => all == scoped,
+            _ => false,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_global_translation_from_domain(
     workspace: &mut SfmWorkspace,
@@ -213,13 +246,46 @@ fn run_global_translation_from_domain(
     translation_scope: crate::config::GlobalTranslationScope,
     min_edge_isotropy: f64,
 ) -> Result<GlobalAveragingReport> {
+    let active_pair_count = edges.len();
+    let (translation_edges, translation_models) = translation_domain(
+        workspace,
+        rotations,
+        edges,
+        models,
+        min_translation_parallax_deg,
+        translation_scope,
+        min_edge_isotropy,
+    )?;
+    let centers = solve_translation_on_active_graph(
+        translation_solver,
+        &translation_edges,
+        &translation_models,
+        rotations,
+    )?;
+
+    populate_pose_records(workspace, rotations, &centers)?;
+    let report = report_from_estimates(active_pair_count, rotations, &centers);
+    workspace.set_global_averaging(rotations.clone(), centers);
+    Ok(report)
+}
+
+/// The edges, and their models, that the translation solve of `translation_scope` uses.
+#[allow(clippy::too_many_arguments)]
+fn translation_domain(
+    workspace: &SfmWorkspace,
+    rotations: &RotationEstimates,
+    edges: Vec<PairEdge>,
+    models: Vec<GeometricModel>,
+    min_translation_parallax_deg: Option<f64>,
+    translation_scope: crate::config::GlobalTranslationScope,
+    min_edge_isotropy: f64,
+) -> Result<(Vec<PairEdge>, Vec<GeometricModel>)> {
     if edges.is_empty() {
         return Err(SfmError::MissingPrerequisite {
             prerequisite: "verified active pairs",
             method: "verify_pairs",
         });
     }
-    let active_pair_count = edges.len();
 
     // Rotation-only constraints end here. Translation, triangulation, and all
     // downstream metric stages receive only models carrying a full relative pose.
@@ -261,19 +327,7 @@ fn run_global_translation_from_domain(
     // Rotation-only evidence may connect several otherwise independent metric islands.
     // Keep that evidence in the full rotation field, but give translation averaging one
     // deterministic connected domain. Cameras outside it remain available for later growth.
-    let (translation_edges, translation_models) =
-        largest_translation_connected_domain(translation_edges, translation_models)?;
-    let centers = solve_translation_on_active_graph(
-        translation_solver,
-        &translation_edges,
-        &translation_models,
-        rotations,
-    )?;
-
-    populate_pose_records(workspace, rotations, &centers)?;
-    let report = report_from_estimates(active_pair_count, rotations, &centers);
-    workspace.set_global_averaging(rotations.clone(), centers);
-    Ok(report)
+    largest_translation_connected_domain(translation_edges, translation_models)
 }
 
 /// Adaptive soft conditioning of the active rotation graph, in edge order, from

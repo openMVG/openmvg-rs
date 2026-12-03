@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared separable Gaussian convolution for the ALP and SIFT scale spaces.
+//! Separable Gaussian convolution for the SIFT scale space. The ALP tests use it as the
+//! full-image reference that the streaming ALP blur must reproduce.
 //!
 //! Images are column-major, so the first pass runs along each contiguous column and the second
 //! combines corresponding samples of neighbouring columns; both stay cache-friendly without a
@@ -16,7 +17,7 @@ use nalgebra::DMatrix;
 use crate::math_compat::FloatExt as _;
 use crate::math_compat::expf;
 
-/// Shared Gaussian wrapper used by ALP and classic SIFT scale spaces.
+/// Normalized Gaussian kernel, truncated at 3σ, with its separable convolution.
 pub(crate) struct GaussianFilter {
     kernel_half: Vec<f32>,
 }
@@ -43,93 +44,73 @@ impl GaussianFilter {
         Self { kernel_half }
     }
 
+    /// Convolve a column-major image with the kernel along both axes.
     pub(crate) fn convolve_separable(&self, src: &DMatrix<f32>) -> DMatrix<f32> {
         let (rows, cols) = src.shape();
-        let mut temp = DMatrix::zeros(rows, cols);
         let mut dst = DMatrix::zeros(rows, cols);
-        convolve_separable_into(
-            src.as_slice(),
-            rows,
-            cols,
-            &self.kernel_half,
-            temp.as_mut_slice(),
-            dst.as_mut_slice(),
-        );
+        let len = rows * cols;
+        if len == 0 {
+            return dst;
+        }
+        let mut temp = vec![0.0f32; len];
+        let (src, temp, dst_lines) = (src.as_slice(), temp.as_mut_slice(), dst.as_mut_slice());
+        let kernel_half = self.kernel_half.as_slice();
+
+        // Columns are the contiguous lines.
+        let (line_len, line_count) = (rows, cols);
+        let radius = kernel_half.len() - 1;
+
+        #[cfg(feature = "parallel")]
+        let use_parallel = len >= 32 * 1024 && rayon::current_num_threads() > 1;
+        #[cfg(not(feature = "parallel"))]
+        let use_parallel = false;
+
+        #[cfg(feature = "parallel")]
+        if use_parallel {
+            use rayon::prelude::*;
+            temp.par_chunks_mut(line_len)
+                .with_min_len(8)
+                .enumerate()
+                .for_each_init(
+                    || vec![0.0f32; line_len + 2 * radius],
+                    |padded, (line, output)| {
+                        let source = &src[line * line_len..(line + 1) * line_len];
+                        convolve_contiguous_line(source, output, padded, kernel_half);
+                    },
+                );
+        }
+
+        if !use_parallel {
+            let mut padded = vec![0.0f32; line_len + 2 * radius];
+            for (line, output) in temp.chunks_mut(line_len).enumerate() {
+                let source = &src[line * line_len..(line + 1) * line_len];
+                convolve_contiguous_line(source, output, &mut padded, kernel_half);
+            }
+        }
+
+        #[cfg(feature = "parallel")]
+        if use_parallel {
+            use rayon::prelude::*;
+            dst_lines
+                .par_chunks_mut(line_len)
+                .with_min_len(8)
+                .enumerate()
+                .for_each(|(line, output)| {
+                    convolve_across_lines(temp, line_len, line_count, line, output, kernel_half);
+                });
+        }
+
+        if !use_parallel {
+            for (line, output) in dst_lines.chunks_mut(line_len).enumerate() {
+                convolve_across_lines(temp, line_len, line_count, line, output, kernel_half);
+            }
+        }
         dst
     }
 
     #[cfg(test)]
     pub(crate) fn kernel_half(&self) -> &[f32] {
         &self.kernel_half
-    }
-}
-
-/// Convolve a column-major image of `rows` x `cols` with the symmetric kernel `kernel_half` (the
-/// center tap followed by the positive half) into caller-owned scratch and output buffers.
-pub(crate) fn convolve_separable_into(
-    src: &[f32],
-    rows: usize,
-    cols: usize,
-    kernel_half: &[f32],
-    temp: &mut [f32],
-    dst: &mut [f32],
-) {
-    assert!(!kernel_half.is_empty());
-    let len = rows.saturating_mul(cols);
-    assert_eq!(src.len(), len);
-    assert_eq!(temp.len(), len);
-    assert_eq!(dst.len(), len);
-    if len == 0 {
-        return;
-    }
-
-    // Columns are the contiguous lines.
-    let (line_len, line_count) = (rows, cols);
-    let radius = kernel_half.len() - 1;
-
-    #[cfg(feature = "parallel")]
-    let use_parallel = len >= 32 * 1024 && rayon::current_num_threads() > 1;
-    #[cfg(not(feature = "parallel"))]
-    let use_parallel = false;
-
-    #[cfg(feature = "parallel")]
-    if use_parallel {
-        use rayon::prelude::*;
-        temp.par_chunks_mut(line_len)
-            .with_min_len(8)
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; line_len + 2 * radius],
-                |padded, (line, output)| {
-                    let source = &src[line * line_len..(line + 1) * line_len];
-                    convolve_contiguous_line(source, output, padded, kernel_half);
-                },
-            );
-    }
-
-    if !use_parallel {
-        let mut padded = vec![0.0f32; line_len + 2 * radius];
-        for (line, output) in temp.chunks_mut(line_len).enumerate() {
-            let source = &src[line * line_len..(line + 1) * line_len];
-            convolve_contiguous_line(source, output, &mut padded, kernel_half);
-        }
-    }
-
-    #[cfg(feature = "parallel")]
-    if use_parallel {
-        use rayon::prelude::*;
-        dst.par_chunks_mut(line_len)
-            .with_min_len(8)
-            .enumerate()
-            .for_each(|(line, output)| {
-                convolve_across_lines(temp, line_len, line_count, line, output, kernel_half);
-            });
-    }
-
-    if !use_parallel {
-        for (line, output) in dst.chunks_mut(line_len).enumerate() {
-            convolve_across_lines(temp, line_len, line_count, line, output, kernel_half);
-        }
     }
 }
 

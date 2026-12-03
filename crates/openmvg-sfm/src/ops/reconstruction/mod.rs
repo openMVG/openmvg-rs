@@ -226,6 +226,7 @@ mod triangulation;
 #[cfg(test)]
 use bundle::bundle_adjust_and_clean;
 pub(crate) use bundle::bundle_adjustment_problem;
+pub(crate) use bundle::{BundleAttempt, bundle_adjust_attempt};
 pub(crate) use bundle::{
     angular_regression_limit, bundle_adjust,
     bundle_adjust_and_clean_report_skipping_negligible_verification,
@@ -235,10 +236,12 @@ pub use cleanup::PoseSupportCleanupReport;
 pub(crate) use cleanup::release_matching_data;
 pub(crate) use cleanup::{LandmarkSupportCleanupReport, clean_outlier_landmark_support};
 pub(crate) use cleanup::{
-    refresh_primary_component, remove_underdetermined_poses, remove_unsupported_poses,
-    retain_posed_landmark_support, retain_primary_bundle_component,
+    refresh_primary_component, remove_poses, remove_underdetermined_poses,
+    remove_unsupported_poses, retain_posed_landmark_support, retain_primary_bundle_component,
 };
-pub(crate) use residual::{CameraResidualPolicy, camera_bearing_error_rad, camera_pixel_residual};
+#[cfg(test)]
+use residual::camera_pixel_residual;
+pub(crate) use residual::{CameraResidualPolicy, camera_bearing_error_rad};
 pub use track_growth::RetriangulationReport;
 pub(crate) use track_growth::retriangulate_incremental;
 pub(crate) use track_growth::{
@@ -246,9 +249,9 @@ pub(crate) use track_growth::{
 };
 #[cfg(feature = "unstable-internals")]
 pub use triangulation::IncrementalTriangulationReport;
+pub(crate) use triangulation::triangulate_incremental_for_views;
 pub(crate) use triangulation::triangulate_with_min_observations;
 pub use triangulation::{triangulate, triangulate_incremental};
-pub(crate) use triangulation::{triangulate_global_translation, triangulate_incremental_for_views};
 
 #[cfg(test)]
 mod tests;

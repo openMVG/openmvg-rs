@@ -31,6 +31,7 @@ ratatui = { workspace = true, optional = true }
 ratatui-image = { workspace = true, optional = true }
 
 [dev-dependencies]
+image = { workspace = true }
 tempfile = { workspace = true }
 
 # Binaries carry no rustdoc: `openmvg-sfm` would overwrite the docs of the `openmvg-sfm` library.

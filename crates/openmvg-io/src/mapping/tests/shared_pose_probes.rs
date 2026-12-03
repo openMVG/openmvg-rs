@@ -115,16 +115,4 @@ fn shared_pose_probe_omvg_preserves_two_intrinsics_on_one_pose() {
         fs::read(path.join("manifest.json")).unwrap(),
         fs::read(again.join("manifest.json")).unwrap(),
     );
-    eprintln!(
-        "SHARED_POSE_PROBE {}",
-        serde_json::json!({
-            "case": "omvg_round_trip",
-            "views": 3,
-            "physical_poses": 2,
-            "intrinsics": 2,
-            "observations": 9,
-            "same_pose_different_intrinsics": true,
-            "manifest_round_trip_equal": true,
-        })
-    );
 }

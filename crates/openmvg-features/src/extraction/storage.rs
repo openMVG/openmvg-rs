@@ -117,11 +117,18 @@ fn validate_finite_values(values: &[f32]) -> Result<(), DescriptorError> {
 // DescriptorStorage Trait
 // =============================================================================
 
+mod sealed {
+    /// Restricts [`DescriptorStorage`](super::DescriptorStorage) to the types of this crate.
+    pub trait Sealed {}
+    impl Sealed for super::F32Descriptor {}
+    impl Sealed for super::U8Descriptor {}
+}
+
 /// Storage of one 128-value descriptor: [`F32Descriptor`] or [`U8Descriptor`].
 ///
 /// The detectors' `extract_typed` methods are generic over it. `Element` is the stored value
-/// type, `f32` or `u8`.
-pub trait DescriptorStorage: Sized + Clone {
+/// type, `f32` or `u8`. The trait is sealed: these two types are its only implementations.
+pub trait DescriptorStorage: Sized + Clone + Send + sealed::Sealed {
     /// The descriptor dimension as a compile-time constant.
     const DIM: usize;
 
@@ -185,13 +192,6 @@ impl F32Descriptor {
     pub fn try_new(data: [f32; SIFT_DESCRIPTOR_DIM]) -> Result<Self, DescriptorError> {
         validate_finite_values(&data)?;
         Ok(Self { data })
-    }
-
-    /// Create a descriptor from a fixed-size array without validation.
-    ///
-    /// Crate-internal detector paths use this for values they produced.
-    pub(crate) fn new(data: [f32; SIFT_DESCRIPTOR_DIM]) -> Self {
-        Self { data }
     }
 
     /// Create a zero-initialized descriptor.

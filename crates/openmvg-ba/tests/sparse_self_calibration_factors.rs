@@ -3,16 +3,15 @@
 
 #![cfg(feature = "faer")]
 
+use openmvg_ba::kernel::multi_view::sparse::{SparseTopology, SparseWorkspaceOptions};
 use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
     multi_view::PixelObservation, multi_view::PointPrior, multi_view::PosePrior,
     multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
-    multi_view::self_calibration::SelfCalibrationWorkspace,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_grouped_dense_with_factors,
     multi_view::sparse::IterativeSchurOptions, multi_view::sparse::RetainedSchurMatvec,
-    multi_view::sparse::SparseSelfCalibrationWorkspace,
+    multi_view::sparse::SparseWorkspace,
     multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
 };
 use openmvg_ba::numerics::manifold;
@@ -124,7 +123,7 @@ fn perturbed(fixture: &Fixture) -> (Vec<RelativePose>, Vec<[f64; 3]>, Vec<Radial
 }
 
 #[test]
-fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
+fn grouped_sparse_backends_agree_with_fixed_blocks_and_unary_priors() {
     let fixture = fixture();
     let measurements =
         SelfCalibratingMeasurements::new(&fixture.observations, &fixture.point_offsets);
@@ -165,9 +164,6 @@ fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
         intrinsics: &intrinsic_priors,
     };
 
-    let mut dense_poses = initial_poses.clone();
-    let mut dense_points = initial_points.clone();
-    let mut dense_groups = initial_groups.clone();
     let mut sparse_poses = initial_poses.clone();
     let mut sparse_points = initial_points.clone();
     let mut sparse_groups = initial_groups.clone();
@@ -177,65 +173,78 @@ fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
     let mut recomputed_poses = initial_poses.clone();
     let mut recomputed_points = initial_points.clone();
     let mut recomputed_groups = initial_groups.clone();
-    let mut dense_workspace =
-        SelfCalibrationWorkspace::try_new(initial_poses.len(), initial_points.len())
-            .expect("small dense workspace must fit");
-    let mut sparse_workspace = SparseSelfCalibrationWorkspace::try_new_grouped(
-        initial_poses.len(),
-        initial_groups.len(),
-        &CAMERA_TO_GROUP,
-        measurements,
-        gauge,
-        fixed,
-    )
-    .expect("grouped sparse topology and fixed masks are valid");
-    let mut retained_workspace =
-        SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
+    let mut point_major_poses = initial_poses.clone();
+    let mut point_major_points = initial_points.clone();
+    let mut point_major_groups = initial_groups.clone();
+    let mut sparse_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
             initial_poses.len(),
             initial_groups.len(),
             &CAMERA_TO_GROUP,
             measurements,
             gauge,
-            fixed,
+        )
+        .with_fixed_blocks(fixed),
+        SparseWorkspaceOptions::direct(),
+    )
+    .expect("grouped sparse topology and fixed masks are valid");
+    let mut retained_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            initial_poses.len(),
+            initial_groups.len(),
+            &CAMERA_TO_GROUP,
+            measurements,
+            gauge,
+        )
+        .with_fixed_blocks(fixed),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Fused)
                 .with_maximum_iterations(300)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .expect("grouped retained topology and fixed masks are valid");
-    let mut recomputed_workspace =
-        SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
+        ),
+    )
+    .expect("grouped retained topology and fixed masks are valid");
+    let mut recomputed_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
             initial_poses.len(),
             initial_groups.len(),
             &CAMERA_TO_GROUP,
             measurements,
             gauge,
-            fixed,
+        )
+        .with_fixed_blocks(fixed),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Recomputed)
                 .with_maximum_iterations(300)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .expect("grouped recomputed topology and fixed masks are valid");
-    assert!(!recomputed_workspace.retains_cross_rows());
-
-    let dense = refine_ba_multi_view_self_calibrating_grouped_dense_with_factors(
-        &mut dense_poses,
-        &mut dense_points,
-        &mut dense_groups,
-        &CAMERA_TO_GROUP,
-        measurements,
-        gauge,
-        fixed,
-        priors,
-        &mut dense_workspace,
-        Options::l2(100),
-        NoiseModel::Unit,
+        ),
     )
-    .expect("dense grouped fixture is valid");
+    .expect("grouped recomputed topology and fixed masks are valid");
+    assert!(!recomputed_workspace.retains_cross_rows());
+    let mut point_major_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            initial_poses.len(),
+            initial_groups.len(),
+            &CAMERA_TO_GROUP,
+            measurements,
+            gauge,
+        )
+        .with_fixed_blocks(fixed),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads: 2 })
+                .with_maximum_iterations(300)
+                .with_exact_camera_rank_diagnostics(false),
+        ),
+    )
+    .expect("grouped point-major topology and fixed masks are valid");
+
     let sparse = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut sparse_poses,
         &mut sparse_points,
+        &mut [],
         &mut sparse_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -250,6 +259,7 @@ fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
     let retained = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut retained_poses,
         &mut retained_points,
+        &mut [],
         &mut retained_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -264,6 +274,7 @@ fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
     let recomputed = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut recomputed_poses,
         &mut recomputed_points,
+        &mut [],
         &mut recomputed_groups,
         &CAMERA_TO_GROUP,
         measurements,
@@ -275,37 +286,52 @@ fn grouped_sparse_direct_matches_dense_with_fixed_blocks_and_unary_priors() {
         NoiseModel::Unit,
     )
     .expect("recomputed grouped fixture is valid");
+    let point_major = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
+        &mut point_major_poses,
+        &mut point_major_points,
+        &mut [],
+        &mut point_major_groups,
+        &CAMERA_TO_GROUP,
+        measurements,
+        gauge,
+        fixed,
+        priors,
+        &mut point_major_workspace,
+        Options::l2(100),
+        NoiseModel::Unit,
+    )
+    .expect("point-major grouped fixture is valid");
 
-    assert!(dense.final_cost < dense.initial_cost, "{dense:#?}");
     assert!(sparse.final_cost < sparse.initial_cost, "{sparse:#?}");
     assert!(retained.final_cost < retained.initial_cost, "{retained:#?}");
     assert!(
         recomputed.final_cost < recomputed.initial_cost,
         "{recomputed:#?}"
     );
-    assert_relative_close(dense.final_cost, sparse.final_cost, 2e-7);
-    assert_relative_close(dense.final_rmse, sparse.final_rmse, 2e-7);
     assert_relative_close(sparse.final_cost, retained.final_cost, 2e-7);
     assert_relative_close(sparse.final_rmse, retained.final_rmse, 2e-7);
     assert_relative_close(sparse.final_cost, recomputed.final_cost, 2e-7);
     assert_relative_close(sparse.final_rmse, recomputed.final_rmse, 2e-7);
+    assert_relative_close(sparse.final_cost, point_major.final_cost, 2e-7);
+    assert_relative_close(sparse.final_rmse, point_major.final_rmse, 2e-7);
+    assert!(point_major.retained_camera_steps > 0, "{point_major:#?}");
 
-    assert_eq!(dense_poses[3], initial_poses[3]);
     assert_eq!(sparse_poses[3], initial_poses[3]);
     assert_eq!(retained_poses[3], initial_poses[3]);
     assert_eq!(recomputed_poses[3], initial_poses[3]);
-    assert_eq!(dense_points[0], initial_points[0]);
+    assert_eq!(point_major_poses[3], initial_poses[3]);
     assert_eq!(sparse_points[0], initial_points[0]);
     assert_eq!(retained_points[0], initial_points[0]);
     assert_eq!(recomputed_points[0], initial_points[0]);
-    assert_eq!(dense_groups[0], initial_groups[0]);
+    assert_eq!(point_major_points[0], initial_points[0]);
     assert_eq!(sparse_groups[0], initial_groups[0]);
     assert_eq!(retained_groups[0], initial_groups[0]);
     assert_eq!(recomputed_groups[0], initial_groups[0]);
+    assert_eq!(point_major_groups[0], initial_groups[0]);
 
     let baseline = norm(&initial_poses[1].translation);
-    assert_relative_close(norm(&dense_poses[1].translation), baseline, 2e-13);
     assert_relative_close(norm(&sparse_poses[1].translation), baseline, 2e-13);
+    assert_relative_close(norm(&retained_poses[1].translation), baseline, 2e-13);
 }
 
 #[test]
@@ -322,11 +348,16 @@ fn per_view_sparse_constructor_accepts_the_same_fixed_layout_contract() {
         intrinsics: &fixed_intrinsics,
         intrinsic_dimensions: &[],
     };
-    SparseSelfCalibrationWorkspace::try_new(
-        fixture.truth_poses.len(),
-        measurements,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        fixed,
+    SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            fixture.truth_poses.len(),
+            fixture.truth_poses.len(),
+            &[0, 1, 2, 3],
+            measurements,
+            ScaleGauge::FixedBaseline { camera: 1 },
+        )
+        .with_fixed_blocks(fixed),
+        SparseWorkspaceOptions::direct(),
     )
     .expect("per-view radial topology accepts pose, point, and intrinsic masks");
 }

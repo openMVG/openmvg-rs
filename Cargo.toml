@@ -29,7 +29,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -46,7 +46,6 @@ rand_core = { version = "0.6", default-features = false }
 rand_distr = { version = "0.4", default-features = false, features = ["alloc"] }
 num-traits = "0.2"
 rayon = "1.8"
-crossbeam-utils = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
@@ -77,12 +76,12 @@ arrow-select = { version = "60", default-features = false }
 
 # Workspace crates
 # Intra-workspace crates are pinned exactly and the eight supported crates release together.
-openmvg-core = { path = "crates/openmvg-core", version = "=0.1.0" }
-openmvg-geometry = { path = "crates/openmvg-geometry", version = "=0.1.0", default-features = false }
-openmvg-features = { path = "crates/openmvg-features", version = "=0.1.0", default-features = false }
-openmvg-ba = { path = "crates/openmvg-ba", version = "=0.1.0", default-features = false }
-openmvg-sfm = { path = "crates/openmvg-sfm", version = "=0.1.0", default-features = false }
-openmvg-io = { path = "crates/openmvg-io", version = "=0.1.0", default-features = false }
+openmvg-core = { path = "crates/openmvg-core", version = "=0.2.0" }
+openmvg-geometry = { path = "crates/openmvg-geometry", version = "=0.2.0", default-features = false }
+openmvg-features = { path = "crates/openmvg-features", version = "=0.2.0", default-features = false }
+openmvg-ba = { path = "crates/openmvg-ba", version = "=0.2.0", default-features = false }
+openmvg-sfm = { path = "crates/openmvg-sfm", version = "=0.2.0", default-features = false }
+openmvg-io = { path = "crates/openmvg-io", version = "=0.2.0", default-features = false }
 
 [profile.dev]
 opt-level = 1

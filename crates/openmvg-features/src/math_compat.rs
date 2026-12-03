@@ -26,11 +26,8 @@
 #[allow(dead_code)]
 pub(crate) trait FloatExt: Sized {
     fn ceil(self) -> Self;
-    fn exp(self) -> Self;
     fn floor(self) -> Self;
     fn ln(self) -> Self;
-    fn mul_add(self, multiplier: Self, addend: Self) -> Self;
-    fn powf(self, exponent: Self) -> Self;
     fn powi(self, exponent: i32) -> Self;
     fn rem_euclid(self, rhs: Self) -> Self;
     fn round(self) -> Self;
@@ -38,102 +35,47 @@ pub(crate) trait FloatExt: Sized {
 }
 
 #[cfg(not(feature = "std"))]
-macro_rules! impl_float_ext {
-    (
-        $float:ty,
-        $ceil:path,
-        $exp:path,
-        $floor:path,
-        $ln:path,
-        $mul_add:path,
-        $pow:path,
-        $round:path,
-        $sqrt:path
-    ) => {
-        impl FloatExt for $float {
-            #[inline(always)]
-            fn ceil(self) -> Self {
-                $ceil(self)
-            }
+impl FloatExt for f32 {
+    #[inline(always)]
+    fn ceil(self) -> Self {
+        libm::ceilf(self)
+    }
 
-            #[inline(always)]
-            fn exp(self) -> Self {
-                $exp(self)
-            }
+    #[inline(always)]
+    fn floor(self) -> Self {
+        libm::floorf(self)
+    }
 
-            #[inline(always)]
-            fn floor(self) -> Self {
-                $floor(self)
-            }
+    #[inline(always)]
+    fn ln(self) -> Self {
+        libm::logf(self)
+    }
 
-            #[inline(always)]
-            fn ln(self) -> Self {
-                $ln(self)
-            }
+    #[inline(always)]
+    fn powi(self, exponent: i32) -> Self {
+        libm::powf(self, exponent as f32)
+    }
 
-            #[inline(always)]
-            fn mul_add(self, multiplier: Self, addend: Self) -> Self {
-                $mul_add(self, multiplier, addend)
-            }
-
-            #[inline(always)]
-            fn powf(self, exponent: Self) -> Self {
-                $pow(self, exponent)
-            }
-
-            #[inline(always)]
-            fn powi(self, exponent: i32) -> Self {
-                $pow(self, exponent as $float)
-            }
-
-            #[inline(always)]
-            fn rem_euclid(self, rhs: Self) -> Self {
-                let remainder = self % rhs;
-                if remainder < 0.0 {
-                    remainder + rhs.abs()
-                } else {
-                    remainder
-                }
-            }
-
-            #[inline(always)]
-            fn round(self) -> Self {
-                $round(self)
-            }
-
-            #[inline(always)]
-            fn sqrt(self) -> Self {
-                $sqrt(self)
-            }
+    #[inline(always)]
+    fn rem_euclid(self, rhs: Self) -> Self {
+        let remainder = self % rhs;
+        if remainder < 0.0 {
+            remainder + rhs.abs()
+        } else {
+            remainder
         }
-    };
+    }
+
+    #[inline(always)]
+    fn round(self) -> Self {
+        libm::roundf(self)
+    }
+
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        libm::sqrtf(self)
+    }
 }
-
-#[cfg(not(feature = "std"))]
-impl_float_ext!(
-    f32,
-    libm::ceilf,
-    libm::expf,
-    libm::floorf,
-    libm::logf,
-    libm::fmaf,
-    libm::powf,
-    libm::roundf,
-    libm::sqrtf
-);
-
-#[cfg(not(feature = "std"))]
-impl_float_ext!(
-    f64,
-    libm::ceil,
-    libm::exp,
-    libm::floor,
-    libm::log,
-    libm::fma,
-    libm::pow,
-    libm::round,
-    libm::sqrt
-);
 
 #[cfg(feature = "std")]
 mod inner {

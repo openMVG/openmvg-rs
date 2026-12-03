@@ -450,7 +450,8 @@ pub(super) mod tests {
             )
             .expect("valid track"),
         ])
-        .expect("valid tracks");
+        .expect("valid tracks")
+        .into();
         for (view, pixel) in [
             Point2::new(32.0, 24.0),
             Point2::new(12.0, 24.0),
@@ -459,8 +460,7 @@ pub(super) mod tests {
         .into_iter()
         .enumerate()
         {
-            workspace
-                .feature_sets
+            std::sync::Arc::make_mut(&mut workspace.feature_sets)
                 .set(view, FeatureSet::try_new(vec![pixel]).unwrap())
                 .unwrap();
         }

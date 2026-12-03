@@ -6,8 +6,6 @@
 use crate::numerics::manifold::Rotation3;
 
 use super::super::RelativePose;
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::dense::DenseBundleAdjustmentWorkspace;
 use super::model::{ObservationModel, transform};
 use super::{
     BundleAdjustmentBlock, BundleAdjustmentPriors, FixedVariableBlocks,
@@ -15,28 +13,11 @@ use super::{
 };
 
 /// Two views are a complete bundle once the gauge anchors one and fixes the baseline: an initial
-/// pair whose camera model the pinhole two-view lowering cannot represent is solved here.
+/// pair is solved here.
 const MINIMUM_CAMERAS: usize = 2;
 const MINIMUM_POINTS: usize = 4;
 
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(super) fn problem(
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    model: ObservationModel<'_>,
-    gauge: ScaleGauge,
-    workspace: &DenseBundleAdjustmentWorkspace,
-) -> Result<(), MultiViewBundleAdjustmentError> {
-    problem_with_capacity(
-        poses,
-        points,
-        model,
-        gauge,
-        workspace.camera_capacity,
-        workspace.point_capacity,
-    )
-}
-
+#[cfg(feature = "unstable-internals")]
 pub(super) fn problem_with_capacity(
     poses: &[RelativePose],
     points: &[[f64; 3]],
@@ -66,6 +47,7 @@ pub(super) fn problem_with_capacity(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn problem_with_capacity_and_fixed(
     poses: &[RelativePose],
@@ -75,7 +57,7 @@ pub(super) fn problem_with_capacity_and_fixed(
     camera_capacity: usize,
     point_capacity: usize,
     fixed_points: &[bool],
-    legacy_anchor: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     camera_problem_with_fixed(
         poses,
@@ -83,7 +65,7 @@ pub(super) fn problem_with_capacity_and_fixed(
         model,
         gauge,
         fixed_points,
-        legacy_anchor,
+        implicit_anchor,
     )?;
     if poses.len() > camera_capacity {
         return Err(MultiViewBundleAdjustmentError::WorkspaceCameraCapacity {
@@ -105,6 +87,7 @@ pub(super) fn problem_with_capacity_and_fixed(
     Ok(())
 }
 
+#[cfg(feature = "unstable-internals")]
 pub(super) fn camera_problem(
     poses: &[RelativePose],
     point_count: usize,
@@ -120,7 +103,7 @@ fn camera_problem_with_fixed(
     model: ObservationModel<'_>,
     gauge: ScaleGauge,
     fixed_points: &[bool],
-    legacy_anchor: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     topology_with_fixed_points(
         poses.len(),
@@ -128,13 +111,14 @@ fn camera_problem_with_fixed(
         model,
         gauge,
         fixed_points,
-        legacy_anchor,
+        implicit_anchor,
     )?;
     validate_poses(poses)?;
-    if legacy_anchor && !anchor_is_identity(&poses[0]) {
+    model.validate_sensors()?;
+    if implicit_anchor && !anchor_is_identity(&poses[0]) {
         return Err(MultiViewBundleAdjustmentError::AnchorCameraNotIdentity);
     }
-    if !legacy_anchor
+    if !implicit_anchor
         && !matches!(gauge, ScaleGauge::Free)
         && poses[0]
             .translation
@@ -149,17 +133,6 @@ fn camera_problem_with_fixed(
             let baseline = norm(&poses[camera].translation);
             if !(baseline.is_finite() && baseline > 64.0 * f64::EPSILON) {
                 return Err(MultiViewBundleAdjustmentError::InvalidGaugeBaseline { camera });
-            }
-        }
-        ScaleGauge::FixedTranslationComponent { camera, component } => {
-            let value = poses[camera].translation[component.index()];
-            if !(value.is_finite() && value.abs() > 64.0 * f64::EPSILON) {
-                return Err(
-                    MultiViewBundleAdjustmentError::InvalidGaugeTranslationComponent {
-                        camera,
-                        component,
-                    },
-                );
             }
         }
     }
@@ -188,7 +161,8 @@ pub(super) fn triangulation_problem(
         });
     }
     model.validate(poses.len(), point_count)?;
-    validate_poses(poses)
+    validate_poses(poses)?;
+    model.validate_sensors()
 }
 
 fn validate_poses(poses: &[RelativePose]) -> Result<(), MultiViewBundleAdjustmentError> {
@@ -203,6 +177,7 @@ fn validate_poses(poses: &[RelativePose]) -> Result<(), MultiViewBundleAdjustmen
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn topology(
     camera_count: usize,
     point_count: usize,
@@ -218,13 +193,13 @@ pub(super) fn topology_with_fixed_points(
     model: ObservationModel<'_>,
     gauge: ScaleGauge,
     fixed_points: &[bool],
-    legacy_minima: bool,
+    implicit_anchor: bool,
 ) -> Result<(), MultiViewBundleAdjustmentError> {
     // Explicit masks can describe ordinary control-point resection or a single
     // triangulated free point. Their track information and final rank decide
     // observability; only nonempty pose/point collections are structural limits.
-    let minimum_cameras = if legacy_minima { MINIMUM_CAMERAS } else { 1 };
-    let minimum_points = if legacy_minima { MINIMUM_POINTS } else { 1 };
+    let minimum_cameras = if implicit_anchor { MINIMUM_CAMERAS } else { 1 };
+    let minimum_points = if implicit_anchor { MINIMUM_POINTS } else { 1 };
     if camera_count < minimum_cameras {
         return Err(MultiViewBundleAdjustmentError::InsufficientCameras {
             required: minimum_cameras,
@@ -239,8 +214,7 @@ pub(super) fn topology_with_fixed_points(
     }
     match gauge {
         ScaleGauge::Free => {}
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => {
+        ScaleGauge::FixedBaseline { camera } => {
             if camera == 0 || camera >= camera_count {
                 return Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera });
             }
@@ -249,6 +223,7 @@ pub(super) fn topology_with_fixed_points(
     model.validate_with_fixed_points(camera_count, point_count, fixed_points)
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn projection_domain(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
@@ -258,7 +233,7 @@ pub(super) fn projection_domain(
         let track = model.offsets()[point_index]..model.offsets()[point_index + 1];
         for observation in track {
             let camera = model.camera(observation);
-            let camera_point = transform(&poses[camera], point);
+            let camera_point = transform(model.observation_pose(observation, poses), point);
             if model.project(observation, &camera_point).is_none() {
                 return Err(MultiViewBundleAdjustmentError::PointNotProjectable {
                     point: point_index,
@@ -270,6 +245,7 @@ pub(super) fn projection_domain(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn factors(
     poses: &[RelativePose],
     points: &[[f64; 3]],
@@ -285,6 +261,12 @@ pub(super) fn factors(
         gauge,
         fixed,
     )?;
+    // A group seen through a fixed camera has no radial variable to refine.
+    if let Some(group) = (0..model.intrinsic_group_count())
+        .find(|&group| model.has_fixed_lens(group) && !is_fixed(fixed.intrinsics, group))
+    {
+        return Err(MultiViewBundleAdjustmentError::FixedLensNotHeld { group });
+    }
 
     for (position, prior) in priors.poses.iter().enumerate() {
         if prior.camera == 0
@@ -371,6 +353,7 @@ pub(super) fn factors(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "faer"), allow(dead_code))]
 pub(super) fn fixed_topology(
     camera_count: usize,
     point_count: usize,
@@ -405,15 +388,14 @@ pub(super) fn fixed_topology(
     {
         return Err(MultiViewBundleAdjustmentError::InvalidIntrinsicDimension { block, dimension });
     }
-    let gauge_camera = match gauge {
-        ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera }
-        | ScaleGauge::FixedTranslationComponent { camera, .. } => Some(camera),
-    };
-    if let Some(camera) = gauge_camera
-        && is_fixed(fixed.camera_poses, camera)
-    {
-        return Err(MultiViewBundleAdjustmentError::GaugeCameraIsFixed { camera });
+    if let ScaleGauge::FixedBaseline { camera } = gauge {
+        // The topology's range rule, so a malformed gauge is a typed error on this path too.
+        if camera == 0 || camera >= camera_count {
+            return Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera });
+        }
+        if is_fixed(fixed.camera_poses, camera) {
+            return Err(MultiViewBundleAdjustmentError::GaugeCameraIsFixed { camera });
+        }
     }
     Ok(())
 }
@@ -437,8 +419,10 @@ fn finite_matrix<const N: usize>(matrix: &[[f64; N]; N]) -> bool {
     matrix.iter().flatten().all(|value| value.is_finite())
 }
 
+/// Whether `mask` holds block `index`: an empty mask holds none. Callers validate the index; one
+/// out of range is not held.
 fn is_fixed(mask: &[bool], index: usize) -> bool {
-    !mask.is_empty() && mask[index]
+    mask.get(index).copied().unwrap_or(false)
 }
 
 fn anchor_is_identity(pose: &RelativePose) -> bool {
@@ -567,6 +551,24 @@ mod tests {
                 previous: 2,
                 current: 1,
             }
+        );
+    }
+    #[test]
+    fn fixed_topology_rejects_an_out_of_range_gauge_camera_with_a_typed_error() {
+        let fixed_poses = [true, false, false];
+        let fixed = FixedVariableBlocks {
+            camera_poses: &fixed_poses,
+            ..FixedVariableBlocks::NONE
+        };
+        for camera in [0, 3, usize::MAX] {
+            assert_eq!(
+                fixed_topology(3, 4, 0, ScaleGauge::FixedBaseline { camera }, fixed),
+                Err(MultiViewBundleAdjustmentError::InvalidGaugeCamera { camera })
+            );
+        }
+        assert_eq!(
+            fixed_topology(3, 4, 0, ScaleGauge::FixedBaseline { camera: 1 }, fixed),
+            Ok(())
         );
     }
 }

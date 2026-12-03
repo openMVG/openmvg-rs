@@ -12,6 +12,7 @@ use crate::progress::{SfmProgressSink, SfmProgressStage, cancellation_point};
 use crate::workspace::selector::ViewSelector;
 use crate::{Result, SfmError, SfmWorkspace, ViewId};
 use openmvg_features::model::ExtractedFeatures;
+use std::sync::Arc;
 
 /// Detect features for the selected images.
 ///
@@ -121,7 +122,7 @@ pub fn extract_features_with_progress(
     }
     for (index, features) in results {
         if workspace.feature_sets.get(index).is_none() {
-            workspace.feature_sets.set(index, features.feature_set())?;
+            Arc::make_mut(&mut workspace.feature_sets).set(index, features.feature_set())?;
         }
         workspace.set_features(index, features)?;
     }

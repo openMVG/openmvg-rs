@@ -6,18 +6,45 @@
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 use crate::numerics::manifold::Mat3;
 
+/// Infinity-norm reciprocal condition number at or below which a point block counts as singular:
+/// `3 · 64 ε`, the rounding level of a 3×3 factorization.
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 pub(crate) const POINT_BLOCK_RCOND_THRESHOLD: f64 = 64.0 * f64::EPSILON * 3.0;
 
-/// Spectral conditioning below which a point block is quarantined rather than eliminated.
+/// Smallest-to-largest eigenvalue ratio below which a point block is quarantined rather than
+/// eliminated.
 ///
-/// Eliminating a block adds rounding of about `eps / rcond` of the camera system's scale, and the
-/// camera-rank certificate accepts eigenvalues down to about `1e-11` of the largest. A block with
-/// `rcond` above `1e-5` (a ray parallax of about 0.2 degrees) keeps the noise under that floor; a
-/// lower threshold leaves indefinite noise of `1e-8` that fails a sound camera system, as measured
-/// on Airavatesvara and Tartu. The solver's own weak-point test ([`POINT_BLOCK_RCOND_THRESHOLD`])
-/// only catches blocks that cannot be factored at all.
+/// Eliminating a block adds rounding of about `ε / rcond` of the camera system's scale, and the
+/// camera-rank certificate accepts eigenvalues down to about `1e-11` of the largest. A ratio above
+/// `1e-5`, a ray parallax of about 0.2°, keeps that rounding under the certificate's floor. The
+/// solver's own weak-point test ([`POINT_BLOCK_RCOND_THRESHOLD`]) catches only blocks that cannot
+/// be factored at all.
 pub(crate) const POINT_BLOCK_QUARANTINE_RCOND: f64 = 1.0e-5;
+
+/// The ratio of the smallest to the largest eigenvalue of the symmetric point block `block`,
+/// zero without a positive finite spectrum: a NaN spectrum carries no more information than a
+/// singular one.
+///
+/// It measures how well a free point is determined; the weak-point rule
+/// ([`POINT_BLOCK_QUARANTINE_RCOND`]) and the candidate rule (`MIN_CANDIDATE_EIGENVALUE_RATIO`,
+/// below it) read it at nested bounds, so a point that no step can move is weak where it stands.
+/// A point that sits on a camera center, is seen without parallax, or whose observing cameras lie
+/// at very different distances has an ill-conditioned block: with two pinhole cameras of equal
+/// focal length at distances `d_1 <= d_2` whose rays meet at angle `θ`, the block's information
+/// along the near ray, `sin²θ / d_2²` up to the focal length and the weights, against its largest
+/// eigenvalue, at least `1 / d_1²`, bounds the ratio by `(d_1 / d_2)² sin²θ`. A distance ratio or
+/// a parallax angle only bounds the ratio; the block also counts the focal lengths, the lens, the
+/// observation weights and every camera of the track.
+pub(crate) fn point_block_eigenvalue_ratio(block: &[[f64; 3]; 3]) -> f64 {
+    let eigenvalues =
+        nalgebra::Matrix3::from_fn(|row, column| block[row][column]).symmetric_eigenvalues();
+    let (smallest, largest) = (eigenvalues.min(), eigenvalues.max());
+    if largest.is_finite() && largest > 0.0 && smallest.is_finite() {
+        (smallest / largest).max(0.0)
+    } else {
+        0.0
+    }
+}
 
 #[cfg(feature = "faer")]
 const PACKED_DIMENSION: usize = 6;
@@ -71,9 +98,11 @@ impl PackedPointBlock {
     }
 }
 
-/// Inverse of a symmetric 3x3 point block, formed once from its Jacobi-scaled
-/// Cholesky factor so that each of the many solves per factorization is a
-/// division-free symmetric product.
+/// Inverse of a symmetric 3x3 point block, formed once from its Jacobi-scaled Cholesky factor.
+///
+/// Each of the many solves per factorization is then a division-free symmetric product. The
+/// Jacobi scaling `D = √diag` makes the factorization independent of the units of the three
+/// coordinates.
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 pub(super) struct PointBlockFactor {
     /// Packed lower triangle `[i00, i10, i11, i20, i21, i22]`.
@@ -82,6 +111,9 @@ pub(super) struct PointBlockFactor {
 
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 impl PointBlockFactor {
+    /// Factor `matrix + damping · diag(matrix)`, the diagonal floored as in
+    /// [`Self::damping_diagonal`]; `None` when the damped block is not numerically positive
+    /// definite.
     pub fn new(matrix: &Mat3, damping: f64) -> Option<Self> {
         let damped = Self::damped_matrix(matrix, damping)?;
         Self::factor_damped(&damped)
@@ -96,6 +128,9 @@ impl PointBlockFactor {
         Some(damped)
     }
 
+    /// The diagonal that Marquardt damping scales: each entry floored at `64 ε` times the largest,
+    /// so a coordinate without curvature still receives damping. `None` without a positive finite
+    /// diagonal.
     pub(super) fn damping_diagonal(matrix: &Mat3) -> Option<[f64; 3]> {
         let diagonal_scale = (0..3)
             .map(|coordinate| matrix[coordinate][coordinate])
@@ -135,8 +170,8 @@ impl PointBlockFactor {
                 }
             }
         }
-        // M = L^-1, lower triangular; the scaled inverse is M^T M and the
-        // block inverse is D^-1 M^T M D^-1 with D the Jacobi scale.
+        // M = L⁻¹ is lower triangular; the scaled inverse is Mᵀ M and the block inverse is
+        // D⁻¹ Mᵀ M D⁻¹, with D the Jacobi scale.
         let m00 = lower[0][0].recip();
         let m11 = lower[1][1].recip();
         let m22 = lower[2][2].recip();
@@ -167,6 +202,8 @@ impl PointBlockFactor {
         ]
     }
 
+    /// The infinity-norm reciprocal condition number `1 / (‖A‖∞ ‖A⁻¹‖∞)` of `matrix`, with
+    /// this factor as its inverse; zero when the product is not positive and finite.
     pub fn reciprocal_condition_number(&self, matrix: &Mat3) -> f64 {
         let inverse: Mat3 = std::array::from_fn(|column| {
             let mut basis = [0.0; 3];
@@ -183,6 +220,8 @@ impl PointBlockFactor {
     }
 }
 
+/// The infinity-norm reciprocal condition number of the undamped `matrix`; zero when it does not
+/// factor.
 #[cfg(any(feature = "faer", feature = "unstable-internals"))]
 pub(super) fn reciprocal_condition_number(matrix: &Mat3) -> f64 {
     PointBlockFactor::new(matrix, 0.0)

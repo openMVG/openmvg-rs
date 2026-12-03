@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Allocation-free calibrated multi-view track triangulation.
+//! Allocation-free multi-view track triangulation at fixed cameras.
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────────────┐
@@ -60,7 +60,7 @@ impl CalibratedBundleAdjustmentProblem<'_> {
     /// exactly [`observation_count`](Self::observation_count) entries. Each
     /// track starts from a multi-ray least-squares intersection and is refined
     /// with the same projection, whitening, robust loss, and LM policy as BA.
-    /// The method allocates nothing and does not mutate the map; callers decide
+    /// The method allocates nothing and does not change the map; callers decide
     /// which successful candidates to insert or replace.
     pub fn triangulate_tracks(
         self,
@@ -75,10 +75,9 @@ impl CalibratedBundleAdjustmentProblem<'_> {
     /// Triangulate only selected point tracks into point-aligned report storage.
     ///
     /// `track_selection` and `reports` must each have one entry per point.
-    /// Reports for unselected tracks are reset to their default value. This is
-    /// useful after [`evaluate_track_lifecycle`](Self::evaluate_track_lifecycle),
-    /// where only tracks classified for replacement need expensive ray
-    /// intersection and nonlinear refinement.
+    /// Reports for unselected tracks are reset to their default value. Use it
+    /// after [`evaluate_track_lifecycle`](Self::evaluate_track_lifecycle) to
+    /// triangulate only the tracks classified for replacement.
     pub fn triangulate_selected_tracks(
         self,
         poses: &[RelativePose],
@@ -417,16 +416,13 @@ fn ray_intersection(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera = model.camera(observation);
         let direction_camera = model.observation_bearing(observation)?;
-        let direction_world = normalize(&transpose_multiply(
-            &poses[camera].rotation,
-            &direction_camera,
-        ))?;
-        let center = transpose_multiply(
-            &poses[camera].rotation,
-            &poses[camera].translation.map(|value| -value),
+        let pose = model.observation_pose(observation, poses);
+        let (direction_world, center) = (
+            normalize(&transpose_multiply(&pose.rotation, &direction_camera)),
+            transpose_multiply(&pose.rotation, &pose.translation.map(|value| -value)),
         );
+        let direction_world = direction_world?;
         let projector: [[f64; 3]; 3] = std::array::from_fn(|row| {
             std::array::from_fn(|column| {
                 (row == column) as u8 as f64 - direction_world[row] * direction_world[column]
@@ -465,8 +461,8 @@ fn linearize_track(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera = model.camera(observation);
-        let camera_point = transform(&poses[camera], point);
+        let pose = model.observation_pose(observation, poses);
+        let (camera_point, rotation) = (transform(pose, point), pose.rotation);
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }
@@ -483,7 +479,7 @@ fn linearize_track(
                     * (0..3)
                         .map(|camera_coordinate| {
                             projection.jacobian[residual][camera_coordinate]
-                                * poses[camera].rotation[camera_coordinate][world]
+                                * rotation[camera_coordinate][world]
                         })
                         .sum::<f64>()
             });
@@ -519,7 +515,7 @@ fn track_cost(
         if !retained(observation_inliers, observation) {
             continue;
         }
-        let camera_point = transform(&poses[model.camera(observation)], point);
+        let camera_point = transform(model.observation_pose(observation, poses), point);
         if !model.positive_depth(observation, &camera_point)? {
             return None;
         }

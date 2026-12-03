@@ -529,8 +529,7 @@ fn select_tracks(
             .collect();
         let take = remaining_capacity.min(remaining.len());
         for slot in 0..take {
-            let index = slot * remaining.len() / take;
-            let track = remaining[index];
+            let track = remaining[even_stride_index(slot, remaining.len(), take)];
             selected.push(SelectedTrack {
                 track,
                 preferred_holdout: None,
@@ -539,6 +538,15 @@ fn select_tracks(
     }
     selected.sort_by_key(|selected| selected.track);
     (selected, assigned_by_camera)
+}
+
+/// Position of `slot` in an even stride that picks `take` of `len` items: `slot · len / take`.
+///
+/// The product is formed in `u128`: on 32-bit targets (wasm32) `slot · len` overflows `usize` as
+/// soon as it passes 2³², about 215 000 remaining tracks for the default 20 000-track budget.
+/// `slot < take ≤ len` keeps the quotient below `len`, so it fits back into `usize`.
+fn even_stride_index(slot: usize, len: usize, take: usize) -> usize {
+    (slot as u128 * len as u128 / take as u128) as usize
 }
 
 fn evaluate_selected_track(
@@ -727,9 +735,24 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn even_stride_index_is_exact_past_the_usize_product_boundary() {
+        // `slot · len` overflows usize here on every target width; on wasm32 the default
+        // 20 000-track budget reaches the 2³² boundary at about 215 000 remaining tracks.
+        assert_eq!(
+            super::even_stride_index(2, usize::MAX, 3),
+            usize::MAX / 3 * 2
+        );
+        assert_eq!(super::even_stride_index(19_999, 300_000, 20_000), 299_985);
+        // Below the boundary it is the plain integer stride, so 64-bit results do not change.
+        for (slot, len, take) in [(0, 7, 3), (1, 7, 3), (2, 7, 3), (4, 10, 5), (9, 1_000, 10)] {
+            assert_eq!(super::even_stride_index(slot, len, take), slot * len / take);
+        }
+    }
+
     use nalgebra::{Point3, Rotation3};
 
-    use crate::adapters::triangulation::DltTriangulator;
+    use crate::adapters::triangulation::TrackTriangulatorAdapter;
     use crate::model::{ImageMeta, PoseRecord};
     use crate::{
         Camera, ComponentId, FeatureId, FeatureSet, IntrinsicId, Track, TrackObservation, TrackSet,
@@ -822,7 +845,7 @@ mod tests {
     fn clean_geometry_has_small_heldout_residuals() {
         let report = validate_track_scale_consistency(
             &workspace(2.0),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             test_config(),
         )
         .unwrap();
@@ -880,7 +903,7 @@ mod tests {
     fn independent_camera_scale_error_is_localized() {
         let report = validate_track_scale_consistency(
             &workspace(4.0),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             test_config(),
         )
         .unwrap();

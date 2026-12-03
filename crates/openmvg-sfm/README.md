@@ -5,7 +5,7 @@ poses, camera models and a sparse cloud of 3D points, with an Incremental and a 
 
 ```toml
 [dependencies]
-openmvg-sfm = { version = "0.1", features = ["image-io"] }
+openmvg-sfm = { version = "0.2", features = ["image-io"] }
 ```
 
 `image-io` reads folders of JPEG, PNG and TIFF images; add `console-progress` for terminal

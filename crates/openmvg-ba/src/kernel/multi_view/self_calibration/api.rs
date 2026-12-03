@@ -5,22 +5,21 @@
 
 #![deny(missing_docs)]
 
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::super::MultiViewBundleAdjustmentError;
 use super::super::PixelObservation;
 #[cfg(feature = "unstable-internals")]
 use super::super::ScaleGauge;
-#[cfg(any(test, feature = "unstable-internals"))]
-use super::super::dense::DenseBundleAdjustmentWorkspace;
+use super::super::model::ObservationModel;
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::NoiseModel;
+use openmvg_core::camera::Camera;
 
 /// Centered two-coefficient radial camera model.
 ///
 /// A positive-depth camera point `(X, Y, Z)` maps to
 /// `focal * (1 + k1*r² + k2*r⁴) * (X/Z, Y/Z)`.
-/// This uses BAL's intrinsic parameterization after converting BAL's
-/// negative-depth, negated-image-coordinate convention.
+/// This uses the intrinsic parameterization of BAL (Bundle Adjustment in the
+/// Large) after converting BAL's negative-depth, negated-image-coordinate
+/// convention.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadialCamera {
     /// Positive focal length in pixels.
@@ -43,7 +42,7 @@ impl RadialCamera {
     /// measurements outside the central orientation-preserving branch.
     #[cfg(any(test, feature = "unstable-internals"))]
     pub fn bearing(self, measurement: [f64; 2]) -> Option<[f64; 3]> {
-        super::model::radial_bearing(self, &measurement)
+        super::super::model::radial_bearing(self, &measurement)
     }
 
     pub(crate) fn is_valid(self) -> bool {
@@ -52,44 +51,76 @@ impl RadialCamera {
 }
 
 /// Sparse point-major pixel tracks for camera self-calibration.
+///
+/// Each row is a pixel in the frame of the lens that sees it. A radial lens group has no principal
+/// point variable, so its rows are pixels already centered on the principal point; a group seen
+/// through a fixed camera ([`with_fixed_lenses`](Self::with_fixed_lenses)) applies that camera's
+/// own principal point, so its rows stay raw image pixels. One table can mix both kinds of rows,
+/// one kind per group.
+///
+/// Rows name their camera, or, with [`with_view_poses`](Self::with_view_poses), their view: then
+/// the camera-to-group map is a view-to-group map, and each view is taken from the camera pose
+/// `view_poses` gives it, so views that share a pose can see through different groups.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelfCalibratingMeasurements<'a> {
     pub(super) observations: &'a [PixelObservation],
     pub(super) point_offsets: &'a [usize],
-    pub(super) signed_depth: bool,
+    pub(super) fixed: &'a [Option<Camera>],
+    pub(super) view_poses: &'a [usize],
+    pub(super) view_sensors: &'a [usize],
 }
 
 impl<'a> SelfCalibratingMeasurements<'a> {
     /// Construct measurements from point-major CSR tracks.
     ///
     /// `point_offsets` must have one more entry than the point slice supplied
-    /// to the solver. Each track must observe at least two distinct cameras.
+    /// to the solver, and each free point needs at least two observations.
     pub const fn new(observations: &'a [PixelObservation], point_offsets: &'a [usize]) -> Self {
         Self {
             observations,
             point_offsets,
-            signed_depth: false,
+            fixed: &[],
+            view_poses: &[],
+            view_sensors: &[],
         }
     }
 
-    /// Construct algebraic radial measurements that permit either depth sign.
+    /// Let rows name views, each taken from camera pose `view_poses[view]`; empty when rows name
+    /// cameras. The camera-to-group map then holds one group per view.
+    pub const fn with_view_poses(mut self, view_poses: &'a [usize]) -> Self {
+        self.view_poses = view_poses;
+        self
+    }
+
+    /// See each view of [`Self::with_view_poses`] through the sensor `view_sensors[view]`, an
+    /// index into the sensor transforms of the solve's state, composed with its camera pose;
+    /// empty when no view has a sensor.
+    pub const fn with_view_sensors(mut self, view_sensors: &'a [usize]) -> Self {
+        self.view_sensors = view_sensors;
+        self
+    }
+
+    /// The sensor of each view; empty when no view has one.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) const fn view_sensors(self) -> &'a [usize] {
+        self.view_sensors
+    }
+
+    /// See some intrinsic groups through a fixed camera instead of their radial lens.
     ///
-    /// This is intended for benchmark formats such as BAL whose projection is
-    /// defined for every finite nonzero depth. SfM pipelines should normally
-    /// use [`Self::new`] so cheirality remains part of the model contract.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn new_signed_depth(
-        observations: &'a [PixelObservation],
-        point_offsets: &'a [usize],
-    ) -> Self {
-        Self {
-            observations,
-            point_offsets,
-            signed_depth: true,
-        }
+    /// `fixed` is empty, or holds one entry per intrinsic group. A `Some` group projects through
+    /// its fixed camera, pinhole, Brown-Conrady, fisheye or spherical, with any focal lengths,
+    /// distortion and principal point, in that camera's own domain, and its radial value is
+    /// ignored; its rows are raw image pixels. A `None` group keeps its radial lens and its
+    /// centered rows. A group with a fixed camera has no variable to refine: a solve refuses it
+    /// with `FixedLensNotHeld` unless it is a fixed intrinsic block.
+    pub const fn with_fixed_lenses(mut self, fixed: &'a [Option<Camera>]) -> Self {
+        self.fixed = fixed;
+        self
     }
 
     /// Number of pixel observations.
+    #[cfg(feature = "unstable-internals")]
     pub const fn observation_count(self) -> usize {
         self.observations.len()
     }
@@ -110,16 +141,44 @@ impl<'a> SelfCalibratingMeasurements<'a> {
         self.point_offsets
     }
 
-    pub(in crate::kernel::multi_view) const fn signed_depth(self) -> bool {
-        self.signed_depth
+    /// The camera pose of each view; empty when rows name cameras.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) const fn view_poses(self) -> &'a [usize] {
+        self.view_poses
     }
+}
+
+/// The observation model of `measurements` with per-camera intrinsics, or with intrinsic groups
+/// when `camera_to_group` maps every camera to one, and the fixed cameras `measurements` gives
+/// some of them.
+pub(in crate::kernel::multi_view) fn radial_model<'a>(
+    measurements: SelfCalibratingMeasurements<'a>,
+    cameras: &'a [RadialCamera],
+    camera_to_group: Option<&'a [usize]>,
+) -> ObservationModel<'a> {
+    match camera_to_group {
+        Some(camera_to_group) => ObservationModel::radial_grouped(
+            measurements.observations,
+            measurements.point_offsets,
+            cameras,
+            camera_to_group,
+        ),
+        None => ObservationModel::radial(
+            measurements.observations,
+            measurements.point_offsets,
+            cameras,
+        ),
+    }
+    .with_fixed_lenses(measurements.fixed)
+    .with_view_poses(measurements.view_poses)
+    .with_view_sensors(measurements.view_sensors)
 }
 
 /// Zero-copy radial self-calibration problem description.
 ///
 /// Intrinsics may be per-camera or shared through `camera_to_group`. Poses,
-/// points, solver scratch, and nonlinear controls remain explicit at each
-/// operation. The same view drives sparse optimization, lifecycle evaluation,
+/// points, solver scratch, and nonlinear controls are arguments of each
+/// operation. The same value drives sparse optimization, lifecycle evaluation,
 /// and selected-track triangulation without allocating.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(feature = "unstable-internals")]
@@ -213,131 +272,5 @@ impl<'a> SelfCalibratingBundleAdjustmentProblem<'a> {
     #[cfg(feature = "unstable-internals")]
     pub const fn point_count(self) -> usize {
         self.measurements.point_count()
-    }
-}
-
-/// Reusable allocation for dense self-calibrating bundle adjustment.
-///
-/// For a nonzero camera capacity, construction allocates for the maximum
-/// `3 + 9 * (camera_capacity - 1)` reduced dimension: three anchor-camera
-/// intrinsics and nine parameters for every other camera. Solves within both
-/// capacities allocate nothing.
-#[cfg(any(test, feature = "unstable-internals"))]
-pub struct SelfCalibrationWorkspace {
-    pub(super) dense: DenseBundleAdjustmentWorkspace,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) candidate_cameras: Vec<RadialCamera>,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl SelfCalibrationWorkspace {
-    /// Allocate a reusable workspace.
-    pub fn try_new(
-        camera_capacity: usize,
-        point_capacity: usize,
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let variable_camera_dimension = camera_capacity
-            .saturating_sub(1)
-            .checked_mul(9)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        let anchor_dimension = if camera_capacity == 0 { 0 } else { 3 };
-        let camera_dimension = variable_camera_dimension
-            .checked_add(anchor_dimension)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        Ok(Self {
-            dense: DenseBundleAdjustmentWorkspace::try_new_with_dimension(
-                camera_capacity,
-                point_capacity,
-                camera_dimension,
-            )?,
-            #[cfg(feature = "unstable-internals")]
-            candidate_cameras: vec![RadialCamera::new(1.0, 0.0, 0.0); camera_capacity],
-        })
-    }
-
-    /// Select exact final camera-rank and condition-number diagnostics.
-    ///
-    /// The default is enabled. Disabling this preserves point-block checks and
-    /// nonlinear convergence while avoiding the cubic spectral decomposition.
-    pub fn with_exact_camera_rank_diagnostics(mut self, enabled: bool) -> Self {
-        self.dense = self.dense.with_exact_camera_rank_diagnostics(enabled);
-        self
-    }
-
-    /// Whether exact final camera-rank diagnostics are enabled.
-    pub const fn exact_camera_rank_diagnostics(&self) -> bool {
-        self.dense.exact_camera_rank_diagnostics()
-    }
-
-    /// Select final undamped camera and point-rank diagnostics.
-    ///
-    /// The default is enabled. Disabling this avoids rebuilding the final
-    /// undamped Schur system while retaining final objective evaluation and
-    /// takes precedence over exact camera-rank diagnostics.
-    pub fn with_final_diagnostics(mut self, enabled: bool) -> Self {
-        self.dense = self.dense.with_final_diagnostics(enabled);
-        self
-    }
-
-    /// Whether final undamped rank diagnostics are enabled.
-    pub const fn final_diagnostics(&self) -> bool {
-        self.dense.final_diagnostics()
-    }
-
-    /// Set the positive finite initial dimensionless LM damping value.
-    /// Invalid values are rejected when refinement begins.
-    #[cfg(feature = "unstable-internals")]
-    pub fn with_initial_damping(mut self, initial_damping: f64) -> Self {
-        self.dense = self.dense.with_initial_damping(initial_damping);
-        self
-    }
-
-    /// Configured initial dimensionless LM damping value.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn initial_damping(&self) -> f64 {
-        self.dense.initial_damping()
-    }
-
-    /// Maximum number of cameras accepted by the workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn camera_capacity(&self) -> usize {
-        self.dense.camera_capacity()
-    }
-
-    /// Maximum number of points accepted by the workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn point_capacity(&self) -> usize {
-        self.dense.point_capacity()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workspace_allocates_the_exact_free_gauge_maximum() {
-        for (cameras, expected_dimension) in [(0, 0), (1, 3), (4, 30)] {
-            let workspace = SelfCalibrationWorkspace::try_new(cameras, 4)
-                .expect("small workspace capacity must fit");
-            assert_eq!(workspace.dense.step.len(), expected_dimension);
-            assert_eq!(
-                workspace.dense.hessian.len(),
-                expected_dimension * expected_dimension
-            );
-        }
-    }
-
-    #[test]
-    fn exact_rank_diagnostics_are_enabled_by_default_and_can_be_disabled() {
-        let exact = SelfCalibrationWorkspace::try_new(4, 8).expect("small workspace");
-        assert!(exact.exact_camera_rank_diagnostics());
-        assert!(exact.final_diagnostics());
-
-        let unassessed = exact
-            .with_exact_camera_rank_diagnostics(false)
-            .with_final_diagnostics(false);
-        assert!(!unassessed.exact_camera_rank_diagnostics());
-        assert!(!unassessed.final_diagnostics());
     }
 }

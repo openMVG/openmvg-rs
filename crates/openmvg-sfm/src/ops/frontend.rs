@@ -14,6 +14,7 @@ use crate::reports::FrontendReport;
 use crate::workspace::selector::{PairSelector, ViewSelector};
 use crate::{Result, SfmError, SfmWorkspace};
 use openmvg_geometry::averaging::view_graph::{StrengthEdge, keep_strongest_edges_per_view};
+use std::sync::Arc;
 
 /// Extract features for images that have none, match the active pairs without matches, verify
 /// the active pairs without a model, and build tracks.
@@ -86,6 +87,7 @@ pub fn run_frontend(
         track_count: tracks.track_count,
         extraction_method: None,
         radial_calibration,
+        skipped_images: Vec::new(),
     })
 }
 
@@ -120,7 +122,7 @@ fn deactivate_weak_pairs(workspace: &mut SfmWorkspace, budget: usize) -> Result<
                 })?;
             // Prepared graphs represent policy rejection just like failed
             // verification: no accepted model/inliers and an inactive pair.
-            workspace.geometric_models.clear(pair_id.index())?;
+            Arc::make_mut(&mut workspace.geometric_models).clear(pair_id.index())?;
             workspace.pair_graph_mut().deactivate_pair_and(pair_id)?;
             removed += 1;
         }

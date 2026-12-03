@@ -3,17 +3,15 @@
 
 //! Hessian accumulators and the reduced camera system assembly.
 
-use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout, is_fixed};
+use super::layout::{ActiveParameterTracker, GaugeState, VariableLayout, is_fixed, is_inactive};
 use super::point::{add_scaled_pair, cross_row, linearize_point_with_hessian_and_active};
 use super::priors::{accumulate_camera_priors_impl, accumulate_point_prior};
 use super::{MAX_CAMERA_BLOCK_DIMENSION, POINT_DIMENSION, dot3};
 use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::CameraPoseVariables;
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 use crate::kernel::multi_view::PointPrior;
-#[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::multi_view::dense::DenseBundleAdjustmentWorkspace;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::{BundleAdjustmentPriors, FixedVariableBlocks};
 #[cfg(feature = "faer")]
@@ -139,13 +137,13 @@ pub(in crate::kernel::multi_view) fn parameter_run_end(
     end
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(test)]
 pub(super) struct DenseHessian<'a> {
     pub(super) values: &'a mut [f64],
     pub(super) dimension: usize,
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(test)]
 impl HessianAccumulator for DenseHessian<'_> {
     fn clear(&mut self) {
         self.values[..self.dimension * self.dimension].fill(0.0);
@@ -218,7 +216,7 @@ pub(in crate::kernel::multi_view) enum PointCrossCacheMut<'a> {
 }
 
 impl PointCrossCacheMut<'_> {
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn len(&self) -> usize {
         match self {
             Self::F64(values) => values.len(),
@@ -227,7 +225,7 @@ impl PointCrossCacheMut<'_> {
         }
     }
 
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -248,7 +246,7 @@ impl PointCrossCacheMut<'_> {
         }
     }
 
-    #[cfg(all(feature = "faer", feature = "parallel"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) fn split_at_mut(self, middle: usize) -> (Self, Self) {
         match self {
             Self::F64(values) => {
@@ -315,7 +313,7 @@ impl Assembly {
         ))
     }
 
-    #[cfg(all(feature = "parallel", feature = "faer"))]
+    #[cfg(feature = "faer")]
     pub(in crate::kernel::multi_view) const fn empty() -> Self {
         Self {
             valid: true,
@@ -329,6 +327,22 @@ impl Assembly {
             maximum_reduced_diagonal: 0.0,
             damping_floor_clamp_count: 0,
         }
+    }
+
+    /// Add the point terms of `shard`, the assembly of the next point shard, to this one.
+    ///
+    /// Shards merge in point order, whatever the thread count, so the sums are thread-identical.
+    #[cfg(feature = "faer")]
+    pub(in crate::kernel::multi_view) fn merge(&mut self, shard: Self) {
+        self.valid &= shard.valid;
+        self.weak_point_count += shard.weak_point_count;
+        self.minimum_point_rcond = self.minimum_point_rcond.min(shard.minimum_point_rcond);
+        self.scaled_gradient_inf_norm = self
+            .scaled_gradient_inf_norm
+            .max(shard.scaled_gradient_inf_norm);
+        self.point_model_reduction += shard.point_model_reduction;
+        self.cost += shard.cost;
+        self.squared_residual += shard.squared_residual;
     }
 
     #[cfg(feature = "faer")]
@@ -356,6 +370,8 @@ pub(in crate::kernel::multi_view) struct BaProblemView<'a> {
     pub points: &'a [[f64; 3]],
     pub fixed: FixedVariableBlocks<'a>,
     pub priors: BundleAdjustmentPriors<'a>,
+    /// Points whose observations have left the objective during the solve; empty for none.
+    pub inactive_points: &'a [bool],
 }
 
 /// Numerical policy applied while forming one damped linearization.
@@ -388,44 +404,27 @@ pub(in crate::kernel::multi_view) struct SchurAssemblyMut<'a, H> {
     pub point_cache: Option<PointCacheBuffers<'a>>,
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
-pub(in crate::kernel::multi_view) fn assemble_problem(
-    problem: BaProblemView<'_>,
-    policy: LinearizationPolicy<'_>,
-    dimension: usize,
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-) -> Assembly {
-    let layout = VariableLayout {
-        offsets: &workspace.camera_offsets,
-        pose_dimensions: &workspace.camera_pose_dimensions,
-        intrinsic_offsets: &workspace.intrinsic_offsets,
-        intrinsic_dimensions: &workspace.intrinsic_dimensions,
-        pose_masks: &[],
-        #[cfg(feature = "faer")]
-        pose_variables: CameraPoseVariables::RotationAndTranslation,
-    };
-    let mut hessian = DenseHessian {
-        values: &mut workspace.hessian,
-        dimension,
-    };
-    assemble_with_hessian_problem(
-        problem,
-        policy,
-        SchurAssemblyMut {
-            dimension,
-            layout,
-            materialize_schur: true,
-            finalize: true,
-            hessian: &mut hessian,
-            gradient: &mut workspace.gradient,
-            full_gradient: &mut workspace.full_gradient,
-            diagonal: &mut workspace.diagonal,
-            cross: &mut workspace.cross,
-            active_parameters: &mut workspace.active_parameters,
-            parameter_marks: &mut workspace.parameter_marks,
-            point_cache: None,
-        },
-    )
+/// Leave the cache of inactive point `point` contributing nothing: no point step, zero cross
+/// rows and an identity point block, whatever an earlier linearization left there.
+#[cfg(feature = "faer")]
+fn clear_inactive_point(point_cache: &mut PointCacheBuffers<'_>, point: usize) {
+    let cache_point = point - point_cache.point_offset;
+    if let Some(point_steps) = point_cache.point_steps.as_mut() {
+        point_steps.valid[cache_point] = false;
+    }
+    if point_cache.inverse_cross_values.retains_values() {
+        let rows = (point_cache.cross_offsets[point] - point_cache.cross_offset)
+            ..(point_cache.cross_offsets[point + 1] - point_cache.cross_offset);
+        for row in rows {
+            point_cache
+                .inverse_cross_values
+                .set(row, [0.0; POINT_DIMENSION]);
+        }
+    }
+    if let Some(hessians) = point_cache.damped_hessians.as_deref_mut() {
+        hessians[cache_point] =
+            PackedPointBlock::from_matrix(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
 }
 
 /// Assemble one contiguous point partition of a retained Schur system.
@@ -435,13 +434,14 @@ pub(in crate::kernel::multi_view) fn assemble_problem(
 /// model indexing. Damping of the reduced camera diagonal and final finite
 /// checks are deferred until the ordered worker reduction.
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulator>(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -465,6 +465,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulat
         points,
         point_offset,
         fixed_points,
+        inactive_points,
         point_priors,
         prior_sqrt_scale,
         gauge,
@@ -486,7 +487,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range<H: HessianAccumulat
 
 /// Translation-only specialization of [`assemble_retained_range`].
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
     H: HessianAccumulator,
 >(
@@ -495,6 +496,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -518,6 +520,7 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
         points,
         point_offset,
         fixed_points,
+        inactive_points,
         point_priors,
         prior_sqrt_scale,
         gauge,
@@ -538,13 +541,14 @@ pub(in crate::kernel::multi_view) fn assemble_retained_range_translation_only<
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(feature = "faer", feature = "parallel"))]
+#[cfg(feature = "faer")]
 fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumulator>(
     model: ObservationModel<'_>,
     poses: &[RelativePose],
     points: &[[f64; 3]],
     point_offset: usize,
     fixed_points: &[bool],
+    inactive_points: &[bool],
     point_priors: &[PointPrior],
     prior_sqrt_scale: f64,
     gauge: GaugeState,
@@ -585,6 +589,10 @@ fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumula
 
     for (local_point, value) in points.iter().enumerate() {
         let point = point_offset + local_point;
+        if is_inactive(inactive_points, point) {
+            clear_inactive_point(&mut point_cache, point);
+            continue;
+        }
         let local = linearize_point_with_hessian_and_active::<true, TRANSLATION_ONLY, _>(
             model,
             poses,
@@ -616,7 +624,6 @@ fn assemble_retained_range_impl<const TRANSLATION_ONLY: bool, H: HessianAccumula
                 &mut local,
                 value,
                 &point_priors[prior_index],
-                gauge.scene_scale,
                 prior_sqrt_scale,
             );
         }
@@ -726,10 +733,25 @@ pub(in crate::kernel::multi_view) fn finalize_assembly<H: HessianAccumulator>(
     assembly
 }
 
+/// Floor the damping diagonal of every unit-homogeneous block: each camera's rotation and
+/// translation (or baseline sphere) coordinates apart, each intrinsic block, and each free
+/// sensor's rotation and translation apart. A floor relative to a block that mixes radians with
+/// lengths would depend on the units of the scene.
 pub(super) fn prepare_damping_diagonal(diagonal: &mut [f64], layout: VariableLayout<'_>) -> usize {
     let mut clamped = 0;
-    for (&offset, &dimension) in layout.offsets.iter().zip(layout.pose_dimensions) {
-        clamped += clamp_damping_block(&mut diagonal[offset..offset + dimension]);
+    for (camera, (&offset, &dimension)) in layout
+        .offsets
+        .iter()
+        .zip(layout.pose_dimensions)
+        .enumerate()
+    {
+        let rotation = if layout.pose_mask(camera).rotation() {
+            dimension.min(3)
+        } else {
+            0
+        };
+        let (rotation, translation) = diagonal[offset..offset + dimension].split_at_mut(rotation);
+        clamped += clamp_damping_block(rotation) + clamp_damping_block(translation);
     }
     for (&offset, &dimension) in layout
         .intrinsic_offsets
@@ -737,6 +759,11 @@ pub(super) fn prepare_damping_diagonal(diagonal: &mut [f64], layout: VariableLay
         .zip(layout.intrinsic_dimensions)
     {
         clamped += clamp_damping_block(&mut diagonal[offset..offset + dimension]);
+    }
+    for (&offset, &dimension) in layout.sensor_offsets.iter().zip(layout.sensor_dimensions) {
+        let (rotation, translation) =
+            diagonal[offset..offset + dimension].split_at_mut(dimension.min(3));
+        clamped += clamp_damping_block(rotation) + clamp_damping_block(translation);
     }
     clamped
 }
@@ -840,6 +867,7 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
         points,
         fixed,
         priors,
+        inactive_points,
     } = problem;
     let LinearizationPolicy {
         gauge,
@@ -891,6 +919,20 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
     let mut point_prior_index = 0;
 
     for (point, value) in points.iter().enumerate() {
+        if is_inactive(inactive_points, point) {
+            #[cfg(feature = "faer")]
+            if let Some(cache) = point_cache.as_mut() {
+                clear_inactive_point(cache, point);
+            }
+            if priors
+                .points
+                .get(point_prior_index)
+                .is_some_and(|prior| prior.point == point)
+            {
+                point_prior_index += 1;
+            }
+            continue;
+        }
         let local = linearize_point_with_hessian_and_active::<true, TRANSLATION_ONLY, _>(
             model,
             poses,
@@ -922,13 +964,7 @@ fn assemble_with_hessian_problem_impl<const TRANSLATION_ONLY: bool, H: HessianAc
             .get(point_prior_index)
             .filter(|prior| prior.point == point);
         if let Some(prior) = point_prior {
-            accumulate_point_prior(
-                &mut local,
-                value,
-                prior,
-                gauge.scene_scale,
-                prior_sqrt_scale,
-            );
+            accumulate_point_prior(&mut local, value, prior, prior_sqrt_scale);
             point_prior_index += 1;
         }
         assembly.cost += local.cost;

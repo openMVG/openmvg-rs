@@ -170,7 +170,7 @@ fn bundle_problem_uses_only_triangulation_support() {
     let pose_indices: Vec<_> = problem
         .observations()
         .iter()
-        .map(|observation| observation.pose())
+        .map(|observation| problem.views()[observation.view()].pose())
         .collect();
 
     assert_eq!(pose_indices, vec![0, 2]);
@@ -342,7 +342,8 @@ fn bundle_problem_lists_only_intrinsic_groups_of_posed_views() {
         )
         .unwrap(),
     ])
-    .unwrap();
+    .unwrap()
+    .into();
     set_feature_pixels(
         &mut workspace,
         centers

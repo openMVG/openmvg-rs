@@ -68,6 +68,16 @@ impl ViewGraph {
         self.calibrated_intrinsics
     }
 
+    /// Focal-length prior of one camera model, inherited from the [`Dataset`](crate::Dataset);
+    /// `None` for an unknown model.
+    #[must_use]
+    pub fn intrinsic_prior(
+        &self,
+        intrinsic: crate::IntrinsicId,
+    ) -> Option<crate::model::IntrinsicPrior> {
+        self.workspace.intrinsic_prior(intrinsic)
+    }
+
     /// Extraction method the front end extracted the features with; `None` when another
     /// extractor supplied them.
     #[must_use]

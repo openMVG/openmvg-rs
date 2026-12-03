@@ -1,0 +1,4 @@
+{
+  "rule": "parquet.type",
+  "description": "an extra list column is annotated MAP, which a reader could decode as a list"
+}

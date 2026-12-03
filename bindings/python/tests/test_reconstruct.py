@@ -197,8 +197,8 @@ def test_two_view_reconstruction_registers_both_images(scene: Path, engine: str)
 def test_global_without_a_core_raises_no_reconstruction(scene: Path) -> None:
     for png in sorted(scene.glob("*.png"))[2:]:
         png.unlink()
-    # Nearly parallel bearings under this wrong calibration cannot establish a metric core.
-    (scene / "K.txt").write_text(k_matrix(1_000_000.0))
+    # Bearings bent by a principal point far outside the image cannot establish a metric core.
+    (scene / "K.txt").write_text(f"{FOCAL} 0 {50 * WIDTH}\n0 {FOCAL} {50 * HEIGHT}\n0 0 1\n")
     with pytest.raises(NoReconstructionError):
         reconstruct(scene, engine="global", progress=False)
 
@@ -295,6 +295,15 @@ def test_writer_errors(rendered: Path, tmp_path: Path) -> None:
         result.write_ply(b"points.ply")  # type: ignore[arg-type]
 
 
+def test_colmap_export_refuses_image_names_with_whitespace(scene: Path, tmp_path: Path) -> None:
+    # COLMAP's text format splits an image line on whitespace and would cut this name short.
+    (scene / "view_00.png").rename(scene / "view 00.png")
+    result = reconstruct(scene, progress=False)
+    with pytest.raises(ExportError, match=r'"view 00\.png".*whitespace'):
+        result.write_colmap(tmp_path / "out")
+    assert not (tmp_path / "out" / "sparse").exists()
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions as non-root"
 )
@@ -331,10 +340,11 @@ def test_unreadable_input_raises_permission_error(scene: Path) -> None:
     assert caught.value.filename == str(image)
 
 
-def test_one_worker_gives_the_same_reconstruction(rendered: Path, tmp_path: Path) -> None:
+def test_worker_count_does_not_change_the_reconstruction(rendered: Path, tmp_path: Path) -> None:
+    # Explicit counts: the default pool can have a single thread on a small runner.
     reconstruct(rendered, progress=False, max_workers=1).write_colmap(tmp_path / "one")
-    reconstruct(rendered, progress=False).write_colmap(tmp_path / "all")
-    assert colmap_bytes(tmp_path / "one") == colmap_bytes(tmp_path / "all")
+    reconstruct(rendered, progress=False, max_workers=2).write_colmap(tmp_path / "two")
+    assert colmap_bytes(tmp_path / "one") == colmap_bytes(tmp_path / "two")
 
 
 def test_progress_draws_nothing_when_stderr_is_not_a_terminal(

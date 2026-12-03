@@ -5,21 +5,33 @@
 use crate::numerics::sparse::SymmetricPattern;
 
 #[cfg(feature = "parallel")]
+use crate::kernel::RelativePose;
+#[cfg(feature = "parallel")]
 use crate::kernel::multi_view::{
     BundleAdjustmentPriors, FixedVariableBlocks, MultiViewMeasurements, PixelObservation,
     ScaleGauge,
 };
 #[cfg(feature = "parallel")]
-use crate::kernel::{PinholeCamera, RelativePose};
-#[cfg(feature = "parallel")]
 use crate::numerics::refine::{Loss, NoiseModel};
+#[cfg(feature = "parallel")]
+use openmvg_core::camera::Camera;
 
 #[cfg(feature = "parallel")]
 use super::super::super::model::ObservationModel;
 #[cfg(feature = "parallel")]
 use crate::kernel::multi_view::schur::GaugeState;
 
+use super::super::retained::{BlockRuns, GroupRuns};
 use super::*;
+
+/// The block runs of calibrated cameras of one coordinate each.
+fn camera_runs<'a>(
+    group_runs: &'a GroupRuns,
+    point_offsets: &'a [usize],
+    cameras: &'a [u32],
+) -> BlockRuns<'a> {
+    group_runs.runs(point_offsets, cameras, &[0, 1, 2], &[1, 1, 1], &[], &[])
+}
 
 #[allow(clippy::type_complexity)]
 fn fixture() -> (
@@ -85,15 +97,18 @@ fn reference(
 #[test]
 fn compact_index_preserves_point_order_and_skips_empty_cross_ranges() {
     let (pattern, scatter, _, _, _, _, _) = fixture();
+    let calibrated = GroupRuns::default();
     let assembly = DirectSchurAssemblyWorkspace::try_new(
         2,
         &[0, 2, 4, 6, 8],
-        &[0, 1, 0, 2, 1, 2, 0, 1],
-        &[1, 1, 1],
         &[0, 2, 4, 6, 6],
+        camera_runs(&calibrated, &[0, 2, 4, 6, 8], &[0, 1, 0, 2, 1, 2, 0, 1]),
+        &[1, 1, 1],
+        &[],
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("direct assembly index is valid");
 
@@ -115,12 +130,14 @@ fn materialization_matches_point_major_reference() {
     let mut assembly = DirectSchurAssemblyWorkspace::try_new(
         1,
         &point_offsets,
-        &cameras,
-        &[1, 1, 1],
         &cross_offsets,
+        camera_runs(&GroupRuns::default(), &point_offsets, &cameras),
+        &[1, 1, 1],
+        &[],
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("direct assembly index is valid");
     let base = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -133,22 +150,24 @@ fn materialization_matches_point_major_reference() {
 }
 
 #[test]
-fn indexed_parameters_materialize_unique_shared_blocks() {
+fn shared_group_runs_materialize_unique_shared_blocks() {
     let (pattern, scatter, _, _, cross_offsets, hessians, crosses) = fixture();
-    // Each point lists unique active scalar parameters. This is the same
-    // representation used by grouped radial tracks after a shared
-    // intrinsic block has been deduplicated.
-    let parameters = [0, 1, 0, 2, 1, 2];
-    let mut assembly = DirectSchurAssemblyWorkspace::try_new_indexed(
+    // Cameras 0 and 1 have one pose coordinate each and share intrinsic group 0, block 2. Point
+    // 0 sees both cameras with the group fixed for it; points 1 and 2 see one camera each, then
+    // the shared group block the first time they see it.
+    let group_runs = GroupRuns::from_parts(vec![0, 0], vec![0, 0, 1, 2], vec![0, 0]);
+    let runs = group_runs.runs(&[0, 2, 3, 4], &[0, 1, 0, 1], &[0, 1], &[1, 1], &[2], &[1]);
+    let mut assembly = DirectSchurAssemblyWorkspace::try_new(
         1,
         &[0, 2, 4, 6],
         &cross_offsets,
-        &parameters,
+        runs,
         &[1, 1, 1],
         &[],
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("indexed direct assembly is valid");
     let base = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -167,12 +186,14 @@ fn materialization_is_bitwise_stable_across_thread_counts() {
     let mut one = DirectSchurAssemblyWorkspace::try_new(
         1,
         &point_offsets,
-        &cameras,
-        &[1, 1, 1],
         &cross_offsets,
+        camera_runs(&GroupRuns::default(), &point_offsets, &cameras),
+        &[1, 1, 1],
+        &[],
         pattern.dimension(),
         pattern.value_count(),
         &scatter,
+        None,
     )
     .expect("one-thread index is valid");
     let mut one_values = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -181,12 +202,14 @@ fn materialization_is_bitwise_stable_across_thread_counts() {
         let mut assembly = DirectSchurAssemblyWorkspace::try_new(
             threads,
             &point_offsets,
-            &cameras,
-            &[1, 1, 1],
             &cross_offsets,
+            camera_runs(&GroupRuns::default(), &point_offsets, &cameras),
+            &[1, 1, 1],
+            &[],
             pattern.dimension(),
             pattern.value_count(),
             &scatter,
+            None,
         )
         .expect("multi-thread index is valid");
         let mut values = vec![10.0, 1.0, 2.0, 11.0, 3.0, 12.0];
@@ -205,7 +228,7 @@ struct FullPointFixture {
     point_offsets: Vec<usize>,
     observation_cameras: Vec<u32>,
     point_cross_offsets: Vec<usize>,
-    cameras: Vec<PinholeCamera>,
+    cameras: Vec<Camera>,
 }
 
 #[cfg(feature = "parallel")]
@@ -227,7 +250,7 @@ fn full_point_fixture(point_count: usize) -> FullPointFixture {
         RelativePose::new(identity, [0.0; 3]),
         RelativePose::new(identity, [0.2, 0.0, 0.0]),
     ];
-    let cameras = vec![PinholeCamera::new(500.0, 500.0, 0.0, 0.0); 2];
+    let cameras = vec![Camera::try_pinhole(500.0, 500.0, 0.0, 0.0).unwrap(); 2];
     let mut points = Vec::with_capacity(point_count);
     let mut observations = Vec::with_capacity(2 * point_count);
     let mut point_offsets = Vec::with_capacity(point_count + 1);
@@ -242,13 +265,13 @@ fn full_point_fixture(point_count: usize) -> FullPointFixture {
             4.0 + 0.001 * (point % 17) as f64,
         ];
         points.push(value);
-        for camera in 0..2 {
-            let camera_point = [value[0] + poses[camera].translation[0], value[1], value[2]];
+        for (camera, pose) in poses.iter().enumerate() {
+            let camera_point = [value[0] + pose.translation[0], value[1], value[2]];
             observations.push(PixelObservation::new(
                 camera,
                 [
-                    cameras[camera].fx * camera_point[0] / camera_point[2],
-                    cameras[camera].fy * camera_point[1] / camera_point[2],
+                    500.0 * camera_point[0] / camera_point[2],
+                    500.0 * camera_point[1] / camera_point[2],
                 ],
             ));
             observation_cameras.push(camera as u32);
@@ -335,7 +358,7 @@ fn run_full_point_assembly(
     direct: &mut DirectSchurAssemblyWorkspace,
     fixture: &FullPointFixture,
 ) -> FullPointResult {
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.point_offsets,
         cameras: &fixture.cameras,
@@ -357,9 +380,10 @@ fn run_full_point_assembly(
             points: &fixture.points,
             fixed: FixedVariableBlocks::NONE,
             priors: BundleAdjustmentPriors::NONE,
+            inactive_points: &[],
         },
         schur::LinearizationPolicy {
-            gauge: GaugeState::new(ScaleGauge::Free, &fixture.poses, 1.0),
+            gauge: GaugeState::new(ScaleGauge::Free, &fixture.poses),
             loss: Loss::L2,
             noise: NoiseModel::Unit,
             damping: 1e-3,
@@ -412,12 +436,21 @@ fn full_point_assembly_is_bitwise_stable_across_worker_counts() {
     let mut one = DirectSchurAssemblyWorkspace::try_new(
         1,
         &fixture.point_offsets,
-        &fixture.observation_cameras,
-        &[6, 6],
         &fixture.point_cross_offsets,
+        GroupRuns::default().runs(
+            &fixture.point_offsets,
+            &fixture.observation_cameras,
+            &[0, 6],
+            &[6, 6],
+            &[],
+            &[],
+        ),
+        &[6, 6],
+        &[],
         fixture.pattern.dimension(),
         fixture.pattern.value_count(),
         &fixture.scatter,
+        None,
     )
     .expect("one-thread full assembler is valid");
     assert!(one.logical_point_ranges.len() > 2);
@@ -426,12 +459,21 @@ fn full_point_assembly_is_bitwise_stable_across_worker_counts() {
         let mut assembly = DirectSchurAssemblyWorkspace::try_new(
             threads,
             &fixture.point_offsets,
-            &fixture.observation_cameras,
-            &[6, 6],
             &fixture.point_cross_offsets,
+            GroupRuns::default().runs(
+                &fixture.point_offsets,
+                &fixture.observation_cameras,
+                &[0, 6],
+                &[6, 6],
+                &[],
+                &[],
+            ),
+            &[6, 6],
+            &[],
             fixture.pattern.dimension(),
             fixture.pattern.value_count(),
             &fixture.scatter,
+            None,
         )
         .expect("multi-thread full assembler is valid");
         let actual = run_full_point_assembly(&mut assembly, &fixture);

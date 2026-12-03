@@ -6,7 +6,7 @@ use super::geometry_tables::{
     ALP_GEOMETRY_COMPATIBILITY_UPPER, ALP_GEOMETRY_FINAL_MOVE_CAP_LOG2, ALP_GEOMETRY_PROFILE_CASES,
     ALP_GEOMETRY_REFERENCE_CASES,
 };
-use super::octave_dedup::{AdjacentOctavePreference, remove_adjacent_octave_duplicates};
+use super::octave_dedup::remove_adjacent_octave_duplicates;
 use super::scale_fit::*;
 use super::tables::ALP_SCALE_REFERENCE_CASES;
 use super::tables::SIGMAS;
@@ -34,8 +34,7 @@ pub(crate) struct DescribedKeypoint {
     /// Detector-specific scale metadata.
     ///
     /// Detected ALP points store the spatial Q-fit bucket (1 or 2),
-    /// not the nearest Gaussian level. [`AlpExtractor::describe_at_support_scale`]
-    /// stores the nearest Gaussian level for externally supplied positions.
+    /// not the nearest Gaussian level.
     pub scale_index: usize,
     /// `true` if the keypoint is an LoG maximum, `false` if a minimum.
     pub is_max: bool,
@@ -93,7 +92,7 @@ impl AlpExtractor {
         image: &GrayImage,
         feature_budget: &B,
     ) -> Vec<DescribedKeypoint> {
-        self.run_stream(image, feature_budget, true)
+        stream::run_stored(image, &self.detection_params(), feature_budget, true, Some)
             .iter()
             .map(|feature| {
                 let mut keypoint = DescribedKeypoint::from(Self::public_geometry(feature));
@@ -289,7 +288,13 @@ fn public_correction_runs_once_per_emitted_candidate() {
             FeatureBudgetPolicy::spatial_four_by_four(0),
         ] {
             reset_public_correction_calls();
-            let features = extractor.run_stream(&image, &budget, describe);
+            let features = stream::run_stored(
+                &image,
+                &extractor.detection_params(),
+                &budget,
+                describe,
+                Some,
+            );
             assert_eq!(public_correction_calls(), features.len());
             if budget.is_unlimited() {
                 assert!(features.len() > 8);
@@ -298,60 +303,6 @@ fn public_correction_runs_once_per_emitted_candidate() {
                 assert!(features.iter().all(|feature| feature.descriptor.is_some()));
             }
         }
-    }
-}
-
-#[test]
-fn external_description_drops_invalid_support_geometry() {
-    let image = create_textured_image(128);
-    let extractor = AlpExtractor::default();
-    assert_eq!(
-        extractor
-            .describe_at_support_scale(&image, &[(64.0, 64.0, 2.4, 0.0)])
-            .len(),
-        1
-    );
-    let mut positions = vec![(64.0, 64.0, 0.0, 0.0), (64.0, 64.0, -1.0, 0.0)];
-    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        positions.extend([
-            (value, 64.0, 2.4, 0.0),
-            (64.0, value, 2.4, 0.0),
-            (64.0, 64.0, value, 0.0),
-            (64.0, 64.0, 2.4, value),
-        ]);
-    }
-    assert!(
-        extractor
-            .describe_at_support_scale(&image, &positions)
-            .is_empty()
-    );
-}
-
-#[test]
-fn describe_at_support_scale_preserves_representable_input_scales() {
-    let image = create_textured_image(128);
-    let requested = [2.4, 3.0, 3.2, 4.0];
-    let positions: Vec<_> = requested
-        .iter()
-        .enumerate()
-        .map(|(index, &sigma)| (56.0 + index as f32 * 4.0, 64.0, sigma, 0.0))
-        .collect();
-
-    let described = AlpExtractor::default().describe_at_support_scale(&image, &positions);
-    assert_eq!(described.keypoints.len(), requested.len());
-    for expected in requested {
-        assert!(
-            described
-                .keypoints
-                .iter()
-                .any(|keypoint| (keypoint.sigma - expected).abs() <= f32::EPSILON),
-            "missing requested sigma {expected}; got {:?}",
-            described
-                .keypoints
-                .iter()
-                .map(|keypoint| keypoint.sigma)
-                .collect::<Vec<_>>()
-        );
     }
 }
 
@@ -485,7 +436,7 @@ fn test_geometry(x: f32, y: f32, sigma: f32, peak: f32, is_max: bool) -> ScaleSp
         orientation: 0.0,
         peak,
         octave: 0,
-        scale_index: get_nearest_scale_index(sigma),
+        scale_index: 0,
         is_max,
     }
 }
@@ -501,11 +452,7 @@ fn test_adjacent_octave_dedup_keeps_strongest_signed_peak() {
         test_geometry(15.1, 15.1, 1.6, -25.0, false),
     ];
 
-    remove_adjacent_octave_duplicates(
-        &mut previous,
-        &mut current,
-        AdjacentOctavePreference::StrongestSignedResponse,
-    );
+    remove_adjacent_octave_duplicates(&mut previous, &mut current);
 
     assert_eq!(previous.len(), 1);
     assert_eq!(previous[0].peak, -40.0);
@@ -518,11 +465,7 @@ fn test_adjacent_octave_dedup_preserves_opposite_polarity() {
     let mut previous = vec![test_geometry(10.0, 10.0, 3.2, 20.0, true)];
     let mut current = vec![test_geometry(5.0, 5.0, 1.6, -30.0, false)];
 
-    remove_adjacent_octave_duplicates(
-        &mut previous,
-        &mut current,
-        AdjacentOctavePreference::StrongestSignedResponse,
-    );
+    remove_adjacent_octave_duplicates(&mut previous, &mut current);
 
     assert_eq!(previous.len(), 1);
     assert_eq!(current.len(), 1);
@@ -606,11 +549,7 @@ fn test_indexed_adjacent_octave_dedup_matches_reference_order() {
     let mut expected_previous = previous.clone();
     let mut expected_current = current.clone();
     remove_adjacent_octave_duplicates_reference(&mut expected_previous, &mut expected_current);
-    remove_adjacent_octave_duplicates(
-        &mut previous,
-        &mut current,
-        AdjacentOctavePreference::StrongestSignedResponse,
-    );
+    remove_adjacent_octave_duplicates(&mut previous, &mut current);
 
     assert_eq!(previous, expected_previous);
     assert_eq!(current, expected_current);
@@ -678,45 +617,12 @@ fn test_gaussian_filter_large_parallel_path_preserves_constant() {
     }
 }
 
-// ========================================================================
-// get_nearest_scale_index Tests
-// ========================================================================
-
-#[test]
-fn test_get_nearest_scale_index_exact_values() {
-    // SIGMAS = [1.6, 2.262742, 3.2, 4.525483]
-    assert_eq!(get_nearest_scale_index(1.6), 0);
-    assert_eq!(get_nearest_scale_index(2.262742), 1);
-    assert_eq!(get_nearest_scale_index(3.2), 2);
-    assert_eq!(get_nearest_scale_index(4.525483), 3);
-}
-
-#[test]
-fn test_get_nearest_scale_index_intermediate_values() {
-    // SIGMAS = [1.6, 2.262742, 3.2, 4.525483]
-    // Midpoints: (1.6+2.26)/2=1.93, (2.26+3.2)/2=2.73, (3.2+4.52)/2=3.86
-    // Test values between scales
-    assert_eq!(get_nearest_scale_index(1.9), 0); // 1.9 < 1.93, closer to 1.6
-    assert_eq!(get_nearest_scale_index(2.0), 1); // 2.0 > 1.93, closer to 2.26
-    assert_eq!(get_nearest_scale_index(2.7), 1); // 2.7 < 2.73, closer to 2.26
-    assert_eq!(get_nearest_scale_index(4.0), 3); // 4.0 > 3.86, closer to 4.52
-}
-
 #[test]
 fn q_fit_uses_only_reference_central_levels() {
     assert_eq!(get_q_scale_index(SIGMAS[0]), 1);
     assert_eq!(get_q_scale_index(SIGMAS[1]), 1);
     assert_eq!(get_q_scale_index(SIGMAS[1] + 0.001), 2);
     assert_eq!(get_q_scale_index(SIGMAS[3]), 2);
-}
-
-#[test]
-fn test_get_nearest_scale_index_extreme_values() {
-    // Very small sigma should return 0
-    assert_eq!(get_nearest_scale_index(0.5), 0);
-
-    // Very large sigma should return 3
-    assert_eq!(get_nearest_scale_index(10.0), 3);
 }
 
 // ========================================================================
@@ -853,7 +759,7 @@ fn test_extract_typed_u8() {
 }
 
 #[test]
-fn stored_u8_and_geometry_paths_preserve_float_pipeline_bits() {
+fn u8_and_geometry_paths_preserve_float_pipeline_bits() {
     let image = GrayImage::from_fn(192, 256, |row, col| {
         ((row * 17 + col * 29 + row * col * 3) % 251) as f32
     });
@@ -876,7 +782,7 @@ fn stored_u8_and_geometry_paths_preserve_float_pipeline_bits() {
         FeatureBudgetPolicy::strongest(0),
     ] {
         let detector = AlpExtractor::with_preset(AlpPreset::High).with_feature_budget(budget);
-        let expected = detector.extract_typed::<U8Descriptor>(&image).unwrap();
+        let expected = detector.extract_f32(&image).unwrap();
         let actual = detector.extract_u8(&image).unwrap();
         assert_eq!(
             actual.keypoints.iter().map(bits).collect::<Vec<_>>(),
@@ -884,15 +790,19 @@ fn stored_u8_and_geometry_paths_preserve_float_pipeline_bits() {
         );
         assert_eq!(actual.descriptors.len(), expected.descriptors.len());
         for (actual, expected) in actual.descriptors.iter().zip(&expected.descriptors) {
-            assert_eq!(actual.as_slice(), expected.as_slice());
-            assert_eq!(actual.scale().to_bits(), expected.scale().to_bits());
+            let rounded: Vec<u8> = expected
+                .as_slice()
+                .iter()
+                .map(|&value| value.round().clamp(0.0, 255.0) as u8)
+                .collect();
+            assert_eq!(actual.as_slice(), rounded.as_slice());
             assert_eq!(actual.scale(), 255.0);
         }
-        let expected_geometry: Vec<_> = detector
-            .run_stream(&image, &budget, false)
-            .iter()
-            .map(AlpExtractor::public_geometry)
-            .collect();
+        let expected_geometry: Vec<_> =
+            stream::run_stored(&image, &detector.detection_params(), &budget, false, Some)
+                .iter()
+                .map(AlpExtractor::public_geometry)
+                .collect();
         assert_eq!(
             detector
                 .detect_keypoints(&image)
@@ -916,42 +826,6 @@ fn geometry_and_u8_storage_do_not_reserve_float_descriptor_payloads() {
         size_of::<stream::StreamFeature<U8Descriptor>>() + 350
             < size_of::<stream::StreamFeature<[f32; 128]>>()
     );
-}
-
-#[test]
-fn custom_non_send_descriptor_storage_still_converts_in_output_order() {
-    #[cfg(not(feature = "std"))]
-    use alloc::rc::Rc;
-    #[cfg(feature = "std")]
-    use std::rc::Rc;
-
-    #[derive(Clone)]
-    struct LocalDescriptor(Rc<[f32; 128]>);
-    impl DescriptorStorage for LocalDescriptor {
-        const DIM: usize = 128;
-        type Element = f32;
-        fn from_root_sift(values: &[f32]) -> Result<Self, super::super::DescriptorError> {
-            let values = values.try_into().map_err(|_| {
-                super::super::DescriptorError::DimensionMismatch {
-                    expected: 128,
-                    actual: values.len(),
-                }
-            })?;
-            Ok(Self(Rc::new(values)))
-        }
-        fn as_slice(&self) -> &[f32] {
-            self.0.as_ref()
-        }
-    }
-    let image = create_gaussian_blob_image(100, (50.0, 50.0), 5.0, 200.0);
-    let detector = AlpExtractor::new(5.0, 2.0, 20.0);
-    let expected = detector.extract_f32(&image).unwrap();
-    let actual = detector.extract_typed::<LocalDescriptor>(&image).unwrap();
-    assert!(!actual.keypoints.is_empty());
-    assert_eq!(actual.keypoints, expected.keypoints);
-    for (actual, expected) in actual.descriptors.iter().zip(&expected.descriptors) {
-        assert_eq!(actual.as_slice(), expected.as_slice());
-    }
 }
 
 #[cfg(all(feature = "parallel", feature = "std"))]
@@ -1146,12 +1020,19 @@ fn alp_extraction_matches_fixed_fixture_bits() {
     // This fixture covers anchor geometry, public scale, and descriptors for
     // the scale response operators, scale ownership and spatial competition
     // within one level of the anchor sigma.
-    // Transcendental implementations differ between std and libm, so these
-    // complete fingerprints are x86-64 regression locks for both profiles.
-    // Generated coefficient bits are covered independently on every target.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    // With `std`, transcendental functions come from the platform's C math
+    // library (glibc here); without it, from the pure-Rust libm, except where
+    // std's inherent methods shadow it in test builds (see `math_compat`). Each
+    // complete fingerprint is therefore a regression lock for x86-64 Linux with
+    // glibc. Generated coefficient bits are covered independently on every target.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu",
+        feature = "std"
+    ))]
     assert_eq!(hash, 0xd8d0_b617_f47d_58b4);
-    #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "std")))]
     assert_eq!(hash, 0xab38_f111_a08d_0466);
 }
 
@@ -1386,53 +1267,6 @@ fn spatial_refinement_requires_finite_matching_definiteness() {
         let mut geometry = test_geometry(4.0, 4.0, 3.2, center, maximum);
         assert!(!refine_keypoint_2d(&mut geometry, &nonfinite, 12.1));
     }
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn external_description_rebuilds_only_used_prefix_and_ignores_unused_thresholds() {
-    use super::super::storage::DescriptorStorage;
-    use super::blur::{column_blur_calls, reset_column_blur_calls};
-    let image = create_textured_image(256);
-    let extractor = AlpExtractor::default();
-    let irrelevant_thresholds = AlpExtractor::new(f32::NAN, f32::NAN, f32::NAN);
-    for (sigma, octave) in [(2.4, 0), (4.8, 1), (6.4, 2)] {
-        let positions = [(128.0, 128.0, sigma, 0.2)];
-        stream::reset_octave_base_rebuilds();
-        let result = extractor.describe_at_support_scale(&image, &positions);
-        assert_eq!(stream::octave_base_rebuilds(), octave);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result.keypoints[0].octave, octave);
-        assert_eq!(result.keypoints[0].sigma.to_bits(), sigma.to_bits());
-        let alternate = irrelevant_thresholds.describe_at_support_scale(&image, &positions);
-        assert_eq!(result.keypoints, alternate.keypoints);
-        assert_eq!(
-            result.descriptors[0]
-                .as_slice()
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            alternate.descriptors[0]
-                .as_slice()
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>()
-        );
-    }
-    stream::reset_octave_base_rebuilds();
-    reset_column_blur_calls();
-    let invalid = [
-        (f32::NAN, 128.0, 2.4, 0.0),
-        (128.0, 128.0, 0.0, 0.0),
-        (128.0, 128.0, 2.4, f32::INFINITY),
-    ];
-    assert!(
-        extractor
-            .describe_at_support_scale(&image, &invalid)
-            .is_empty()
-    );
-    assert_eq!(stream::octave_base_rebuilds(), 0);
-    assert_eq!(column_blur_calls(), 0);
 }
 
 #[test]

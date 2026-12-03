@@ -3,15 +3,22 @@
 
 //! Allocation-free Nielsen gain-ratio damping.
 
+/// Initial damping `λ`, relative to the curvature diagonal it scales.
 pub const DEFAULT_INITIAL_DAMPING: f64 = 1e-4;
 const MINIMUM_DAMPING: f64 = 1e-12;
 const MAXIMUM_DAMPING: f64 = 1e12;
 
 /// Nielsen gain-ratio damping shared by fixed-size and BA optimizers.
 ///
-/// The value is dimensionless because each solver applies it to a local
-/// curvature diagonal. Rejections retain history through the increasing
-/// `nu` multiplier; an accepted step resets that history.
+/// The value is dimensionless because each solver applies it to a local curvature diagonal. An
+/// accepted step with gain ratio `ρ` multiplies it by `max(1/3, 1 − (2ρ − 1)³)`; each rejection
+/// multiplies it by `ν`, which doubles per consecutive rejection and resets to 2 on acceptance.
+/// The value stays in `[1e-12, 1e12]`.
+///
+/// # References
+///
+/// - H. B. Nielsen. "Damping parameter in Marquardt's method." Technical report IMM-REP-1999-05,
+///   Technical University of Denmark, 1999.
 #[derive(Clone, Copy, Debug)]
 pub struct NielsenController {
     value: f64,

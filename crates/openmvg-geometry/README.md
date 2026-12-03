@@ -5,7 +5,7 @@ triangulation, alignment and averaging.
 
 ```toml
 [dependencies]
-openmvg-geometry = "0.1"
+openmvg-geometry = "0.2"
 ```
 
 Recover a homography from 50 matches, 5 of them wrong:

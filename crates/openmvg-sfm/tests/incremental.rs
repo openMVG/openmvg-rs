@@ -119,7 +119,7 @@ fn observed_incremental_events_are_ordered_and_behavior_neutral() {
         &mut unobserved,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
         None,
     )
@@ -137,7 +137,7 @@ fn observed_incremental_events_are_ordered_and_behavior_neutral() {
         &mut observed,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
         Some(&mut sink),
     )
@@ -374,26 +374,7 @@ impl BundleAdjustmentBackend for RmseRegressingSeedBa {
         )
         .unwrap();
         Ok(BaBackendStatus::Proposed(Box::new(
-            openmvg_sfm::ba::Solution::try_new(
-                problem,
-                problem
-                    .poses()
-                    .iter()
-                    .map(|camera| camera.pose().clone())
-                    .collect(),
-                problem
-                    .intrinsics()
-                    .iter()
-                    .map(|intrinsic| intrinsic.intrinsics().clone())
-                    .collect(),
-                problem
-                    .points()
-                    .iter()
-                    .map(|point| *point.position())
-                    .collect(),
-                report,
-            )
-            .unwrap(),
+            openmvg_sfm::ba::Solution::try_new(problem, problem.initial_state(), report).unwrap(),
         )))
     }
 }
@@ -511,7 +492,7 @@ fn configured_seed_ba_requires_backend_before_reconstruction() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap_err();
@@ -538,7 +519,7 @@ fn seed_ba_rejects_underconstrained_seed_before_calling_backend() {
         &SevenMatchMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap_err();
@@ -573,7 +554,7 @@ fn seed_ba_uses_fixed_unit_baseline_before_p3p_growth() {
         &SeedBaOrderRegistrar {
             ba_calls: &backend.calls,
         },
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap();
@@ -636,7 +617,7 @@ fn rejected_seed_ba_geometry_rolls_back_seed_state() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&BehindCameraSeedBa),
     )
     .unwrap_err();
@@ -663,7 +644,7 @@ fn seed_ba_reprojection_regression_rolls_back_seed_state() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&RmseRegressingSeedBa),
     )
     .unwrap_err();
@@ -692,7 +673,7 @@ fn rejected_final_ba_retains_pre_final_reconstruction_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -706,7 +687,7 @@ fn rejected_final_ba_retains_pre_final_reconstruction_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .unwrap();
@@ -767,7 +748,7 @@ fn numerical_final_ba_failure_rolls_back_without_aborting_reconstruction() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect("a numerical final-BA failure retains the growth reconstruction");
@@ -797,7 +778,7 @@ fn invalid_configuration_final_ba_failure_is_propagated() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect_err("an invalid final-BA configuration must abort reconstruction");
@@ -829,7 +810,7 @@ fn invalid_configuration_periodic_ba_failure_is_propagated() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
     )
     .expect_err("an invalid BA configuration must not be hidden as a rejected proposal");
@@ -859,7 +840,7 @@ fn final_refinement_rollback_event_exposes_the_restored_workspace() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -895,7 +876,7 @@ fn final_refinement_rollback_event_exposes_the_restored_workspace() {
         &mut workspace,
         &config,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&backend),
         Some(&mut sink),
     )
@@ -944,7 +925,7 @@ fn incremental_driver_reconstructs_three_camera_scene() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -1020,7 +1001,7 @@ impl Triangulator for FailMultiViewTriangulation {
                 "injected track-update failure".to_owned(),
             ));
         }
-        DltTriangulator::default().triangulate(observations)
+        TrackTriangulatorAdapter::all_observations().triangulate(observations)
     }
 }
 
@@ -1051,6 +1032,115 @@ fn single_view_track_update_failure_rolls_back_the_reconstruction() {
     assert!(workspace.landmarks().is_empty());
     assert!(workspace.registration_failures().is_empty());
     workspace.validate().unwrap();
+}
+
+/// Triangulates nothing from views 0 and 1 alone, so an initial pair (0, 1) has no structure.
+struct NoStructureFromViewsZeroAndOne;
+
+impl Triangulator for NoStructureFromViewsZeroAndOne {
+    fn triangulate(
+        &self,
+        observations: &[PosedPixelObservation<'_>],
+    ) -> Result<TriangulationVerdict> {
+        let mut views = observations
+            .iter()
+            .map(|observation| observation.view.index())
+            .collect::<Vec<_>>();
+        views.sort_unstable();
+        if views == [0, 1] {
+            return Ok(TriangulationVerdict::Rejected(
+                TriangulationRejectReason::RejectedByImplementation,
+            ));
+        }
+        TrackTriangulatorAdapter::all_observations().triangulate(observations)
+    }
+}
+
+#[test]
+fn a_failed_best_initial_pair_falls_back_to_the_next_candidate() {
+    let mut workspace = three_camera_workspace();
+    let config = openmvg_sfm::testing::minimal_incremental_config()
+        .with_initial_pair(InitialPairPolicy::BestPair(
+            InitialPairConfig::default().with_min_inliers(8),
+        ))
+        .with_min_registration_support(4)
+        .with_registration_min_inliers(4)
+        .with_triangulation_min_observations(2);
+    prepare_frontend(
+        &mut workspace,
+        &InjectExtractor,
+        &InjectMatcher,
+        &InjectVerifier,
+    )
+    .unwrap();
+    let best = select_initial_pair(&workspace, config.initial_pair()).unwrap();
+    assert_eq!(best.views, [ViewId::new(0), ViewId::new(1)]);
+
+    let report = incremental_sfm_with(
+        &mut workspace,
+        &config,
+        &GenRansacP3pRegistrar::default(),
+        &NoStructureFromViewsZeroAndOne,
+        None,
+        None,
+    )
+    .expect("the next initial pair seeds the run");
+
+    assert_eq!(
+        report.initialization.seed.views,
+        [ViewId::new(0), ViewId::new(2)]
+    );
+    let [rejected] = report.initialization.rejected_seeds.as_slice() else {
+        panic!("only the best pair failed");
+    };
+    assert_eq!(rejected.views, [ViewId::new(0), ViewId::new(1)]);
+    assert!(rejected.reason.contains("triangulatable"));
+    assert_eq!(report.registered_view_count, 3);
+}
+
+/// Every pair of three views fails: the second attempt brings view 2, and the third pair has no
+/// view that a failed attempt did not use, so it is not tried.
+#[test]
+fn initial_pair_attempts_stop_when_no_candidate_brings_an_untried_view() {
+    struct CountingNoStructure(AtomicUsize);
+    impl Triangulator for CountingNoStructure {
+        fn triangulate(
+            &self,
+            observations: &[PosedPixelObservation<'_>],
+        ) -> Result<TriangulationVerdict> {
+            if observations.len() == 2 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(TriangulationVerdict::Rejected(
+                TriangulationRejectReason::RejectedByImplementation,
+            ))
+        }
+    }
+    let mut workspace = three_camera_workspace();
+    let config = openmvg_sfm::testing::minimal_incremental_config()
+        .with_initial_pair(InitialPairPolicy::BestPair(
+            InitialPairConfig::default().with_min_inliers(8),
+        ))
+        .with_triangulation_min_observations(2);
+    let triangulator = CountingNoStructure(AtomicUsize::new(0));
+
+    let error = incremental_from_frontend(
+        &mut workspace,
+        &config,
+        &InjectExtractor,
+        &InjectMatcher,
+        &InjectVerifier,
+        &GenRansacP3pRegistrar::default(),
+        &triangulator,
+        None,
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("triangulatable"));
+    // Two attempts of eight shared tracks each.
+    assert_eq!(triangulator.0.load(Ordering::SeqCst), 16);
+    assert_eq!(workspace.pose_store().populated_count(), 0);
+    assert!(workspace.landmarks().is_empty());
 }
 
 #[test]
@@ -1088,7 +1178,7 @@ fn retriangulation_extends_seed_landmarks_to_third_view() {
             &InjectMatcher,
             &InjectVerifier,
             &GenRansacP3pRegistrar::default(),
-            &DltTriangulator::default(),
+            &TrackTriangulatorAdapter::all_observations(),
             None,
         )
         .unwrap();
@@ -1139,7 +1229,7 @@ fn adaptive_growth_ba_reaches_the_backend_and_is_reported() {
         &InjectMatcher,
         &InjectVerifier,
         &GenRansacP3pRegistrar::default(),
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         Some(&ba),
     )
     .unwrap();
@@ -1184,7 +1274,7 @@ fn failed_candidate_is_retried_only_after_the_growth_frontier_is_exhausted() {
         &InjectMatcher,
         &InjectVerifier,
         &registrar,
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();
@@ -1222,7 +1312,7 @@ fn failed_frontier_without_retained_growth_is_not_retried() {
         &InjectMatcher,
         &InjectVerifier,
         &registrar,
-        &DltTriangulator::default(),
+        &TrackTriangulatorAdapter::all_observations(),
         None,
     )
     .unwrap();

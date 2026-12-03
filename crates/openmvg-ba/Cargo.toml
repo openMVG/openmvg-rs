@@ -32,12 +32,11 @@ faer = { workspace = true, optional = true, features = ["std", "sparse-linalg"] 
 openmvg-core = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true, optional = true }
-crossbeam-utils = { workspace = true, optional = true }
 
 [features]
 default = ["faer"]
 faer = ["dep:faer"]
-parallel = ["faer", "dep:rayon", "dep:crossbeam-utils"]
+parallel = ["faer", "dep:rayon"]
 # In-tree validation kernels; no semver guarantee.
 unstable-internals = []
 
@@ -62,12 +61,12 @@ name = "native_capabilities"
 required-features = ["faer"]
 
 [[test]]
-name = "bundle_adjustment"
-required-features = ["unstable-internals"]
+name = "rigs"
+required-features = ["faer"]
 
 [[test]]
 name = "multi_view_bundle_adjustment"
-required-features = ["unstable-internals"]
+required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "multi_view_evaluation"
@@ -83,7 +82,7 @@ required-features = ["unstable-internals"]
 
 [[test]]
 name = "self_calibration"
-required-features = ["unstable-internals"]
+required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "sparse_bundle_adjustment"
@@ -107,27 +106,19 @@ required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "statistical_validation"
-required-features = ["unstable-internals"]
+required-features = ["unstable-internals", "faer"]
 
 [[test]]
 name = "parallel_assembly_zero_alloc"
 harness = false
 required-features = ["unstable-internals", "faer", "parallel"]
 
-[[bench]]
-name = "two_view_ba"
-harness = false
-test = false
-required-features = ["unstable-internals"]
+[[test]]
+name = "digests"
+required-features = ["parallel"]
 
 [[bench]]
 name = "multi_view_ba"
-harness = false
-test = false
-required-features = ["unstable-internals", "faer"]
-
-[[bench]]
-name = "dense_vs_sparse_ba"
 harness = false
 test = false
 required-features = ["unstable-internals", "faer"]
@@ -138,4 +129,12 @@ required-features = ["faer"]
 
 [[example]]
 name = "robust_loss_and_gauge"
+required-features = ["faer"]
+
+[[example]]
+name = "rig_bundle_adjustment"
+required-features = ["faer"]
+
+[[test]]
+name = "rig_gauge"
 required-features = ["faer"]

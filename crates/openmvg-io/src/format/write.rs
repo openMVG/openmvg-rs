@@ -51,6 +51,7 @@ use super::manifest::{self, Manifest, TableEntry};
 use super::rule::{Rule, Violation};
 use super::schema::{ID_COLUMNS, LType, Scalar};
 use super::table::{Column, Table, Values, scalar_type};
+use super::version::Version;
 
 /// Rows per row group (§8).
 const ROW_GROUP_ROWS: usize = 131_072;
@@ -93,7 +94,7 @@ fn manifest_text(manifest: &Manifest, generator: Option<&str>) -> serde_json::Re
         profiles: &manifest.profiles,
         length_unit: manifest.length_unit.name(),
         extensions_used: &manifest.extensions_used,
-        extensions_required: &manifest.extensions_required,
+        extensions_required: &[],
         tables: manifest
             .tables
             .iter()
@@ -117,10 +118,10 @@ fn checked_manifest(tables: &Tables, options: &ManifestFields) -> Result<Manifes
         values
     };
     let draft = Manifest {
+        version: Version::CURRENT,
         profiles: distinct(&options.profiles),
         length_unit: options.length_unit,
         extensions_used: distinct(&options.extensions_used),
-        extensions_required: Vec::new(),
         tables: tables
             .iter()
             .map(|(name, table)| TableEntry {

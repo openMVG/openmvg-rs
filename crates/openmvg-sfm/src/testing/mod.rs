@@ -4,7 +4,7 @@
 //! Synthetic fixtures and ground-truth-initialized validation runners for tests and benchmarks.
 //!
 //! The `unstable-test-support` feature exposes this module for OpenMVG's in-tree validation: the
-//! synthetic scene builders, the [`oracle`] fixture and runners (and data types such as
+//! synthetic [`oracle`] fixture and runners (and data types such as
 //! [`oracle::OracleObservation`]), the stable hashing and seed
 //! derivation in [`determinism`], and the bundle-adjustment, registration, and engine-backend
 //! fault-injection [`seams`]. None of it is covered by semver; any item may change or disappear
@@ -123,7 +123,7 @@ pub fn apply_workspace_fixture_state(
                     "fixture model pair {pair} is not present in the graph"
                 ))
             })?;
-        workspace.geometric_models.set(pair_id.index(), model)?;
+        std::sync::Arc::make_mut(&mut workspace.geometric_models).set(pair_id.index(), model)?;
     }
     for pose in state.poses {
         workspace.set_pose(pose)?;
@@ -136,10 +136,7 @@ pub fn apply_workspace_fixture_state(
 mod synthetic;
 
 #[cfg(feature = "unstable-test-support")]
-pub use synthetic::{
-    CameraArrangement, SceneType, SyntheticScene, SyntheticSceneBuilder, SyntheticSceneConfig,
-    SyntheticSceneGenerator,
-};
+use synthetic::{SyntheticSceneBuilder, SyntheticSceneConfig};
 
 /// Build a checked BA proposal for orchestration contract tests.
 #[allow(clippy::too_many_arguments)]
@@ -205,7 +202,11 @@ pub fn bundle_solution_with_diagnostics(
         Ok(report) => report,
         Err(error) => panic!("test report must be valid: {error}"),
     };
-    match openmvg_ba::Solution::try_new(problem, poses, intrinsics, points, report) {
+    let mut state = problem.initial_state();
+    state.poses = poses;
+    state.intrinsics = intrinsics;
+    state.points = points;
+    match openmvg_ba::Solution::try_new(problem, state, report) {
         Ok(solution) => solution,
         Err(error) => panic!("test solution must be valid: {error}"),
     }

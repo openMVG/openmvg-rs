@@ -54,6 +54,7 @@ pub enum Camera {
 
 impl CameraModel for Camera {
     /// Projects a 3D point using the appropriate camera model.
+    #[inline]
     fn project(&self, point: &Vector3<f64>) -> Result<Point2<f64>, ProjectionError> {
         match self {
             Camera::Pinhole(cam) => cam.project(point),
@@ -63,6 +64,7 @@ impl CameraModel for Camera {
         }
     }
 
+    #[inline]
     fn project_with_jacobian(
         &self,
         point: &Vector3<f64>,
@@ -76,6 +78,7 @@ impl CameraModel for Camera {
     }
 
     /// Unprojects a 2D pixel using the appropriate camera model.
+    #[inline]
     fn unproject(&self, pixel: &Point2<f64>) -> Result<Vector3<f64>, ProjectionError> {
         match self {
             Camera::Pinhole(cam) => cam.unproject(pixel),
@@ -125,6 +128,7 @@ impl Camera {
     ///
     /// Returns the model-specific [`ProjectionError`] when the pixel is non-finite, outside the
     /// camera domain, or cannot be inverted through its distortion model.
+    #[inline]
     pub fn bearing(&self, pixel: &Point2<f64>) -> Result<UnitVector3<f64>, ProjectionError> {
         self.unproject(pixel)
             .and_then(|direction| try_normalize_bearing(&direction))

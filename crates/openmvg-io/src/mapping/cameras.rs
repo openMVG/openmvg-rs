@@ -12,15 +12,26 @@
 //!
 //! A distortion variant names exactly the coefficients it models, so a modeled coefficient whose
 //! value is zero stays a value and an unmodeled one stays null (§6).
+//!
+//! `intrinsics_source` carries what the SfM types know about where the values come from:
+//!
+//! ```text
+//! calibrated intrinsics           <->  calibration   (every non-spherical camera, or none)
+//! IntrinsicPrior::Guess           <->  guess
+//! IntrinsicPrior::Trusted         <->  metadata, or null when read
+//! Camera::Spherical               <->  null
+//! ```
 
 use openmvg_core::camera::{
     BrownConradyCamera, FisheyeCamera, FisheyeDistortion, PinholeCamera, RadialDistortion,
     SphericalCamera, TangentialDistortion,
 };
+use openmvg_sfm::model::IntrinsicPrior;
 use openmvg_sfm::{Camera, SfmError};
 
 use super::columns::{Rows, TableBuilder};
 use crate::error::{Error, Result};
+use crate::format::schema::INTRINSICS_SOURCES;
 use crate::format::table::Table;
 
 /// One `cameras` row without its ID.
@@ -35,7 +46,54 @@ pub(super) struct CameraRow {
     k: [Option<f64>; 4],
     /// `p1`, `p2`.
     p: [Option<f64>; 2],
-    pub(super) calibrated: Option<bool>,
+    pub(super) intrinsics_source: Option<&'static str>,
+}
+
+/// Where the parameter values of a camera come from (§6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IntrinsicsSource {
+    /// Every parameter was measured; a reconstruction keeps them fixed.
+    Calibration,
+    /// A trusted focal length with nominal other parameters.
+    Metadata,
+    /// A placeholder focal length.
+    Guess,
+}
+
+impl IntrinsicsSource {
+    /// The source a writer records for a camera model with `prior`, whose dataset is
+    /// `calibrated` or not.
+    pub(super) fn new(calibrated: bool, prior: IntrinsicPrior) -> Self {
+        if calibrated {
+            Self::Calibration
+        } else if prior == IntrinsicPrior::Guess {
+            Self::Guess
+        } else {
+            Self::Metadata
+        }
+    }
+
+    /// Every source, in declaration order, which is the order of their §6 names in
+    /// `INTRINSICS_SOURCES`.
+    const ALL: [Self; INTRINSICS_SOURCES.len()] = [Self::Calibration, Self::Metadata, Self::Guess];
+
+    /// The source named `name`, which the checks restrict to the §6 values.
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.name() == name)
+    }
+
+    /// The §6 name of this source.
+    const fn name(self) -> &'static str {
+        INTRINSICS_SOURCES[self as usize]
+    }
+
+    /// The focal-length prior of a camera from this source: a guess, or trusted.
+    pub(super) const fn prior(self) -> IntrinsicPrior {
+        match self {
+            Self::Guess => IntrinsicPrior::Guess,
+            Self::Calibration | Self::Metadata => IntrinsicPrior::Trusted,
+        }
+    }
 }
 
 fn pinhole_values(pinhole: &PinholeCamera) -> [f64; 4] {
@@ -48,12 +106,18 @@ fn pinhole_values(pinhole: &PinholeCamera) -> [f64; 4] {
 }
 
 impl CameraRow {
-    /// The row of `camera` for images of `width` x `height` pixels.
-    pub(super) fn new(camera: &Camera, width: i32, height: i32, calibrated: bool) -> Result<Self> {
+    /// The row of `camera` for images of `width` x `height` pixels, whose values come from
+    /// `source`; a spherical camera records no source.
+    pub(super) fn new(
+        camera: &Camera,
+        width: i32,
+        height: i32,
+        source: IntrinsicsSource,
+    ) -> Result<Self> {
         let mut row = CameraRow {
             width,
             height,
-            calibrated: Some(calibrated),
+            intrinsics_source: Some(source.name()),
             ..CameraRow::default()
         };
         match camera {
@@ -91,6 +155,7 @@ impl CameraRow {
             }
             Camera::Spherical(camera) => {
                 row.model = "SPHERICAL";
+                row.intrinsics_source = None;
                 if i64::from(camera.width()) != i64::from(width) {
                     return Err(Error::Unsupported(format!(
                         "a spherical camera {} pixels wide is used by images {width} pixels wide",
@@ -115,6 +180,10 @@ pub(super) fn cameras_table(rows: &[(i64, CameraRow)]) -> Result<Table> {
         .iter()
         .map(|(_, row)| Some(row.model.to_owned()))
         .collect();
+    let sources: Vec<Option<String>> = rows
+        .iter()
+        .map(|(_, row)| row.intrinsics_source.map(str::to_owned))
+        .collect();
     TableBuilder::new("cameras", rows.len())
         .int64("id", rows.iter().map(|(id, _)| *id).collect())
         .nullable_string("model", &models)
@@ -130,10 +199,7 @@ pub(super) fn cameras_table(rows: &[(i64, CameraRow)]) -> Result<Table> {
         .nullable_double("k4", k(3))
         .nullable_double("p1", p(0))
         .nullable_double("p2", p(1))
-        .nullable_boolean(
-            "calibrated",
-            rows.iter().map(|(_, row)| row.calibrated).collect(),
-        )
+        .nullable_string("intrinsics_source", &sources)
         .build()
 }
 

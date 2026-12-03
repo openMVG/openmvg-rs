@@ -74,7 +74,7 @@ pub(crate) fn runtime_arch() -> pulp::Arch {
 
 #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline(always)]
-pub(crate) fn squared_l2_f32_v3(simd: pulp::x86::V3, a: &[f32], b: &[f32]) -> f32 {
+fn squared_l2_f32_v3(simd: pulp::x86::V3, a: &[f32], b: &[f32]) -> f32 {
     let Ok(a) = <&[f32; 128]>::try_from(a) else {
         return squared_l2_f32_blocked(a, b);
     };
@@ -105,21 +105,96 @@ pub(crate) fn squared_l2_f32_v3(simd: pulp::x86::V3, a: &[f32], b: &[f32]) -> f3
 pub(crate) fn squared_l2_f32_v3_inner(simd: pulp::x86::V3, a: &[f32; 128], b: &[f32; 128]) -> f32 {
     use pulp::{Simd, cast, f32x8};
 
-    let (a_blocks, a_tail) = pulp::as_arrays::<8, _>(a);
-    let (b_blocks, b_tail) = pulp::as_arrays::<8, _>(b);
-    let mut sums = [simd.splat_f32x8(0.0); 4];
-    for (block, (left, right)) in a_blocks.iter().zip(b_blocks).enumerate() {
-        let left: f32x8 = cast(*left);
-        let right: f32x8 = cast(*right);
-        let difference = simd.sub_f32x8(left, right);
-        sums[block % 4] = simd.add_f32x8(sums[block % 4], simd.mul_f32x8(difference, difference));
+    // Block `i` of 8 values adds into partial sum `i % 4`. The four sums are named locals rather
+    // than an array indexed by `i % 4`: when the caller's loop body is large, LLVM may not unroll
+    // this loop, and an indexed array then lives on the stack, which halves the speed.
+    let (a_quads, a_tail) = pulp::as_arrays::<4, _>(pulp::as_arrays::<8, _>(a).0);
+    let (b_quads, b_tail) = pulp::as_arrays::<4, _>(pulp::as_arrays::<8, _>(b).0);
+    let square = |left: &[f32; 8], right: &[f32; 8]| {
+        let difference = simd.sub_f32x8(cast::<_, f32x8>(*left), cast::<_, f32x8>(*right));
+        simd.mul_f32x8(difference, difference)
+    };
+    let zero = simd.splat_f32x8(0.0);
+    let (mut sum0, mut sum1, mut sum2, mut sum3) = (zero, zero, zero, zero);
+    for (left, right) in a_quads.iter().zip(b_quads) {
+        sum0 = simd.add_f32x8(sum0, square(&left[0], &right[0]));
+        sum1 = simd.add_f32x8(sum1, square(&left[1], &right[1]));
+        sum2 = simd.add_f32x8(sum2, square(&left[2], &right[2]));
+        sum3 = simd.add_f32x8(sum3, square(&left[3], &right[3]));
     }
-    let total = simd.add_f32x8(
-        simd.add_f32x8(sums[0], sums[1]),
-        simd.add_f32x8(sums[2], sums[3]),
-    );
+    let total = simd.add_f32x8(simd.add_f32x8(sum0, sum1), simd.add_f32x8(sum2, sum3));
     debug_assert!(a_tail.is_empty() && b_tail.is_empty());
     simd.reduce_sum_f32s(total)
+}
+
+/// Fold the distances from `query` to each candidate inside one AVX2 region: `kernel` for a
+/// 128-value candidate, `distance` for any other length.
+///
+/// This is the `fold_distances` of the 128-value squared-L2 metrics, which choose the kernel once
+/// per database scan instead of once per candidate.
+#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline(always)]
+pub(crate) fn fold_distances_v3<'a, T: 'a, I, R, F, K, D>(
+    simd: pulp::x86::V3,
+    query: &[T; 128],
+    candidates: I,
+    initial: R,
+    fold: F,
+    kernel: K,
+    distance: D,
+) -> R
+where
+    I: IntoIterator<Item = &'a [T]>,
+    F: FnMut(R, usize, f32) -> R,
+    K: Fn(pulp::x86::V3, &[T; 128], &[T; 128]) -> f32,
+    D: Fn(&[T], &[T]) -> f32,
+{
+    struct Operation<'query, T, I, R, F, K, D> {
+        simd: pulp::x86::V3,
+        query: &'query [T; 128],
+        candidates: I,
+        initial: R,
+        fold: F,
+        kernel: K,
+        distance: D,
+    }
+
+    impl<'candidate, T: 'candidate, I, R, F, K, D> pulp::NullaryFnOnce
+        for Operation<'_, T, I, R, F, K, D>
+    where
+        I: IntoIterator<Item = &'candidate [T]>,
+        F: FnMut(R, usize, f32) -> R,
+        K: Fn(pulp::x86::V3, &[T; 128], &[T; 128]) -> f32,
+        D: Fn(&[T], &[T]) -> f32,
+    {
+        type Output = R;
+
+        // A plain loop keeps the kernel in the AVX2 function body;
+        // `Iterator::fold` may be outlined without the target feature.
+        #[inline(always)]
+        fn call(self) -> Self::Output {
+            let mut fold = self.fold;
+            let mut state = self.initial;
+            for (index, candidate) in self.candidates.into_iter().enumerate() {
+                let distance = match candidate.try_into() {
+                    Ok(candidate) => (self.kernel)(self.simd, self.query, candidate),
+                    Err(_) => (self.distance)(self.query, candidate),
+                };
+                state = fold(state, index, distance);
+            }
+            state
+        }
+    }
+
+    simd.vectorize(Operation {
+        simd,
+        query,
+        candidates,
+        initial,
+        fold,
+        kernel,
+        distance,
+    })
 }
 
 /// Portable squared L2 in the summation order of the AVX2 kernel: element `i`
@@ -152,11 +227,12 @@ fn squared_l2_f32_blocked(a: &[f32], b: &[f32]) -> f32 {
 pub fn squared_l2_f64(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len(), "descriptor lengths must match");
 
-    if a.is_empty() {
-        return 0.0;
+    let mut sum = 0.0f64;
+    for (&left, &right) in a.iter().zip(b) {
+        let difference = left - right;
+        sum += difference * difference;
     }
-
-    squared_l2_f64_loop(a, b)
+    sum
 }
 
 /// Compute the L2 (Euclidean) distance between two f32 slices.
@@ -201,24 +277,6 @@ pub(crate) fn squared_l2_f32_loop(a: &[f32], b: &[f32]) -> f32 {
     }
 
     let mut sum = 0.0f32;
-    for i in 0..a.len() {
-        let d = a[i] - b[i];
-        sum += d * d;
-    }
-    sum
-}
-
-/// Sequential-loop squared L2 distance (f64), the kernel behind
-/// [`squared_l2_f64`].
-#[inline]
-pub(crate) fn squared_l2_f64_loop(a: &[f64], b: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len(), "descriptor lengths must match");
-
-    if a.is_empty() {
-        return 0.0;
-    }
-
-    let mut sum = 0.0f64;
     for i in 0..a.len() {
         let d = a[i] - b[i];
         sum += d * d;

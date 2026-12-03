@@ -38,8 +38,6 @@ pub enum BaSolveStatus {
     Degenerate,
     /// The input state was returned unchanged with no iteration counted.
     Skipped,
-    /// The backend failed numerically.
-    NumericalFailure,
     /// The backend reported no status this vocabulary represents; also the value of a
     /// deserialized report without a status.
     #[default]
@@ -108,7 +106,8 @@ pub struct BaDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observability: Option<BaObservabilityDiagnostics>,
     /// Intrinsic groups a self-calibrating solve held at their input values because their
-    /// observations did not constrain the declared camera model's parameters.
+    /// observations did not constrain the declared camera model's parameters, or because the
+    /// refined parameters no longer unprojected every pixel of the image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconstrained_intrinsics: Vec<IntrinsicId>,
 }
@@ -187,23 +186,7 @@ pub struct BundleAdjustmentReport {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum BaUnsupportedCapability {
-    /// A camera model in the problem.
-    CameraModel,
-    /// The requested intrinsic refinement.
-    IntrinsicRefinement,
-    /// The requested optimization scope.
-    OptimizationScope,
-    /// The requested robust loss.
-    RobustLoss,
-    /// The requested linear solver.
-    LinearSolver,
-    /// The problem's gauge.
-    Gauge,
-    /// The structure of the observation graph.
-    Topology,
-    /// The target platform or enabled features.
-    Platform,
-    /// Any other capability; the native adapter reports every unsupported solve as this.
+    /// Any capability; the native adapter reports every unsupported solve as this.
     Other,
 }
 
@@ -255,8 +238,6 @@ impl std::error::Error for BaNotApplicable {}
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum BaPreflightDeferralReason {
-    /// The solve workspace upper bound exceeds its configured limit.
-    WorkspaceLimit,
     /// The bounded observability probe itself exceeded its work budget.
     ObservabilityProbeResourceLimit,
     /// The bounded track subset of the probe did not cover every free camera.
@@ -266,9 +247,6 @@ pub enum BaPreflightDeferralReason {
     /// The probe produced no positive observability certificate; also used for probe
     /// refusals the adapter does not recognize.
     ObservabilityNotCertified,
-    /// The bounded probe did not provide an aligned certificate, so admissibility requires exact
-    /// rank evidence while the selected execution plan is iterative.
-    ExactObservabilityRequiresDirect,
 }
 
 /// Typed decision returned before a potentially expensive BA solve.
@@ -280,8 +258,6 @@ pub enum BaPreflightDecision {
     Proceed,
     /// Skip the solve; the caller may choose a different reconstruction route.
     Deferred(BaPreflightDeferralReason),
-    /// The backend cannot represent the problem.
-    NotApplicable(BaNotApplicable),
 }
 
 /// Backend-neutral resource and observability evidence gathered before BA.

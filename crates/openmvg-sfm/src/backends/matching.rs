@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pair-proposal and matching contracts: [`PairProposer`], [`PairMatcher`], and the
-//! [`PreparedPairMatcher`] state built once per matching stage.
+//! Matching contracts: [`PairMatcher`] and the [`PreparedPairMatcher`] state built once per
+//! matching stage.
 
 use openmvg_core::RunSeed;
 
@@ -89,12 +89,6 @@ impl std::fmt::Debug for PairMatcherPreparation<'_> {
     }
 }
 
-/// Propose a sparse image-pair graph from already extracted features.
-pub trait PairProposer: Send + Sync {
-    /// Candidate pairs to match; the pipeline deduplicates them into the pair graph.
-    fn propose_pairs(&self, features: FeaturesView<'_>) -> Result<Vec<ViewPair>>;
-}
-
 /// Matcher state prepared once for all selected pairs in one matching stage.
 ///
 /// Implementations may borrow the immutable feature snapshot supplied during
@@ -120,6 +114,14 @@ pub trait PairMatcher: Send + Sync {
         _ctx: PairMatcherPreparation<'a>,
     ) -> Result<Option<Box<dyn PreparedPairMatcher + 'a>>> {
         Ok(None)
+    }
+
+    /// Upper estimate, in bytes, of the state [`Self::prepare`] holds for the whole stage.
+    ///
+    /// The pipeline takes it off the available memory before it sizes the pool of pair workers.
+    /// The default is 0, for matchers that prepare nothing.
+    fn prepared_memory_bytes(&self, _ctx: PairMatcherPreparation<'_>) -> usize {
+        0
     }
 
     /// Match `fi` (features of `ctx.view_i`) against `fj` (features of `ctx.view_j`).

@@ -58,11 +58,6 @@ impl LType {
         }
     }
 
-    /// Whether a column read as `found` from its Parquet type stores a §5 column of this type.
-    pub(crate) fn accepts(self, found: LType) -> bool {
-        self.stored() == found
-    }
-
     /// The type of the column as stored, which §7.3 hashes: a fixed-size list is a `LIST<T>`.
     pub(crate) const fn stored(self) -> LType {
         match self {
@@ -160,28 +155,47 @@ const fn id(name: &'static str) -> ColumnSpec {
 const ROTATION: LType = LType::FixedSizeList(Scalar::Double, 9);
 const VECTOR: LType = LType::FixedSizeList(Scalar::Double, 3);
 
+/// The `cameras` columns: the parameters, then the column that says where they come from.
+const fn camera_columns(source: ColumnSpec) -> [ColumnSpec; 15] {
+    [
+        id("id"),
+        required("model", LType::String),
+        bounded(required("width", LType::INT32), Bound::Positive),
+        bounded(required("height", LType::INT32), Bound::Positive),
+        bounded(nullable("fx", LType::DOUBLE), Bound::Positive),
+        bounded(nullable("fy", LType::DOUBLE), Bound::Positive),
+        nullable("cx", LType::DOUBLE),
+        nullable("cy", LType::DOUBLE),
+        nullable("k1", LType::DOUBLE),
+        nullable("k2", LType::DOUBLE),
+        nullable("k3", LType::DOUBLE),
+        nullable("k4", LType::DOUBLE),
+        nullable("p1", LType::DOUBLE),
+        nullable("p2", LType::DOUBLE),
+        source,
+    ]
+}
+
+static CAMERA_COLUMNS: [ColumnSpec; 15] =
+    camera_columns(nullable("intrinsics_source", LType::String));
+
+/// The `cameras` table of version `0.1-draft`, whose nullable BOOLEAN `calibrated` the current
+/// version replaced with `intrinsics_source` (§3).
+pub(crate) static CAMERAS_0_1_DRAFT: TableSpec = TableSpec {
+    name: "cameras",
+    key: &["id"],
+    columns: &CAMERA_0_1_DRAFT_COLUMNS,
+};
+
+static CAMERA_0_1_DRAFT_COLUMNS: [ColumnSpec; 15] =
+    camera_columns(nullable("calibrated", LType::BOOLEAN));
+
 /// The §5 tables, in the order the specification lists them.
 pub(crate) static SCHEMA: &[TableSpec] = &[
     TableSpec {
         name: "cameras",
         key: &["id"],
-        columns: &[
-            id("id"),
-            required("model", LType::String),
-            bounded(required("width", LType::INT32), Bound::Positive),
-            bounded(required("height", LType::INT32), Bound::Positive),
-            bounded(nullable("fx", LType::DOUBLE), Bound::Positive),
-            bounded(nullable("fy", LType::DOUBLE), Bound::Positive),
-            nullable("cx", LType::DOUBLE),
-            nullable("cy", LType::DOUBLE),
-            nullable("k1", LType::DOUBLE),
-            nullable("k2", LType::DOUBLE),
-            nullable("k3", LType::DOUBLE),
-            nullable("k4", LType::DOUBLE),
-            nullable("p1", LType::DOUBLE),
-            nullable("p2", LType::DOUBLE),
-            nullable("calibrated", LType::BOOLEAN),
-        ],
+        columns: &CAMERA_COLUMNS,
     },
     TableSpec {
         name: "views",
@@ -310,6 +324,7 @@ pub(crate) fn profile_tables(profile: &str) -> Option<&'static [&'static str]> {
 
 pub(crate) const CAMERA_MODELS: &[&str] = &["PINHOLE", "BROWN_CONRADY", "FISHEYE", "SPHERICAL"];
 pub(crate) const PAIR_MODELS: &[&str] = &["essential", "fundamental", "homography", "rotation"];
+pub(crate) const INTRINSICS_SOURCES: &[&str] = &["calibration", "metadata", "guess"];
 
 /// Columns that get min/max statistics (§8).
 pub(crate) const ID_COLUMNS: &[&str] = &[

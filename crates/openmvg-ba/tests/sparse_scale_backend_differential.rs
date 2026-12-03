@@ -3,14 +3,16 @@
 
 #![cfg(feature = "faer")]
 
+use openmvg_ba::kernel::multi_view::sparse::{SparseTopology, SparseWorkspaceOptions};
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
+    RelativePose, multi_view::MultiViewMeasurements, multi_view::PixelObservation,
     multi_view::ScaleGauge, multi_view::sparse::IterativeSchurOptions,
     multi_view::sparse::RetainedSchurMatvec, multi_view::sparse::SparseBundleAdjustmentReport,
-    multi_view::sparse::SparseBundleAdjustmentWorkspace,
-    multi_view::sparse::SparseCameraSolveQuality, multi_view::sparse::refine_ba_multi_view_sparse,
+    multi_view::sparse::SparseCameraSolveQuality, multi_view::sparse::SparseWorkspace,
+    multi_view::sparse::refine_ba_multi_view_sparse,
 };
 use openmvg_ba::numerics::refine::{NoiseModel, Options, RefinementStatus};
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 const CAMERA_COUNT: usize = 5;
 const POINT_COUNT: usize = 40;
@@ -21,7 +23,9 @@ struct Scene {
     initial_points: Vec<[f64; 3]>,
     observations: Vec<PixelObservation>,
     point_offsets: Vec<usize>,
-    cameras: [PinholeCamera; CAMERA_COUNT],
+    /// The pinhole camera every pose shares, and its fixed lens per pose.
+    camera: PinholeCamera,
+    cameras: Vec<Camera>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +58,7 @@ fn seeded_sparse_backends_agree_across_scene_scales() {
 }
 
 fn compare_backends(scene: &Scene, scene_scale: f64) {
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &scene.observations,
         point_offsets: &scene.point_offsets,
         cameras: &scene.cameras,
@@ -65,22 +69,21 @@ fn compare_backends(scene: &Scene, scene_scale: f64) {
     let mut direct_points = initial_points.clone();
     let mut iterative_poses = initial_poses;
     let mut iterative_points = initial_points;
-    let mut direct_workspace =
-        SparseBundleAdjustmentWorkspace::try_new(CAMERA_COUNT, measurements, gauge)
-            .expect("seeded direct topology must be valid");
+    let mut direct_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(CAMERA_COUNT, measurements, gauge),
+        SparseWorkspaceOptions::default(),
+    )
+    .expect("seeded direct topology must be valid");
     let iterative_options = IterativeSchurOptions::new()
         .with_maximum_iterations(400)
         .with_relative_tolerance(1.0e-10)
         .with_matvec(RetainedSchurMatvec::Fused)
         .with_exact_camera_rank_diagnostics(true);
-    let mut iterative_workspace =
-        SparseBundleAdjustmentWorkspace::try_new_with_iterative_schur_options(
-            CAMERA_COUNT,
-            measurements,
-            gauge,
-            iterative_options,
-        )
-        .expect("seeded iterative topology must be valid");
+    let mut iterative_workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(CAMERA_COUNT, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(iterative_options),
+    )
+    .expect("seeded iterative topology must be valid");
     let options = Options::l2(35);
 
     let direct = refine_ba_multi_view_sparse(
@@ -117,7 +120,6 @@ fn compare_backends(scene: &Scene, scene_scale: f64) {
     );
     assert!(iterative.iterative_camera_steps() > 0);
     assert_eq!(iterative.direct_fallback_steps, 0);
-    assert_eq!(iterative.linear_guard_fallback_steps, 0);
 
     assert_scaled_close(
         direct.final_cost,
@@ -205,15 +207,11 @@ fn compare_projections(
         for observation in scene.point_offsets[point]..scene.point_offsets[point + 1] {
             let measurement = scene.observations[observation];
             let camera = measurement.camera;
-            let direct = project(
-                &direct_poses[camera],
-                &direct_points[point],
-                scene.cameras[camera],
-            );
+            let direct = project(&direct_poses[camera], &direct_points[point], &scene.camera);
             let iterative = project(
                 &iterative_poses[camera],
                 &iterative_points[point],
-                scene.cameras[camera],
+                &scene.camera,
             );
             for axis in 0..2 {
                 assert_scaled_close(
@@ -281,8 +279,8 @@ fn seeded_scene(seed: u64) -> Scene {
             ]
         })
         .collect();
-    let camera = PinholeCamera::new(760.0, 745.0, 320.0, 240.0);
-    let cameras = [camera; CAMERA_COUNT];
+    let camera = PinholeCamera::try_new(760.0, 745.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); CAMERA_COUNT];
     let mut observations = Vec::with_capacity(4 * POINT_COUNT);
     let mut point_offsets = Vec::with_capacity(POINT_COUNT + 1);
     point_offsets.push(0);
@@ -292,7 +290,7 @@ fn seeded_scene(seed: u64) -> Scene {
             if !visible {
                 continue;
             }
-            let mut pixel = project(pose, point, camera);
+            let mut pixel = project(pose, point, &camera);
             pixel[0] += rng.range(-0.025, 0.025);
             pixel[1] += rng.range(-0.025, 0.025);
             observations.push(PixelObservation::new(camera_index, pixel));
@@ -317,6 +315,7 @@ fn seeded_scene(seed: u64) -> Scene {
         initial_points,
         observations,
         point_offsets,
+        camera,
         cameras,
     }
 }
@@ -326,7 +325,7 @@ fn rotation_y(angle: f64) -> [[f64; 3]; 3] {
     [[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]]
 }
 
-fn project(pose: &RelativePose, point: &[f64; 3], camera: PinholeCamera) -> [f64; 2] {
+fn project(pose: &RelativePose, point: &[f64; 3], camera: &PinholeCamera) -> [f64; 2] {
     let camera_point: [f64; 3] = std::array::from_fn(|row| {
         pose.rotation[row][0] * point[0]
             + pose.rotation[row][1] * point[1]
@@ -334,7 +333,7 @@ fn project(pose: &RelativePose, point: &[f64; 3], camera: PinholeCamera) -> [f64
             + pose.translation[row]
     });
     [
-        camera.fx * camera_point[0] / camera_point[2] + camera.cx,
-        camera.fy * camera_point[1] / camera_point[2] + camera.cy,
+        camera.focal_x() * camera_point[0] / camera_point[2] + camera.principal_x(),
+        camera.focal_y() * camera_point[1] / camera_point[2] + camera.principal_y(),
     ]
 }

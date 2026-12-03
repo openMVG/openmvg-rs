@@ -13,6 +13,8 @@ use crate::ops::averaging::GlobalAveragingReport;
 use crate::ops::probes::{GraphProbes, active_edge_component_count, graph_probes};
 use crate::progress::{SfmProgressSink, SfmProgressStage, cancellation_point};
 use crate::{Result, SfmError, SfmWorkspace, ViewId};
+
+use super::report::GlobalCandidateRoute;
 use nalgebra::{Rotation3, Vector3};
 use openmvg_core::camera::CameraModel;
 use openmvg_geometry::averaging::global_positioning::{GlobalPositioningConfig, position_globally};
@@ -80,12 +82,13 @@ impl Default for PretrackedGlobalPositioningConfig {
 pub(crate) fn solve_direction_translation(
     workspace: &mut SfmWorkspace,
     config: &GlobalAveragingConfig,
-    translation_scope: crate::config::GlobalTranslationScope,
+    route: GlobalCandidateRoute,
     rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
     translation_solver: crate::backends::TranslationAveragingFn,
     triangulator: &dyn Triangulator,
     progress: &dyn SfmProgressSink,
 ) -> Result<GlobalTranslationReport> {
+    let translation_scope = route.translation_scope();
     cancellation_point(progress)?;
     progress.begin(SfmProgressStage::TranslationAveraging, 1);
     let rotations = validate_pretracked_rotations(
@@ -111,6 +114,7 @@ pub(crate) fn solve_direction_translation(
         workspace,
         config,
         triangulator,
+        route.min_track_observations(),
         workspace.keypoint_store().populated_count(),
         workspace.match_store().populated_count(),
         workspace.geometric_model_store().populated_count(),
@@ -128,12 +132,13 @@ pub(crate) fn solve_direction_translation(
 pub(crate) fn solve_mixed_translation(
     workspace: &mut SfmWorkspace,
     config: &GlobalAveragingConfig,
-    translation_scope: crate::config::GlobalTranslationScope,
+    route: GlobalCandidateRoute,
     positioning: &PretrackedGlobalPositioningConfig,
     rotation_preparation: &crate::ops::averaging::GlobalRotationPreparation,
     triangulator: &dyn Triangulator,
     progress: &dyn SfmProgressSink,
 ) -> Result<GlobalTranslationReport> {
+    let translation_scope = route.translation_scope();
     cancellation_point(progress)?;
     progress.begin(SfmProgressStage::TranslationAveraging, 1);
     let rotations = validate_pretracked_rotations(
@@ -160,6 +165,7 @@ pub(crate) fn solve_mixed_translation(
         workspace,
         config,
         triangulator,
+        route.min_track_observations(),
         workspace.keypoint_store().populated_count(),
         workspace.match_store().populated_count(),
         workspace.geometric_model_store().populated_count(),
@@ -441,6 +447,7 @@ fn finish_global_reconstruction(
     workspace: &mut SfmWorkspace,
     config: &GlobalAveragingConfig,
     triangulator: &dyn Triangulator,
+    min_track_observations: usize,
     input_featured_view_count: usize,
     input_match_pair_count: usize,
     input_verified_pair_count: usize,
@@ -450,10 +457,11 @@ fn finish_global_reconstruction(
     let input_track_count = workspace.tracks().len();
     cancellation_point(progress)?;
     progress.begin(SfmProgressStage::Triangulation, input_track_count);
-    let tri_report = crate::ops::reconstruction::triangulate_global_translation(
+    let tri_report = crate::ops::reconstruction::triangulate_with_min_observations(
         workspace,
         triangulator,
         config.gauge_scale_policy(),
+        min_track_observations,
     )?;
     progress.advance(SfmProgressStage::Triangulation, input_track_count);
     progress.finish(SfmProgressStage::Triangulation);

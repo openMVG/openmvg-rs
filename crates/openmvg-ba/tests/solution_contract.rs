@@ -4,13 +4,20 @@
 use nalgebra::{Point2, Point3, Rotation3};
 use openmvg_ba::{
     AuditError, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    ConvergenceReason, IntrinsicVariables, Observability, PoseVariables, Solution, SolutionError,
-    SolveConfig, SolveDiagnostics, SolveReport, SolveStatus, StationarityAudit,
+    BundleView, ConvergenceReason, IntrinsicVariables, Observability, PoseVariables, Solution,
+    SolutionError, SolveConfig, SolveDiagnostics, SolveReport, SolveStatus, StationarityAudit,
 };
 use openmvg_core::{
     camera::Camera,
     model::{CameraIntrinsics, WorldToCameraPose},
 };
+
+/// One view per pose, each seen through intrinsic 0: view `i` is taken from pose `i`.
+fn views(pose_count: usize) -> Vec<BundleView> {
+    (0..pose_count)
+        .map(|pose| BundleView::new(pose, 0))
+        .collect()
+}
 
 fn problem() -> BundleProblem {
     let intrinsic = CameraIntrinsics::try_new(
@@ -25,8 +32,9 @@ fn problem() -> BundleProblem {
             PoseVariables::FIXED.with_translation(true),
         )],
         vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED).unwrap()],
+        views(1),
         vec![BundlePoint::try_new(Point3::new(0.0, 0.0, 4.0)).unwrap()],
-        vec![BundleObservation::try_new(0, 0, 0, Point2::new(32.0, 24.0)).unwrap()],
+        vec![BundleObservation::try_new(0, 0, Point2::new(32.0, 24.0)).unwrap()],
     )
     .build()
     .unwrap()
@@ -65,14 +73,10 @@ fn translation_only_solution_rejects_rotation_changes() {
     )
     .unwrap();
 
+    let mut state = problem.initial_state();
+    state.poses = vec![changed];
     assert_eq!(
-        Solution::try_new(
-            &problem,
-            vec![changed],
-            vec![problem.intrinsics()[0].intrinsics().clone()],
-            vec![*problem.points()[0].position()],
-            report(),
-        ),
+        Solution::try_new(&problem, state, report()),
         Err(SolutionError::FixedPoseChanged { pose: 0 })
     );
 }
@@ -86,14 +90,9 @@ fn translation_only_solution_accepts_translation_changes() {
     )
     .unwrap();
 
-    Solution::try_new(
-        &problem,
-        vec![changed],
-        vec![problem.intrinsics()[0].intrinsics().clone()],
-        vec![*problem.points()[0].position()],
-        report(),
-    )
-    .unwrap();
+    let mut state = problem.initial_state();
+    state.poses = vec![changed];
+    Solution::try_new(&problem, state, report()).unwrap();
 }
 
 #[test]
@@ -101,9 +100,7 @@ fn audit_does_not_certify_gradient_convergence_against_an_invalid_control() {
     let problem = problem();
     let solution = Solution::try_new(
         &problem,
-        vec![problem.poses()[0].pose().clone()],
-        vec![problem.intrinsics()[0].intrinsics().clone()],
-        vec![*problem.points()[0].position()],
+        problem.initial_state(),
         report_with(SolveStatus::Converged(ConvergenceReason::Gradient)),
     )
     .unwrap();
@@ -134,6 +131,8 @@ mod fixed_contract_regressions {
         camera::{Camera, CameraModel},
         model::{CameraIntrinsics, WorldToCameraPose},
     };
+
+    use super::views;
 
     fn evidence_report() -> SolveReport {
         SolveReport::try_new(
@@ -169,21 +168,20 @@ mod fixed_contract_regressions {
                 BundleIntrinsic::try_new(initial, IntrinsicVariables::FIXED.with_focal(true))
                     .unwrap(),
             ],
+            views(1),
             vec![BundlePoint::try_new(Point3::new(0., 0., 4.)).unwrap()],
-            vec![BundleObservation::try_new(0, 0, 0, Point2::new(32., 24.)).unwrap()],
+            vec![BundleObservation::try_new(0, 0, Point2::new(32., 24.)).unwrap()],
         )
         .build()
         .unwrap();
         let changed =
             CameraIntrinsics::try_new(Camera::try_pinhole(110., 110., 33., 24.).unwrap(), 64, 48)
                 .unwrap();
-        let candidate = Solution::try_new(
-            &problem,
-            vec![WorldToCameraPose::identity()],
-            vec![changed],
-            vec![Point3::new(0., 0., 4.)],
-            evidence_report(),
-        );
+        let mut state = problem.initial_state();
+        state.poses = vec![WorldToCameraPose::identity()];
+        state.intrinsics = vec![changed];
+        state.points = vec![Point3::new(0., 0., 4.)];
+        let candidate = Solution::try_new(&problem, state, evidence_report());
         assert!(
             candidate.is_err(),
             "partial variable mask accepted changed fixed principal point"
@@ -229,7 +227,6 @@ mod fixed_contract_regressions {
                 poses.iter().enumerate().map(move |(pose_id, pose)| {
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera
                             .project(&pose.project_to_camera(point).coords)
@@ -239,6 +236,7 @@ mod fixed_contract_regressions {
                 })
             })
             .collect();
+        let views = views(poses.len());
         BundleProblem::builder(
             poses
                 .into_iter()
@@ -261,6 +259,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            views,
             points
                 .into_iter()
                 .enumerate()
@@ -289,8 +288,9 @@ mod fixed_contract_regressions {
                     PoseVariables::FIXED,
                 )],
                 vec![BundleIntrinsic::try_new(initial.clone(), variables).unwrap()],
+                views(1),
                 vec![BundlePoint::try_new(Point3::new(0., 0., 4.)).unwrap()],
-                vec![BundleObservation::try_new(0, 0, 0, Point2::new(32., 24.)).unwrap()],
+                vec![BundleObservation::try_new(0, 0, Point2::new(32., 24.)).unwrap()],
             )
             .build()
             .unwrap()
@@ -304,14 +304,11 @@ mod fixed_contract_regressions {
         let changed =
             CameraIntrinsics::try_new(Camera::try_pinhole(110., 110., 33., 24.).unwrap(), 64, 48)
                 .unwrap();
-        let proposal = Solution::try_new(
-            &loose,
-            vec![WorldToCameraPose::identity()],
-            vec![changed],
-            vec![Point3::new(0., 0., 4.)],
-            evidence_report(),
-        )
-        .unwrap();
+        let mut state = loose.initial_state();
+        state.poses = vec![WorldToCameraPose::identity()];
+        state.intrinsics = vec![changed];
+        state.points = vec![Point3::new(0., 0., 4.)];
+        let proposal = Solution::try_new(&loose, state, evidence_report()).unwrap();
         assert!(matches!(
             proposal.audit_for_commit(&strict, &SolveConfig::default()),
             Err(openmvg_ba::AuditError::InvalidSolution(
@@ -332,31 +329,13 @@ mod fixed_contract_regressions {
             Vector3::new(1e12, 0., 0.),
             Rotation3::identity(),
         );
-        let mut poses: Vec<_> = problem
-            .poses()
-            .iter()
-            .map(|block| block.pose().clone())
-            .collect();
-        poses[1] = WorldToCameraPose::from_rotation_center(
+        let mut state = problem.initial_state();
+        state.poses[1] = WorldToCameraPose::from_rotation_center(
             Rotation3::identity(),
             Point3::new(1e12 + 1.99, 0., 0.),
         )
         .unwrap();
-        let proposed = Solution::try_new(
-            &problem,
-            poses,
-            problem
-                .intrinsics()
-                .iter()
-                .map(|block| block.intrinsics().clone())
-                .collect(),
-            problem
-                .points()
-                .iter()
-                .map(|block| *block.position())
-                .collect(),
-            evidence_report(),
-        );
+        let proposed = Solution::try_new(&problem, state, evidence_report());
         assert!(
             proposed.is_err(),
             "large origin hid a one-percent baseline error"
@@ -413,17 +392,7 @@ mod fixed_contract_regressions {
             Vector3::zeros(),
             Rotation3::identity(),
         );
-        let candidate = Solution::try_new(
-            &problem,
-            problem.poses().iter().map(|b| b.pose().clone()).collect(),
-            problem
-                .intrinsics()
-                .iter()
-                .map(|b| b.intrinsics().clone())
-                .collect(),
-            problem.points().iter().map(|b| *b.position()).collect(),
-            evidence_report(),
-        );
+        let candidate = Solution::try_new(&problem, problem.initial_state(), evidence_report());
         if let Ok(solution) = candidate {
             assert!(
                 solution
@@ -447,9 +416,8 @@ mod fixed_contract_regressions {
             .observations()
             .iter()
             .map(|o| {
-                if o.pose() == 0 {
+                if o.view() == 0 {
                     BundleObservation::try_new(
-                        0,
                         0,
                         o.point(),
                         camera
@@ -473,6 +441,7 @@ mod fixed_contract_regressions {
                 .map(|b| BundlePose::new(b.pose().clone(), PoseVariables::FREE))
                 .collect(),
             exact.intrinsics().to_vec(),
+            exact.views().to_vec(),
             exact
                 .points()
                 .iter()
@@ -503,7 +472,9 @@ mod fixed_contract_regressions {
         }
     }
 
-    // Optional localized public-contract addition; imports match numerics_public_probes.rs.
+    /// The reported stationarity of a translation-only solve at a scale of 1e10 covers the
+    /// returned points: it is at least their scaled gradient, recomputed here, and a gradient
+    /// stop leaves that gradient within the tolerance.
     #[test]
     fn fixed_rotation_gradient_receipt_must_include_scaled_final_point_gradient() {
         use openmvg_core::camera::{BrownConradyCamera, RadialDistortion, TangentialDistortion};
@@ -545,7 +516,6 @@ mod fixed_contract_regressions {
                 poses.iter().enumerate().map(move |(pose_id, pose)| {
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera.project(&pose.project_to_camera(p).coords).unwrap(),
                     )
@@ -553,6 +523,7 @@ mod fixed_contract_regressions {
                 })
             })
             .collect();
+        let views = views(poses.len());
         let problem = BundleProblem::builder(
             poses
                 .into_iter()
@@ -575,6 +546,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            views,
             truth
                 .into_iter()
                 .map(|p| BundlePoint::try_new(p + Vector3::new(0.01 * scale, 0., 0.)).unwrap())
@@ -593,8 +565,9 @@ mod fixed_contract_regressions {
         let mut gradients = vec![Vector3::zeros(); solution.points().len()];
         let mut diagonals = gradients.clone();
         for o in problem.observations() {
-            let pose = &solution.poses()[o.pose()];
-            let camera = solution.intrinsics()[o.intrinsic()].camera();
+            let view = problem.views()[o.view()];
+            let pose = &solution.poses()[view.pose()];
+            let camera = solution.intrinsics()[view.intrinsic()].camera();
             let (pixel, jacobian) = camera
                 .project_with_jacobian(
                     &pose.project_to_camera(&solution.points()[o.point()]).coords,
@@ -633,8 +606,8 @@ mod fixed_contract_regressions {
         }
     }
 
-    // Optional localized addition to numerics_public_probes.rs; shares exact_scene helper.
-    // Root owns execution. The final cameras can make an input-held-out point look healthy.
+    /// A point the native solve holds out at its input stays weak in `Solution::weak_points`,
+    /// even though the final cameras could make it look healthy.
     #[test]
     fn native_quarantined_point_identity_must_survive_improved_camera_geometry() {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
@@ -658,12 +631,18 @@ mod fixed_contract_regressions {
             let pixel = camera
                 .project(&base.poses()[pose].pose().project_to_camera(&truth).coords)
                 .unwrap();
-            observations.push(BundleObservation::try_new(pose, 0, index, pixel).unwrap());
+            // View `pose` is taken from pose `pose`.
+            observations.push(BundleObservation::try_new(pose, index, pixel).unwrap());
         }
-        let problem =
-            BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
-                .build()
-                .unwrap();
+        let problem = BundleProblem::builder(
+            poses,
+            base.intrinsics().to_vec(),
+            base.views().to_vec(),
+            points,
+            observations,
+        )
+        .build()
+        .unwrap();
         let solution = NativeBundleAdjuster::new()
             .solve(&problem, SolveConfig::default())
             .unwrap();
@@ -674,13 +653,14 @@ mod fixed_contract_regressions {
             solution.report()
         );
         assert!(
-            solution.weak_points(&problem).contains(&index),
+            solution.weak_points(&problem).unwrap().contains(&index),
             "point held out of the solve lost its identity when cameras improved"
         );
     }
 
-    // The two localized quarantine contract cases. Append inside the existing fixed_contract_regressions
-    // module, which already has exact_scene and the imported public types. Root owns Cargo execution.
+    /// The exact scene with a fixed fourth pose behind pose 0 on its optical axis, and a point on
+    /// that axis, fixed with `fixed`, whose two observations are 30 px off: a point without
+    /// parallax that the native solve holds out.
     fn scene_with_collinear_nuisance(fixed: bool) -> BundleProblem {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let mut poses = base.poses().to_vec();
@@ -705,16 +685,23 @@ mod fixed_contract_regressions {
             observations.push(
                 BundleObservation::try_new(
                     pose_id,
-                    0,
                     points.len() - 1,
                     pixel + nalgebra::Vector2::new(30., 0.),
                 )
                 .unwrap(),
             );
         }
-        BundleProblem::builder(poses, base.intrinsics().to_vec(), points, observations)
-            .build()
-            .unwrap()
+        // The base views, and view 3 for the added pose.
+        let views = views(poses.len());
+        BundleProblem::builder(
+            poses,
+            base.intrinsics().to_vec(),
+            views,
+            points,
+            observations,
+        )
+        .build()
+        .unwrap()
     }
 
     #[test]
@@ -736,8 +723,8 @@ mod fixed_contract_regressions {
         assert!(solution.report().initial_rmse() < 1e-10);
         assert!(solution.report().final_objective() < 1e-8);
 
-        // A checked external backend can supply the same explicit domain. Apparent cross-domain
-        // improvement must be replaced with metrics on that domain at the two actual states.
+        // An external adjuster that names the same quarantined point gets the same report: the
+        // solution recomputes the objectives and RMSE it was given on the retained observations.
         let stale = SolveReport::try_new(
             solution.report().status(),
             solution.report().iteration_count(),
@@ -749,28 +736,13 @@ mod fixed_contract_regressions {
         )
         .unwrap();
         assert_eq!(stale.observation_count(), None);
-        let poses = solution.poses().to_vec();
-        let intrinsics = solution.intrinsics().to_vec();
-        let points = solution.points().to_vec();
-        assert!(
-            Solution::try_new(
-                &problem,
-                poses.clone(),
-                intrinsics.clone(),
-                points.clone(),
-                stale.clone()
-            )
-            .is_err()
-        );
-        let external = Solution::try_new_with_quarantined_points(
-            &problem,
-            poses,
-            intrinsics,
-            points,
-            stale,
-            vec![held],
-        )
-        .unwrap();
+        let mut state = problem.initial_state();
+        state.poses = solution.poses().to_vec();
+        state.intrinsics = solution.intrinsics().to_vec();
+        state.points = solution.points().to_vec();
+        assert!(Solution::try_new(&problem, state.clone(), stale.clone()).is_err());
+        let external =
+            Solution::try_new_with_quarantined_points(&problem, state, stale, vec![held]).unwrap();
         assert_eq!(
             external.report().observation_count(),
             solution.report().observation_count()
@@ -782,8 +754,9 @@ mod fixed_contract_regressions {
         );
     }
 
-    // Exactly two localized public tests; append inside fixed_contract_regressions,
-    // which already has exact_scene and the common imported public types. Root owns Cargo.
+    /// Three Brown-Conrady cameras: poses 0 and 1 fixed, pose 2 translation-only and observed from
+    /// its true center, (0, 1.1, 0), away from its start; `variable_focal` refines the focal
+    /// length.
     fn metric_fixed_rotation_problem(gauge: Gauge, variable_focal: bool) -> BundleProblem {
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let camera = Camera::BrownConrady(
@@ -823,7 +796,6 @@ mod fixed_contract_regressions {
                     };
                     BundleObservation::try_new(
                         pose_id,
-                        0,
                         point_id,
                         camera
                             .project(&pose.project_to_camera(point.position()).coords)
@@ -842,6 +814,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            base.views().to_vec(),
             base.points().to_vec(),
             observations,
         )
@@ -853,87 +826,117 @@ mod fixed_contract_regressions {
     #[test]
     fn metric_fixed_rotation_keeps_all_free_center_coordinates_and_fixed_endpoints() {
         let config = SolveConfig::default();
-        for gauge in [
-            Gauge::Free,
+        let problem = metric_fixed_rotation_problem(Gauge::Free, false);
+        let probe = NativeBundleAdjuster::new()
+            .preflight(&problem, &config)
+            .unwrap();
+        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
+        // Two held centers already fix the scale, so the preflight needs no free-scale proof, as
+        // for a pinhole camera below; the solve still reports the three active coordinates of
+        // the third center.
+        assert_eq!(probe.pose_dimension, None);
+        let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
+        solution.audit_for_commit(&problem, &config).unwrap();
+        for fixed in [0, 1] {
+            assert_eq!(solution.poses()[fixed], *problem.poses()[fixed].pose());
+        }
+        assert!(
+            (solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4,
+            "an observable free coordinate was frozen: {:?}",
+            solution.report()
+        );
+        assert!(solution.report().final_objective() < 1e-5);
+        assert_eq!(
+            solution
+                .report()
+                .diagnostics()
+                .observability_details()
+                .unwrap()
+                .pose_dimension(),
+            3
+        );
+        // Between the two held centers a fixed baseline constrains nothing more. From the first
+        // to the free third camera, it would be a second scale next to theirs: refused, even at
+        // the starting distance.
+        let held = metric_fixed_rotation_problem(
             Gauge::FixedBaseline {
                 first: 0,
                 second: 1,
                 distance: 1.0,
             },
-        ] {
-            let problem = metric_fixed_rotation_problem(gauge, false);
-            let probe = NativeBundleAdjuster::new()
-                .preflight(&problem, &config)
-                .unwrap();
-            assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
-            // Two held centers already fix the scale, so the preflight needs no free-scale
-            // proof, as for a pinhole camera below; the solve still reports the three active
-            // coordinates of the third center.
-            assert_eq!(probe.pose_dimension, None);
-            let solution = NativeBundleAdjuster::new().solve(&problem, config).unwrap();
-            solution.audit_for_commit(&problem, &config).unwrap();
-            for fixed in [0, 1] {
-                assert_eq!(solution.poses()[fixed], *problem.poses()[fixed].pose());
-            }
-            assert!(
-                (solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4,
-                "an observable free coordinate was frozen: {:?}",
-                solution.report()
-            );
-            assert!(solution.report().final_objective() < 1e-5);
-            assert_eq!(
-                solution
-                    .report()
-                    .diagnostics()
-                    .observability_details()
-                    .unwrap()
-                    .pose_dimension(),
-                3
-            );
-        }
-        // An already-feasible endpoint can move on its sphere while another center
-        // stays fixed. This is a metric constraint, so the old scale-gauge probe
-        // cannot certify it; the general solve supplies fresh final information.
-        let mixed = metric_fixed_rotation_problem(
-            Gauge::FixedBaseline {
-                first: 0,
-                second: 2,
-                distance: 1.0,
-            },
             false,
         );
-        let probe = NativeBundleAdjuster::new()
-            .preflight(&mixed, &config)
-            .unwrap();
-        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
-        assert_eq!(probe.pose_dimension, None);
-        let solution = NativeBundleAdjuster::new().solve(&mixed, config).unwrap();
-        solution.audit_for_commit(&mixed, &config).unwrap();
-        for fixed in [0, 1] {
-            assert_eq!(solution.poses()[fixed], *mixed.poses()[fixed].pose());
+        let solution = NativeBundleAdjuster::new().solve(&held, config).unwrap();
+        solution.audit_for_commit(&held, &config).unwrap();
+        assert!((solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-4);
+        {
+            let baseline = metric_fixed_rotation_problem(
+                Gauge::FixedBaseline {
+                    first: 0,
+                    second: 2,
+                    distance: 1.0,
+                },
+                false,
+            );
+            for result in [
+                NativeBundleAdjuster::new()
+                    .preflight(&baseline, &config)
+                    .map(|_| ()),
+                NativeBundleAdjuster::new()
+                    .solve(&baseline, config)
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(openmvg_ba::SolveError::Unsupported(message))
+                        if message.contains("held camera centers")),
+                    "{result:?}"
+                );
+            }
         }
-        assert!(
-            ((solution.poses()[2].center() - solution.poses()[0].center()).norm() - 1.0).abs()
-                < 1e-12
+    }
+
+    /// A control point sets the scale too: a fixed baseline next to it is refused, even at the
+    /// starting distance.
+    #[test]
+    fn a_fixed_baseline_next_to_control_points_is_refused() {
+        let problem = exact_scene(
+            Gauge::FixedBaseline {
+                first: 0,
+                second: 1,
+                distance: 1.0,
+            },
+            true,
+            Vector3::zeros(),
+            Rotation3::identity(),
         );
-        assert_eq!(
-            solution.report().diagnostics().observability(),
-            Observability::FullRank
+        let result = NativeBundleAdjuster::new().solve(&problem, SolveConfig::default());
+        assert!(
+            matches!(&result, Err(openmvg_ba::SolveError::Unsupported(message))
+                if message.contains("control points")),
+            "{result:?}"
         );
     }
 
     #[test]
     fn native_capability_masks_and_preflight_preserve_the_actual_residual_domain() {
         let config = SolveConfig::default().with_linear_solver(openmvg_ba::LinearSolver::Direct);
+        // The probe covers fixed intrinsics only: a self-calibrating problem proceeds unchecked,
+        // and the solve self-calibrates the focal length with the translation-only pose.
         let variable = metric_fixed_rotation_problem(Gauge::Free, true);
-        assert!(matches!(
-            NativeBundleAdjuster::new().preflight(&variable, &config),
-            Err(openmvg_ba::SolveError::Unsupported(_))
-        ));
-        assert!(matches!(
-            NativeBundleAdjuster::new().solve(&variable, config),
-            Err(openmvg_ba::SolveError::Unsupported(_))
-        ));
+        let probe = NativeBundleAdjuster::new()
+            .preflight(&variable, &config)
+            .unwrap();
+        assert_eq!(probe.status, openmvg_ba::NativePreflightStatus::Proceed);
+        assert_eq!(probe.pose_dimension, None);
+        let solution = NativeBundleAdjuster::new()
+            .solve(&variable, config)
+            .unwrap();
+        solution.audit_for_commit(&variable, &config).unwrap();
+        assert!((solution.poses()[2].center() - Point3::new(0.0, 1.1, 0.0)).norm() < 1e-9);
+        assert_eq!(
+            solution.poses()[2].rotation(),
+            variable.poses()[2].pose().rotation()
+        );
 
         let base = exact_scene(Gauge::Free, false, Vector3::zeros(), Rotation3::identity());
         let k3_camera = Camera::BrownConrady(
@@ -955,6 +958,7 @@ mod fixed_contract_regressions {
                 )
                 .unwrap(),
             ],
+            base.views().to_vec(),
             base.points().to_vec(),
             base.observations().to_vec(),
         )
@@ -979,40 +983,72 @@ mod fixed_contract_regressions {
                 )
             })
             .collect();
-        let angular = BundleProblem::builder(
-            translation_poses.clone(),
-            base.intrinsics().to_vec(),
-            base.points().to_vec(),
-            base.observations().to_vec(),
-        )
-        .with_residual_space(openmvg_ba::ResidualSpace::Angular)
-        .build()
-        .unwrap();
-        let angular_probe = NativeBundleAdjuster::new()
-            .preflight(&angular, &config)
+        // The angular solve starts at the exact solution, where the cost is already at the
+        // rounding floor and no step lowers it: it converges at once instead of stalling. It
+        // also starts off the solution, where it takes its steps.
+        let offset_poses: Vec<_> = translation_poses
+            .iter()
+            .enumerate()
+            .map(|(pose, block)| {
+                if pose == 0 {
+                    return block.clone();
+                }
+                let start = WorldToCameraPose::from_rotation_center(
+                    *block.pose().rotation(),
+                    block.pose().center() + Vector3::new(2.0e-3, -1.0e-3, 1.5e-3),
+                )
+                .unwrap();
+                BundlePose::new(start, block.variables())
+            })
+            .collect();
+        for (start, angular_poses) in [
+            ("exact", translation_poses.clone()),
+            ("offset", offset_poses),
+        ] {
+            let angular = BundleProblem::builder(
+                angular_poses,
+                base.intrinsics().to_vec(),
+                base.views().to_vec(),
+                base.points().to_vec(),
+                base.observations().to_vec(),
+            )
+            .with_residual_space(openmvg_ba::ResidualSpace::Angular)
+            .build()
             .unwrap();
-        assert_eq!(
-            angular_probe.status,
-            openmvg_ba::NativePreflightStatus::Proceed
-        );
-        assert_eq!(
-            angular_probe.pose_dimension, None,
-            "pixel probe must not reinterpret angular residuals"
-        );
-        let angular_solution = NativeBundleAdjuster::new().solve(&angular, config).unwrap();
-        angular_solution
-            .audit_for_commit(&angular, &config)
-            .unwrap();
-        assert_eq!(
-            angular_solution.report().diagnostics().observability(),
-            Observability::FullRank
-        );
+            let angular_probe = NativeBundleAdjuster::new()
+                .preflight(&angular, &config)
+                .unwrap();
+            assert_eq!(
+                angular_probe.status,
+                openmvg_ba::NativePreflightStatus::Proceed
+            );
+            assert_eq!(
+                angular_probe.pose_dimension, None,
+                "pixel probe must not reinterpret angular residuals"
+            );
+            let angular_solution = NativeBundleAdjuster::new().solve(&angular, config).unwrap();
+            angular_solution
+                .audit_for_commit(&angular, &config)
+                .unwrap_or_else(|error| panic!("{start} start: {error:?}"));
+            assert!(
+                matches!(
+                    angular_solution.report().status(),
+                    openmvg_ba::SolveStatus::Converged(_)
+                ),
+                "{start} start"
+            );
+            assert_eq!(
+                angular_solution.report().diagnostics().observability(),
+                Observability::FullRank
+            );
+        }
 
         let mut metric_poses = translation_poses;
         metric_poses[1] = BundlePose::new(base.poses()[1].pose().clone(), PoseVariables::FIXED);
         let metric = BundleProblem::builder(
             metric_poses,
             base.intrinsics().to_vec(),
+            base.views().to_vec(),
             base.points().to_vec(),
             base.observations().to_vec(),
         )
@@ -1036,4 +1072,96 @@ mod fixed_contract_regressions {
             Observability::FullRank
         );
     }
+}
+
+#[test]
+fn a_quarantined_point_does_not_change_which_kept_points_are_weak() {
+    // Six cameras see eight points ten units away; two more cameras see one point from a
+    // millimeter, at a right angle, so its block is well conditioned and its cameras stay clear of
+    // it against the scene. A point quarantined at an input position 1e15 away is out of the
+    // solved system: it must not inflate the scene until that near point counts as collapsed
+    // onto its cameras.
+    let camera = Camera::try_pinhole(500.0, 500.0, 1000.0, 1000.0).unwrap();
+    let intrinsic = CameraIntrinsics::try_new(camera.clone(), 2000, 2000).unwrap();
+    let near = Point3::new(100.0, 0.0, 0.0);
+    let mut centers: Vec<Point3<f64>> = (0..6)
+        .map(|i| Point3::new(f64::from(i), 0.0, 0.0))
+        .collect();
+    centers.push(near - nalgebra::Vector3::new(7.0e-4, 0.0, 7.0e-4));
+    centers.push(near - nalgebra::Vector3::new(-7.0e-4, 0.0, 7.0e-4));
+    let mut points: Vec<Point3<f64>> = (0..8)
+        .map(|i| Point3::new(0.5 + f64::from(i % 4), if i < 4 { -1.0 } else { 1.0 }, 10.0))
+        .collect();
+    points.push(near);
+    points.push(Point3::new(2.0, 0.0, 1.0e15));
+    let (near_index, far_index) = (8, 9);
+    let mut tracks: Vec<(usize, usize)> = (0..8)
+        .flat_map(|point| (0..6).map(move |pose| (pose, point)))
+        .collect();
+    tracks.extend([
+        (6, near_index),
+        (7, near_index),
+        (0, far_index),
+        (1, far_index),
+    ]);
+    let observations = tracks
+        .iter()
+        .map(|&(pose, point)| {
+            let seen = points[point] - centers[pose];
+            let pixel = Point2::new(
+                1000.0 + 500.0 * seen.x / seen.z,
+                1000.0 + 500.0 * seen.y / seen.z,
+            );
+            // View `pose` is taken from pose `pose`.
+            BundleObservation::try_new(pose, point, pixel).unwrap()
+        })
+        .collect();
+    let poses: Vec<BundlePose> = centers
+        .iter()
+        .map(|center| {
+            BundlePose::new(
+                WorldToCameraPose::from_rotation_center(Rotation3::identity(), *center).unwrap(),
+                PoseVariables::FREE,
+            )
+        })
+        .collect();
+    let views = views(poses.len());
+    let problem = BundleProblem::builder(
+        poses,
+        vec![BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED).unwrap()],
+        views,
+        points
+            .iter()
+            .map(|point| BundlePoint::try_new(*point).unwrap())
+            .collect(),
+        observations,
+    )
+    .build()
+    .unwrap();
+    let diagnostics = SolveDiagnostics::new(
+        1,
+        0,
+        StationarityAudit::try_from_fresh_zero_damping(0.0).unwrap(),
+        Observability::OnlyExpectedGauge,
+        0,
+        0,
+    )
+    .with_quarantined_point_count(1);
+    let report = SolveReport::try_new(
+        SolveStatus::Converged(ConvergenceReason::Step),
+        1,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        diagnostics,
+    )
+    .unwrap();
+    let mut state = problem.initial_state();
+    state.points = points.clone();
+    let solution =
+        Solution::try_new_with_quarantined_points(&problem, state, report, vec![far_index])
+            .unwrap();
+
+    assert_eq!(solution.weak_points(&problem).unwrap(), [far_index]);
 }

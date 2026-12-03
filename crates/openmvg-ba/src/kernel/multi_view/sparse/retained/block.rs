@@ -1,10 +1,74 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Packed symmetric block algebra shared by retained Schur backends.
+//! Packed symmetric block algebra and the off-diagonal couplings shared by retained Schur
+//! backends.
 
 use super::super::super::schur::add_scaled_pair;
 
+/// The off-diagonal coupling of two blocks that observations see together, row-major: the
+/// lower-index block's coordinates (at most 6) by the other's (at most `COLUMNS`), in
+/// `STORAGE = 6 * COLUMNS` values.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockEdge<const COLUMNS: usize, const STORAGE: usize> {
+    pub(crate) row_block: usize,
+    pub(crate) column_block: usize,
+    pub(crate) values: [f64; STORAGE],
+}
+
+/// A camera pose's coupling with an intrinsic group it is seen through: at most 6 pose rows by 3
+/// intrinsic columns.
+pub(crate) type PoseIntrinsicEdge = BlockEdge<3, { 6 * 3 }>;
+
+/// A pose's or an intrinsic group's coupling with a free sensor seen with it: at most 6 rows by
+/// the sensor's 6 columns, its rotation then its translation.
+pub(crate) type SensorEdge = BlockEdge<6, { 6 * 6 }>;
+
+impl<const COLUMNS: usize, const STORAGE: usize> BlockEdge<COLUMNS, STORAGE> {
+    pub(crate) const fn new(row_block: usize, column_block: usize) -> Self {
+        Self {
+            row_block,
+            column_block,
+            values: [0.0; STORAGE],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(&mut self, row_local: usize, column_local: usize, value: f64) {
+        self.values[row_local * COLUMNS + column_local] += value;
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, row_local: usize, column_local: usize) -> f64 {
+        self.values[row_local * COLUMNS + column_local]
+    }
+
+    /// Add `rows[0][i] * columns[0][j]` and then `rows[1][i] * columns[1][j]`
+    /// at `(row_start + i, column_start + j)`.
+    #[inline]
+    pub(crate) fn add_gram(
+        &mut self,
+        row_start: usize,
+        column_start: usize,
+        rows: [&[f64]; 2],
+        columns: [&[f64]; 2],
+    ) {
+        let (value_rows, _) = self.values.as_chunks_mut::<COLUMNS>();
+        for ((row, &first), &second) in value_rows[row_start..].iter_mut().zip(rows[0]).zip(rows[1])
+        {
+            add_scaled_pair(
+                &mut row[column_start..],
+                columns[0],
+                first,
+                columns[1],
+                second,
+            );
+        }
+    }
+}
+
+/// A symmetric block of at most `MAX_DIMENSION` coordinates, its lower triangle packed row by
+/// row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PackedSymmetricCameraBlock<const MAX_DIMENSION: usize, const STORAGE: usize> {
     pub(crate) values: [f64; STORAGE],
@@ -27,6 +91,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize> Default
 impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     PackedSymmetricCameraBlock<MAX_DIMENSION, STORAGE>
 {
+    /// Return the packed index of `(row, column)`, read through the lower triangle.
     #[inline]
     pub(crate) const fn index(row: usize, column: usize) -> usize {
         let (row, column) = if row >= column {
@@ -120,6 +185,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
         Some(())
     }
 
+    /// Add the product of the leading `dimension` coordinates with `input` to `output`.
     pub(crate) fn multiply_add(&self, input: &[f64], output: &mut [f64], dimension: usize) {
         self.multiply_add_scaled(input, output, dimension, 1.0);
     }
@@ -144,6 +210,9 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     }
 }
 
+/// The Cholesky factor of a [`PackedSymmetricCameraBlock`] after Jacobi scaling:
+/// `A = D L Lᵀ D`, with `D` the square roots of the floored diagonal and `L` packed like the
+/// block.
 #[derive(Clone)]
 pub(crate) struct PackedCameraBlockFactor<const MAX_DIMENSION: usize, const STORAGE: usize> {
     lower: [f64; STORAGE],
@@ -168,24 +237,32 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize> Default
 impl<const MAX_DIMENSION: usize, const STORAGE: usize>
     PackedCameraBlockFactor<MAX_DIMENSION, STORAGE>
 {
+    /// Factor the leading `dimension` coordinates of `matrix`; false when the dimension is out of
+    /// range, `curvature` is shorter, a value is not finite, a curvature is not positive, or a
+    /// scaled pivot is not above `64 ε`.
+    ///
+    /// `curvature` holds each coordinate's unreduced curvature, the damping diagonal. Coordinate
+    /// `i` is scaled by `sqrt(max(a_ii, 64 ε curvature[i]))`, so the pivot test is relative to the
+    /// coordinate's own scale; floor and diagonal share its units, so the test does not depend
+    /// on the units of the scene, as a floor relative to the block's largest diagonal, which
+    /// mixes rotation with translation curvature, would. A diagonal entry that is zero or negative
+    /// leaves a scaled pivot that the test rejects.
     pub(crate) fn factor(
         &mut self,
         matrix: &PackedSymmetricCameraBlock<MAX_DIMENSION, STORAGE>,
         dimension: usize,
+        curvature: &[f64],
     ) -> bool {
-        if dimension == 0 || dimension > MAX_DIMENSION {
+        if dimension == 0 || dimension > MAX_DIMENSION || curvature.len() < dimension {
             return false;
         }
         self.lower.fill(0.0);
-        let diagonal_scale = (0..dimension)
-            .map(|index| matrix.get(index, index))
-            .fold(0.0, f64::max);
-        if !(diagonal_scale.is_finite() && diagonal_scale > 0.0) {
-            return false;
-        }
-        let floor = 64.0 * f64::EPSILON * diagonal_scale;
-        for index in 0..dimension {
-            self.scale[index] = matrix.get(index, index).max(floor).sqrt();
+        for (index, &curvature) in curvature[..dimension].iter().enumerate() {
+            let diagonal = matrix.get(index, index);
+            if !(diagonal.is_finite() && curvature.is_finite() && curvature > 0.0) {
+                return false;
+            }
+            self.scale[index] = diagonal.max(64.0 * f64::EPSILON * curvature).sqrt();
         }
         for row in 0..dimension {
             for column in 0..=row {
@@ -217,6 +294,7 @@ impl<const MAX_DIMENSION: usize, const STORAGE: usize>
         true
     }
 
+    /// Solve `A solution = right` on the leading `dimension` coordinates.
     pub(crate) fn solve(&self, right: &[f64], solution: &mut [f64], dimension: usize) {
         debug_assert!(dimension <= MAX_DIMENSION);
         for row in 0..dimension {

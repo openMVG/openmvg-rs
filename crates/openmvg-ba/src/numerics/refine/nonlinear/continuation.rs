@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fixed-budget robust-loss continuation.
+//! The robust-loss schedule: an L2 warm-up before a Cauchy loss.
 
 use crate::numerics::refine::{Loss, Options};
 
@@ -22,7 +22,11 @@ pub fn final_stage_index(stages: &[Stage; 3]) -> usize {
         .unwrap_or(0)
 }
 
-/// Graduated non-convexity for heavy-tailed losses.
+/// Return the loss schedule of `options`.
+///
+/// L2 and Huber run in one stage. Cauchy, whose cost is not convex, first runs
+/// `min(max_iterations / 4, 5)` L2 iterations from the start, then Cauchy for the rest of the
+/// budget. Unused stages have a zero budget.
 pub fn stages(options: Options) -> [Stage; 3] {
     match options.loss {
         Loss::L2 => [

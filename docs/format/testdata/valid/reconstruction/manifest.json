@@ -1,5 +1,5 @@
 {
-  "omvg": "0.1-draft",
+  "omvg": "0.2",
   "generator": "make_testdata.py",
   "profiles": [
     "reconstruction"
@@ -16,7 +16,7 @@
   "tables": {
     "cameras": {
       "rows": 4,
-      "hash": "sha256:dbd2a6549e0ded1804a5d3f9c114e6f513ff5853adf646808d09337b6dd235c6"
+      "hash": "sha256:ea0ce6bbac635bf40aad01db5112f02d7c0ef311fb1fa932ae69fdf77e78a5b3"
     },
     "observations": {
       "rows": 24,
@@ -28,12 +28,12 @@
     },
     "poses": {
       "rows": 3,
-      "hash": "sha256:ddab72706057889936ebfdf8f1fa445014c1799837e46e8bed4fe818897d24e4"
+      "hash": "sha256:81c0a65823f03b46d8d9b7cd65995ac9dcb86db2a29b1f167e219ce42e112fd2"
     },
     "views": {
       "rows": 5,
       "hash": "sha256:fdcef3dfa9e2f71038d449202b3653bb8008ab55811b22a034e03e1666ca843b"
     }
   },
-  "content_hash": "sha256:a8095867d40c7c4057d20485b96e63a7c5d9ee869e9bac2d213f17e64d29d7b8"
+  "content_hash": "sha256:3595f237d82661b0fe09bdf46ac6aac0ad66f446dad243553bb9cd1090b9babb"
 }

@@ -5,7 +5,9 @@
 
 use super::triangulation::{PosedObservationPolicy, gather_posed};
 use super::*;
+use crate::workspace::store::SparseStore;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Result of peeling views that no longer have enough valid landmark observations
 /// after bundle adjustment. The caller may protect initial-pair or imported poses.
@@ -45,12 +47,9 @@ pub fn release_matching_data(workspace: &mut SfmWorkspace) -> Result<()> {
         }
     }
     workspace.release_descriptors()?;
-    for index in 0..workspace.keypoints.slot_count() {
-        workspace.keypoints.clear(index)?;
-    }
-    for index in 0..workspace.matches.slot_count() {
-        workspace.matches.clear(index)?;
-    }
+    // Replaced, not cleared in place: a clone sharing these stores keeps them, and none is copied.
+    workspace.keypoints = Arc::new(SparseStore::new(workspace.keypoints.slot_count()));
+    workspace.matches = Arc::new(SparseStore::new(workspace.matches.slot_count()));
     workspace.matching_data_released = true;
     Ok(())
 }
@@ -431,6 +430,54 @@ pub(crate) fn remove_underdetermined_poses(
     if !report.is_empty() || report.rejected_landmarks > 0 {
         refresh_primary_component(workspace);
     }
+    Ok(report)
+}
+
+/// Remove the `poses` that a refinement located a near-null direction of its camera system on,
+/// and the landmarks they leave without enough posed support.
+///
+/// It removes nothing when none of the poses is posed, when they hold more than `max_views`
+/// views, when one of them is shared by several views, or when fewer than three posed poses would
+/// remain. Like the structural peels, it leaves a shared pose to the solver's certificate:
+/// removing it would take out all of its views at once.
+pub(crate) fn remove_poses(
+    workspace: &mut SfmWorkspace,
+    poses: &[crate::PoseId],
+    max_views: usize,
+) -> Result<PoseSupportCleanupReport> {
+    let mut report = PoseSupportCleanupReport::default();
+    let mut views_by_pose = BTreeMap::<crate::PoseId, Vec<ViewId>>::new();
+    for (view, _) in workspace.registered_views() {
+        if let Some(pose) = workspace.pose_id(view) {
+            views_by_pose.entry(pose).or_default().push(view);
+        }
+    }
+    let removed: Vec<crate::PoseId> = poses
+        .iter()
+        .copied()
+        .filter(|pose| views_by_pose.contains_key(pose))
+        .collect();
+    let views = removed
+        .iter()
+        .map(|pose| views_by_pose[pose].len())
+        .sum::<usize>();
+    if removed.is_empty()
+        || views > max_views
+        || removed.iter().any(|pose| views_by_pose[pose].len() > 1)
+        || views_by_pose.len() - removed.len() < 3
+    {
+        return Ok(report);
+    }
+    for pose in &removed {
+        report
+            .removed_views
+            .extend(views_by_pose[pose].iter().copied());
+        workspace.poses.take(pose.index())?;
+    }
+    report.rounds = 1;
+    report.removed_views.sort_unstable();
+    report.rejected_landmarks = retain_posed_landmark_support(workspace)?;
+    refresh_primary_component(workspace);
     Ok(report)
 }
 

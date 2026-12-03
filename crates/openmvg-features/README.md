@@ -5,7 +5,7 @@ between images, and link the matches into tracks.
 
 ```toml
 [dependencies]
-openmvg-features = "0.1"
+openmvg-features = "0.2"
 ```
 
 Detect and describe the keypoints of an image with four bright blobs:

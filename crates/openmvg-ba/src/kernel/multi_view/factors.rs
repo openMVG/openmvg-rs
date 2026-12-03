@@ -11,9 +11,10 @@ use super::super::RelativePose;
 ///
 /// Each slice is either empty (no blocks fixed) or has exactly the number of
 /// corresponding blocks in the problem. `true` removes the whole block from
-/// the optimization. Camera pose 0 is always fixed, independently of this
-/// mask. Intrinsic blocks mean cameras for per-view calibration and groups for
-/// grouped calibration.
+/// the optimization. Under the uniform pose charts camera pose 0 is always
+/// fixed, independently of this mask; explicit per-camera pose masks fix no
+/// camera implicitly. Intrinsic blocks mean cameras for per-view calibration
+/// and groups for grouped calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FixedVariableBlocks<'a> {
     /// Fixed six-dimensional camera-pose blocks.
@@ -32,7 +33,6 @@ pub struct FixedVariableBlocks<'a> {
 
 impl FixedVariableBlocks<'_> {
     /// No additional fixed variables.
-    #[cfg(any(test, feature = "unstable-internals", feature = "parallel"))]
     pub const NONE: Self = Self {
         camera_poses: &[],
         points: &[],
@@ -41,6 +41,7 @@ impl FixedVariableBlocks<'_> {
     };
 
     /// Free parameters of radial intrinsic block `block`.
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
     pub(crate) fn intrinsic_dimension(self, block: usize) -> usize {
         if !self.intrinsics.is_empty() && self.intrinsics[block] {
             0
@@ -51,7 +52,7 @@ impl FixedVariableBlocks<'_> {
 }
 
 impl<'a> FixedVariableBlocks<'a> {
-    #[cfg(any(feature = "faer", test))]
+    #[cfg(feature = "faer")]
     pub(crate) fn canonical_with_camera_zero(self) -> Self {
         let mut canonical = self.canonical();
         if self.camera_poses.iter().any(|&fixed| fixed) {

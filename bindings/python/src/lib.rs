@@ -650,7 +650,12 @@ impl Reconstruction {
     /// Write a COLMAP text model to ``directory/sparse/0/``.
     ///
     /// Missing directories are created. ``cameras.txt``, ``images.txt`` and ``points3D.txt`` are
-    /// replaced; other files are left alone.
+    /// replaced; other files are left alone. COLMAP's text format splits a line on whitespace, so
+    /// an image name containing any whitespace character (a space, a tab, a non-breaking space,
+    /// ...) raises ``ExportError`` instead of being cut short; rename such images before the
+    /// reconstruction. COLMAP reads a binary model in preference to
+    /// a text model, so a ``sparse/0`` holding ``cameras.bin``, ``images.bin`` or ``points3D.bin``
+    /// also raises ``ExportError``.
     #[pyo3(signature = (directory, /))]
     fn write_colmap(&self, py: Python<'_>, directory: PathBuf) -> PyResult<()> {
         py.detach(|| openmvg_io::write_colmap(&self.inner, &directory))

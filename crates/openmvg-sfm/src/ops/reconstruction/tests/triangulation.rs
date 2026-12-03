@@ -33,13 +33,14 @@ impl Triangulator for RejectingTriangulator {
 }
 
 #[test]
-fn global_translation_keeps_three_view_policy_explicit() {
+fn three_view_triangulation_skips_two_view_tracks() {
     let mut workspace = two_missing_track_workspace();
 
-    let report = triangulate_global_translation(
+    let report = triangulate_with_min_observations(
         &mut workspace,
         &AcceptingTriangulator,
         GaugeScalePolicy::Free,
+        3,
     )
     .expect("global bootstrap should apply the three-view policy");
 

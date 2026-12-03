@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Opt-in selected marginal covariance from exact sparse Schur information.
+//! Marginal covariances from the exact sparse Schur information: the intrinsic-group marginals
+//! that native certification reads and, behind `unstable-internals`, selected camera and point
+//! marginals.
 
 #![deny(missing_docs)]
 
@@ -14,31 +16,39 @@ use crate::numerics::refine::UncertaintyModel;
 
 use super::super::MultiViewBundleAdjustmentError;
 use super::SparseBundleAdjustmentError;
-use super::direct::solve_factored_right_hand_side;
-use super::workspace::SparseWorkspaceCore;
+#[cfg(any(test, feature = "unstable-internals"))]
+use super::SparseCameraRankAssessment;
+use super::assembly::assemble_sparse;
+use super::direct::factor_camera_system;
+#[cfg(any(test, feature = "unstable-internals"))]
+use super::direct::{certify_camera_rank, solve_factored_right_hand_side};
+#[cfg(any(test, feature = "unstable-internals"))]
+use super::workspace::rank_certificate_len;
+use super::workspace::{SparseWorkspace, SparseWorkspaceCore};
 #[cfg(any(test, feature = "unstable-internals"))]
 use super::{
-    super::{
-        BundleAdjustmentPriors, CameraPoseVariables, FixedVariableBlocks, MultiViewMeasurements,
-        ScaleGauge,
-        model::ObservationModel,
-        optimizer,
-        schur::{self, GaugeState},
-        validation,
-    },
-    SparseBundleAdjustmentWorkspace,
-    calibrated::assemble_sparse_with_prior_scale,
-    direct::factor_camera_system,
+    super::{CameraPoseVariables, MultiViewMeasurements, model::ObservationModel},
+    assembly::assemble_sparse_with_prior_scale,
+};
+use crate::kernel::RelativePose;
+use crate::kernel::multi_view::self_calibration::{
+    RadialCamera, SelfCalibratingMeasurements, radial_model,
+};
+use crate::kernel::multi_view::{
+    BundleAdjustmentPriors, FixedVariableBlocks, ScaleGauge,
+    schur::{self, GaugeState},
+    validation,
 };
 #[cfg(any(test, feature = "unstable-internals"))]
-use crate::kernel::{RelativePose, point_block::PointBlockFactor};
+use crate::kernel::point_block::PointBlockFactor;
 #[cfg(any(test, feature = "unstable-internals"))]
-use crate::numerics::refine::{Loss, NoiseModel, covariance::uncertainty_model_for_loss};
+use crate::numerics::refine::covariance::uncertainty_model_for_loss;
+use crate::numerics::refine::{Loss, NoiseModel};
 
 /// Selected full six-coordinate camera-pose marginal.
 ///
 /// Coordinates are three left-multiplicative rotation radians followed by
-/// three translations divided by the result's normalization scale.
+/// three translations, in the world units of the solved poses.
 #[must_use = "camera marginal covariance should be inspected"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,7 +62,7 @@ pub struct SparseCameraMarginalCovariance {
 
 /// Selected three-coordinate Euclidean-point marginal.
 ///
-/// Point coordinates are divided by the result's normalization scale.
+/// Point coordinates are in the world units of the solved points.
 #[must_use = "point marginal covariance should be inspected"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,18 +102,8 @@ pub struct SparseBundleAdjustmentMarginalCovariances {
     pub points: Vec<SparsePointMarginalCovariance>,
     /// Statistical construction represented by the returned matrices.
     pub uncertainty_model: UncertaintyModel,
-    /// True because the supplied observation noise is included in information.
+    /// Always `true`: the information includes the supplied observation noise.
     pub observation_noise_whitened: bool,
-    normalization_scale: f64,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl SparseBundleAdjustmentMarginalCovariances {
-    /// Physical scene scale used to normalize translation and point tangents.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn normalization_scale(&self) -> f64 {
-        self.normalization_scale
-    }
 }
 
 /// Failure to compute selected sparse BA marginal covariance.
@@ -116,12 +116,11 @@ pub enum SparseBundleAdjustmentCovarianceError {
     TopologyMismatch,
     /// Ordinary covariance is undefined for a free scale gauge.
     FreeScaleGauge,
-    /// Selected covariance supports only the legacy uniform pose layouts.
-    /// Explicit per-camera masks require a covariance API with their actual chart.
+    /// A selected camera's pose mask frees only part of its pose, which has no six-coordinate
+    /// marginal.
     #[cfg(any(test, feature = "unstable-internals"))]
     UnsupportedPoseMasks,
-    /// Translation-only workspaces require a dedicated three-coordinate
-    /// camera-marginal API.
+    /// A translation-only workspace has no six-coordinate camera marginal.
     #[cfg(any(test, feature = "unstable-internals"))]
     TranslationOnlyUnsupported,
     /// A camera selection is outside the pose slice.
@@ -176,9 +175,9 @@ pub enum SparseBundleAdjustmentCovarianceError {
     },
     /// Exact sparse pattern, factor, or numerical storage could not be prepared.
     SparseStorage(SparseBundleAdjustmentError),
-    /// Final undamped information contains NaN or infinity.
+    /// Final information contains NaN or infinity.
     NonFiniteInformation,
-    /// Final undamped information is rank deficient or indefinite.
+    /// Final information is rank deficient or indefinite.
     RankDeficientOrIndefinite,
     /// A selected point's three-coordinate information is singular.
     #[cfg(any(test, feature = "unstable-internals"))]
@@ -205,7 +204,7 @@ impl fmt::Display for SparseBundleAdjustmentCovarianceError {
             ),
             #[cfg(any(test, feature = "unstable-internals"))]
             Self::UnsupportedPoseMasks => formatter.write_str(
-                "selected sparse BA covariance is unsupported for explicit pose masks; use a legacy uniform workspace",
+                "a selected camera's pose mask frees only part of its pose; only full 6-DOF camera marginals are supported",
             ),
             #[cfg(any(test, feature = "unstable-internals"))]
             Self::TranslationOnlyUnsupported => formatter.write_str(
@@ -301,23 +300,28 @@ impl From<MultiViewBundleAdjustmentError> for SparseBundleAdjustmentCovarianceEr
 
 /// Compute selected calibrated sparse-BA marginal covariances.
 ///
-/// The final undamped IRLS information is rebuilt at `poses` and `points`,
-/// factorized by the workspace's exact sparse LLT storage, and solved only for
-/// the requested six-coordinate camera and three-coordinate point blocks. No
-/// full inverse is formed. Results preserve selection order and duplicate or
-/// out-of-range selections are rejected.
+/// The final undamped IRLS information is rebuilt at `poses` and `points`, certified full rank
+/// by the camera-rank certificate of the solve, factored in the workspace's exact sparse LLT
+/// storage, and solved only for the requested six-coordinate camera and three-coordinate point
+/// blocks; no full inverse is formed. Results keep the selection order. Under a robust loss the
+/// matrices are the uncertainty at the fixed final weights, normalized to one at zero residual
+/// so that the information keeps its ordinary units. The query may allocate its returned
+/// vectors and the lazy direct storage, and leaves the solve unchanged.
 ///
-/// The fixed scale gauge must not be carried by a selected camera because that
-/// camera has only five local coordinates. Camera 0 and explicitly fixed
-/// blocks are also rejected. Robust losses report fixed-final-weight
-/// uncertainty with weights normalized to one at zero residual, preserving
-/// the ordinary information units. This opt-in query may allocate its
-/// returned vectors and lazy direct storage; ordinary sparse refinement
-/// remains unchanged.
-/// A free scale gauge is rejected by this no-factor entry point. Explicit
-/// per-camera-mask workspaces are rejected with
-/// [`SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks`]; selected
-/// covariance currently supports only legacy uniform pose layouts.
+/// The pose chart is the solve's: under the uniform charts the scale gauge must be fixed, and
+/// explicit per-camera masks are accepted with a free gauge when what they hold fixes the scale.
+///
+/// # Errors
+///
+/// - [`SparseBundleAdjustmentCovarianceError::FreeScaleGauge`] for a free gauge under the
+///   uniform charts; this entry point takes no fixes or priors that could fix the scale.
+/// - [`SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite`] for information with
+///   a null direction, rather than huge variances along it; masks that hold a single pose leave
+///   the scale free and fail here.
+/// - The selection errors for a duplicate or out-of-range selection, a fixed camera or point
+///   (camera 0 under the uniform charts), the camera that carries the scale gauge, which has
+///   only five coordinates, and a camera whose mask frees only part of its pose
+///   ([`SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks`]).
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, feature = "unstable-internals"))]
 pub fn selected_marginal_covariances_ba_multi_view_sparse(
@@ -327,19 +331,17 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse(
     gauge: ScaleGauge,
     selected_cameras: &[usize],
     selected_points: &[usize],
-    workspace: &mut SparseBundleAdjustmentWorkspace,
+    workspace: &mut SparseWorkspace,
     loss: Loss,
     noise: NoiseModel<'_>,
 ) -> Result<SparseBundleAdjustmentMarginalCovariances, SparseBundleAdjustmentCovarianceError> {
-    if workspace.core.signature.explicit_pose_masks() {
-        return Err(SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks);
-    }
-    if gauge == ScaleGauge::Free {
+    if gauge == ScaleGauge::Free && !workspace.core.signature.explicit_pose_masks() {
         return Err(SparseBundleAdjustmentCovarianceError::FreeScaleGauge);
     }
     selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         poses,
         points,
+        &[],
         measurements,
         gauge,
         FixedVariableBlocks::NONE,
@@ -355,30 +357,28 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse(
 /// Compute selected calibrated sparse-BA marginals with exact fixes and priors.
 ///
 /// Priors contribute ordinary information. Exactly fixed blocks cannot be
-/// selected. A free scale gauge is accepted when the supplied exact fixes or
-/// priors make the final information full rank. The workspace must have been
-/// compiled with the same fixed masks. Explicit per-camera-mask workspaces are
-/// rejected with [`SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks`]
-/// before selecting or rebuilding information; this query supports only the
-/// legacy uniform pose charts.
+/// selected. A free scale gauge is accepted when the supplied exact fixes,
+/// priors or pose masks make the final information full rank, as the
+/// camera-rank certificate judges it. The workspace must have been
+/// built with the same fixed masks. Under explicit per-camera masks, every
+/// pose prior must target a camera whose mask frees its whole pose, as in the
+/// solve, and a selected camera must be such a camera.
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, feature = "unstable-internals"))]
 pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
     poses: &[RelativePose],
     points: &[[f64; 3]],
+    sensors: &[RelativePose],
     measurements: MultiViewMeasurements<'_>,
     gauge: ScaleGauge,
     fixed: FixedVariableBlocks<'_>,
     priors: BundleAdjustmentPriors<'_>,
     selected_cameras: &[usize],
     selected_points: &[usize],
-    workspace: &mut SparseBundleAdjustmentWorkspace,
+    workspace: &mut SparseWorkspace,
     loss: Loss,
     noise: NoiseModel<'_>,
 ) -> Result<SparseBundleAdjustmentMarginalCovariances, SparseBundleAdjustmentCovarianceError> {
-    if workspace.core.signature.explicit_pose_masks() {
-        return Err(SparseBundleAdjustmentCovarianceError::UnsupportedPoseMasks);
-    }
     loss.try_validate()
         .map_err(MultiViewBundleAdjustmentError::Configuration)?;
     if matches!(
@@ -387,24 +387,44 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
     ) {
         return Err(SparseBundleAdjustmentCovarianceError::TranslationOnlyUnsupported);
     }
-    if !workspace.matches_with_fixed(poses.len(), measurements, gauge, fixed)
+    if !workspace.matches_calibrated(poses.len(), measurements, gauge, fixed)
         || points.len() != workspace.point_count()
     {
         return Err(SparseBundleAdjustmentCovarianceError::TopologyMismatch);
     }
     let model = ObservationModel::from(measurements);
+    let view_cameras = view_cameras_at(model, poses, sensors)?;
+    let sensor_state = SensorState {
+        sensors,
+        view_cameras: &view_cameras,
+    };
+    let model = model.with_sensors(&sensor_state);
     noise
         .try_validate(model.observation_count())
         .map_err(MultiViewBundleAdjustmentError::Configuration)?;
-    validation::problem_with_capacity(
+    let explicit_pose_masks = workspace.core.signature.explicit_pose_masks();
+    validation::problem_with_capacity_and_fixed(
         poses,
         points,
         model,
         gauge,
         workspace.camera_count(),
         workspace.point_count(),
+        fixed.points,
+        !explicit_pose_masks,
     )?;
     validation::factors(poses, points, model, gauge, fixed, priors)?;
+    if explicit_pose_masks
+        && let Some(prior) = priors.poses.iter().find(|prior| {
+            workspace.core.signature.pose_masks()[prior.camera] != crate::PoseVariables::FREE
+        })
+    {
+        return Err(MultiViewBundleAdjustmentError::InvalidPriorTarget {
+            block: crate::kernel::multi_view::BundleAdjustmentBlock::WorldToCameraPose,
+            index: prior.camera,
+        }
+        .into());
+    }
     validation::projection_domain(model, poses, points)?;
     validate_selection(
         selected_cameras,
@@ -423,14 +443,18 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         .try_reserve_exact(selected_points.len())
         .map_err(|_| SparseBundleAdjustmentCovarianceError::OutputAllocation)?;
 
-    let normalization_scale = optimizer::scene_scale(poses, points, gauge);
-    let gauge_state = GaugeState::new(gauge, poses, normalization_scale);
+    let gauge_state = GaugeState::new(gauge, poses);
     let zero_weight = loss.sqrt_weight(0.0);
     if !(zero_weight.is_finite() && zero_weight > 0.0) {
         return Err(SparseBundleAdjustmentCovarianceError::NonFiniteInformation);
     }
     workspace
         .ensure_direct_storage()
+        .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
+    // A single-use workspace defers its factor storage; the covariance factors at once.
+    workspace
+        .core
+        .ensure_factor_storage()
         .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
     let assembly = assemble_sparse_with_prior_scale(
         model,
@@ -444,6 +468,7 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         fixed,
         priors,
         zero_weight,
+        &[],
         workspace,
     );
     if !information_is_finite(&workspace.core) {
@@ -452,15 +477,21 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
     if !assembly.valid {
         return Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite);
     }
-    let dimension = workspace.dimension();
-    if dimension > 0 && !factor_camera_system(&mut workspace.core) {
-        return Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite);
+    let dimension = workspace.core.dimension();
+    if dimension > 0 {
+        // A bare LLT can factor an exact null direction, its last pivot being rounding, and
+        // return huge variances along it; the certificate the solve runs refuses that.
+        if certify_full_rank(&mut workspace.core, poses)? != SparseCameraRankAssessment::FullRank
+            || !factor_camera_system(&mut workspace.core)
+        {
+            return Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite);
+        }
     }
 
     let weight_normalization = zero_weight * zero_weight;
     for &camera in selected_cameras {
-        let offset = workspace.camera_offsets()[camera];
-        let matrix = block_marginal(offset, 6, weight_normalization, &mut workspace.core)?;
+        let offset = workspace.core.layout.camera_offsets()[camera];
+        let matrix = block_marginal(offset, 6, weight_normalization, &workspace.core)?;
         camera_marginals.push(SparseCameraMarginalCovariance { camera, matrix });
     }
     for &point in selected_points {
@@ -485,8 +516,39 @@ pub fn selected_marginal_covariances_ba_multi_view_sparse_with_factors(
         points: point_marginals,
         uncertainty_model: uncertainty_model_for_loss(loss),
         observation_noise_whitened: true,
-        normalization_scale,
     })
+}
+
+/// Run the camera-rank certificate on the assembled information, against an expected nullity of
+/// zero.
+///
+/// It runs in the workspace's certificate scratch, or in a temporary one when the workspace was
+/// built without exact rank diagnostics, and leaves the cameras the last solve's certificate
+/// reported in place.
+#[cfg(any(test, feature = "unstable-internals"))]
+fn certify_full_rank(
+    core: &mut SparseWorkspaceCore,
+    poses: &[RelativePose],
+) -> Result<SparseCameraRankAssessment, SparseBundleAdjustmentCovarianceError> {
+    let scratch_len = rank_certificate_len(core.dimension());
+    let borrowed = core.rank_certificate.len() != scratch_len;
+    let mut workspace_scratch = Vec::new();
+    if borrowed {
+        workspace_scratch
+            .try_reserve_exact(scratch_len)
+            .map_err(|_| SparseBundleAdjustmentCovarianceError::OutputAllocation)?;
+        workspace_scratch.resize(scratch_len, 0.0);
+        std::mem::swap(&mut core.rank_certificate, &mut workspace_scratch);
+    }
+    let reported = std::mem::take(&mut core.rank_deficient_cameras);
+    let reported_sensors = std::mem::take(&mut core.rank_deficient_sensors);
+    let assessment = certify_camera_rank(core, poses, 0);
+    core.rank_deficient_cameras = reported;
+    core.rank_deficient_sensors = reported_sensors;
+    if borrowed {
+        std::mem::swap(&mut core.rank_certificate, &mut workspace_scratch);
+    }
+    Ok(assessment)
 }
 
 #[cfg(any(test, feature = "unstable-internals"))]
@@ -495,7 +557,7 @@ fn validate_selection(
     selected_points: &[usize],
     camera_count: usize,
     point_count: usize,
-    workspace: &SparseBundleAdjustmentWorkspace,
+    workspace: &SparseWorkspace,
 ) -> Result<(), SparseBundleAdjustmentCovarianceError> {
     for (selection, &camera) in selected_cameras.iter().enumerate() {
         if camera >= camera_count {
@@ -510,7 +572,7 @@ fn validate_selection(
         if selected_cameras[..selection].contains(&camera) {
             return Err(SparseBundleAdjustmentCovarianceError::DuplicateSelectedCamera { camera });
         }
-        match workspace.camera_dimensions()[camera] {
+        match workspace.core.layout.camera_dimensions()[camera] {
             0 => return Err(SparseBundleAdjustmentCovarianceError::SelectedCameraFixed { camera }),
             5 => {
                 return Err(
@@ -537,6 +599,8 @@ fn validate_selection(
             return Err(SparseBundleAdjustmentCovarianceError::DuplicateSelectedPoint { point });
         }
         if workspace
+            .core
+            .signature
             .fixed_points()
             .get(point)
             .copied()
@@ -546,6 +610,193 @@ fn validate_selection(
         }
     }
     Ok(())
+}
+
+/// Relative Marquardt damping of the information the certification factors.
+///
+/// Without it, a direction the observations leave unconstrained is a zero pivot: the factorization
+/// fails, or returns rounding noise, and every group that requires certification is held. On
+/// parameter `k` the damping acts as a prior of variance `1 / (CERTIFICATION_DAMPING · d_k)`, with
+/// `d_k` its curvature, so an unconstrained direction gets a large but finite variance. Too small
+/// a value fails safe, holding every group; too large a value lets the damping rather than the
+/// observations bound a large group, which [`MAX_DAMPING_SHARE`] checks.
+const CERTIFICATION_DAMPING: f64 = 1e-12;
+
+/// Largest share of a certified parameter's precision that may come from
+/// [`CERTIFICATION_DAMPING`] rather than from the observations: `λ · d_k · Var_k`. Above it the
+/// group's marginal is reported as NaN, which holds it, whatever the size of its data.
+const MAX_DAMPING_SHARE: f64 = 1e-2;
+
+/// Marginal covariance of every free radial intrinsic group at the given state.
+///
+/// It uses the information of the problem that
+/// [`refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors`](super::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors)
+/// solves without priors, usually at its solution, under [`CERTIFICATION_DAMPING`]; a group
+/// that the damping rather than the observations bounds is NaN. Under a robust loss the result
+/// is the uncertainty at the fixed final weights, normalized to one at zero residual.
+///
+/// Intrinsic coordinates are gauge invariant, so up to the damping the result does not depend
+/// on which pose blocks anchor the gauge, but the gauge must leave no null space: the uniform
+/// charts reject a free scale, and explicit pose masks, the chart of the solve, are taken to
+/// leave none. Only the groups that `selected` marks are computed; groups with no free
+/// parameter are omitted. The workspace must match the solve's topology, gauge, and fixed
+/// masks; its direct storage is prepared on demand.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn intrinsic_marginal_covariances_self_calibrating_grouped_sparse(
+    poses: &[RelativePose],
+    points: &[[f64; 3]],
+    sensors: &[RelativePose],
+    intrinsic_groups: &[RadialCamera],
+    selected: &[bool],
+    camera_to_group: &[usize],
+    measurements: SelfCalibratingMeasurements<'_>,
+    gauge: ScaleGauge,
+    fixed: FixedVariableBlocks<'_>,
+    workspace: &mut SparseWorkspace,
+    loss: Loss,
+    noise: NoiseModel<'_>,
+) -> Result<Vec<SparseIntrinsicMarginalCovariance>, SparseBundleAdjustmentCovarianceError> {
+    loss.try_validate()
+        .map_err(MultiViewBundleAdjustmentError::Configuration)?;
+    if !workspace.matches_self_calibrating(
+        poses.len(),
+        intrinsic_groups.len(),
+        camera_to_group,
+        measurements,
+        gauge,
+        fixed,
+    ) || points.len() != workspace.core.signature.point_count()
+    {
+        return Err(SparseBundleAdjustmentCovarianceError::TopologyMismatch);
+    }
+    let model = radial_model(measurements, intrinsic_groups, Some(camera_to_group));
+    let view_cameras = view_cameras_at(model, poses, sensors)?;
+    let sensor_state = SensorState {
+        sensors,
+        view_cameras: &view_cameras,
+    };
+    let model = model.with_sensors(&sensor_state);
+    noise
+        .try_validate(model.observation_count())
+        .map_err(MultiViewBundleAdjustmentError::Configuration)?;
+    let explicit_pose_masks = workspace.core.signature.explicit_pose_masks();
+    validation::problem_with_capacity_and_fixed(
+        poses,
+        points,
+        model,
+        gauge,
+        workspace.core.signature.camera_count(),
+        workspace.core.signature.point_count(),
+        fixed.points,
+        !explicit_pose_masks,
+    )?;
+    let priors = BundleAdjustmentPriors::NONE;
+    validation::factors(poses, points, model, gauge, fixed, priors)?;
+    let fixed = if explicit_pose_masks {
+        fixed.canonical_with_camera_zero()
+    } else {
+        fixed.canonical()
+    };
+    validation::projection_domain(model, poses, points)?;
+    if !explicit_pose_masks
+        && schur::expected_gauge_nullity(gauge, poses, points, fixed, priors) != 0
+    {
+        return Err(SparseBundleAdjustmentCovarianceError::FreeScaleGauge);
+    }
+    let zero_weight = loss.sqrt_weight(0.0);
+    if !(zero_weight.is_finite() && zero_weight > 0.0) {
+        return Err(SparseBundleAdjustmentCovarianceError::NonFiniteInformation);
+    }
+    workspace
+        .ensure_direct_storage()
+        .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
+    // A single-use workspace defers its factor storage; the covariance factors at once.
+    workspace
+        .core
+        .ensure_factor_storage()
+        .map_err(SparseBundleAdjustmentCovarianceError::SparseStorage)?;
+    let assembly = assemble_sparse(
+        model,
+        poses,
+        points,
+        GaugeState::new(gauge, poses),
+        loss,
+        noise,
+        CERTIFICATION_DAMPING,
+        false,
+        fixed,
+        priors,
+        workspace,
+    );
+    let core = &mut workspace.core;
+    if !information_is_finite(core) {
+        return Err(SparseBundleAdjustmentCovarianceError::NonFiniteInformation);
+    }
+    if !assembly.valid || (core.layout.dimension() > 0 && !factor_camera_system(core)) {
+        return Err(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite);
+    }
+    let weight_normalization = zero_weight * zero_weight;
+    let requests: Vec<(usize, usize, usize)> = (0..intrinsic_groups.len())
+        .filter_map(|group| {
+            let dimension = fixed.intrinsic_dimension(group);
+            (dimension > 0 && selected.get(group).copied().unwrap_or(false))
+                .then(|| (group, core.layout.intrinsic_offsets()[group], dimension))
+        })
+        .collect();
+    // Each group's block is independent of the others, so they run concurrently and give the same
+    // bits at any thread count. A block that fails, or that the damping bounds, is NaN, which holds
+    // only its own group.
+    let core = &*core;
+    let marginal = |&(group, offset, dimension): &(usize, usize, usize)| {
+        let matrix = block_marginal(offset, dimension, weight_normalization, core)
+            .ok()
+            .filter(|matrix| {
+                (0..dimension).all(|parameter| {
+                    CERTIFICATION_DAMPING
+                        * core.diagonal[offset + parameter]
+                        * matrix[parameter][parameter]
+                        / weight_normalization
+                        <= MAX_DAMPING_SHARE
+                })
+            });
+        SparseIntrinsicMarginalCovariance {
+            group,
+            dimension,
+            matrix: matrix.unwrap_or([[f64::NAN; 3]; 3]),
+        }
+    };
+    #[cfg(feature = "parallel")]
+    let marginals = {
+        use rayon::prelude::*;
+        requests.par_iter().map(marginal).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let marginals = requests.iter().map(marginal).collect();
+    Ok(marginals)
+}
+
+use crate::kernel::multi_view::model::SensorState;
+
+/// Return the composed pose of each view of `model` at `poses` and `sensors`, after checking the
+/// sensors; empty without sensors.
+fn view_cameras_at(
+    model: crate::kernel::multi_view::model::ObservationModel<'_>,
+    poses: &[RelativePose],
+    sensors: &[RelativePose],
+) -> Result<Vec<RelativePose>, MultiViewBundleAdjustmentError> {
+    if !model.has_sensors() {
+        return Ok(Vec::new());
+    }
+    model
+        .with_sensors(&SensorState {
+            sensors,
+            view_cameras: &[],
+        })
+        .validate_sensors()?;
+    let mut view_cameras =
+        vec![RelativePose::new([[0.0; 3]; 3], [0.0; 3]); model.view_sensor_map().len()];
+    model.compose_view_cameras(poses, sensors, &mut view_cameras);
+    Ok(view_cameras)
 }
 
 pub(super) fn information_is_finite(workspace: &SparseWorkspaceCore) -> bool {
@@ -561,24 +812,30 @@ pub(super) fn information_is_finite(workspace: &SparseWorkspaceCore) -> bool {
 
 /// Weight-normalized marginal of the `dimension` coordinates at `offset` of the factored camera
 /// system, zero-padded beyond `dimension`.
+///
+/// It is the block of the inverse that [`SparseCholesky::inverse_block`] forms as a Gram matrix,
+/// so no variance comes out negative. The workspace is only read, so groups can be evaluated
+/// concurrently.
+///
+/// [`SparseCholesky::inverse_block`]: crate::numerics::sparse::SparseCholesky::inverse_block
 pub(super) fn block_marginal<const N: usize>(
     offset: usize,
     dimension: usize,
     weight_normalization: f64,
-    workspace: &mut SparseWorkspaceCore,
+    workspace: &SparseWorkspaceCore,
 ) -> Result<[[f64; N]; N], SparseBundleAdjustmentCovarianceError> {
-    let mut matrix = [[0.0; N]; N];
-    for column in 0..dimension {
-        workspace.step.fill(0.0);
-        workspace.step[offset + column] = 1.0;
-        if !solve_factored_right_hand_side(workspace) {
-            return Err(SparseBundleAdjustmentCovarianceError::NonFiniteResult);
-        }
-        for (row, values) in matrix.iter_mut().enumerate().take(dimension) {
-            values[column] = workspace.step[offset + row] * weight_normalization;
-        }
-    }
-    symmetrize(&mut matrix);
+    let cholesky = workspace
+        .cholesky
+        .as_ref()
+        .ok_or(SparseBundleAdjustmentCovarianceError::RankDeficientOrIndefinite)?;
+    let variables: Vec<usize> = (offset..offset + dimension).collect();
+    let mut matrix = cholesky
+        .inverse_block::<N>(&variables)
+        .ok_or(SparseBundleAdjustmentCovarianceError::NonFiniteResult)?;
+    matrix
+        .iter_mut()
+        .flatten()
+        .for_each(|value| *value *= weight_normalization);
     if matrix.iter().flatten().all(|value| value.is_finite()) {
         Ok(matrix)
     } else {
@@ -586,6 +843,9 @@ pub(super) fn block_marginal<const N: usize>(
     }
 }
 
+/// Return the weight-normalized marginal of one point, `V⁻¹ + V⁻¹ Wᵀ S⁻¹ W V⁻¹`, with `V` its
+/// 3×3 information, `W` its coupling to the camera coordinates and `S` the factored reduced
+/// camera system.
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, feature = "unstable-internals"))]
 fn point_marginal(
@@ -603,7 +863,6 @@ fn point_marginal(
 ) -> Result<Mat3, SparseBundleAdjustmentCovarianceError> {
     let dimension = workspace.dimension();
     workspace.cross[..dimension * 3].fill(0.0);
-    let layout = &workspace.layout;
     let mut local = schur::linearize_point(
         model,
         poses,
@@ -612,7 +871,7 @@ fn point_marginal(
         gauge,
         loss,
         noise,
-        schur::VariableLayout::calibrated(layout.camera_offsets(), layout.camera_dimensions()),
+        workspace.layout.variable_layout(&workspace.signature),
         &mut workspace.cross,
     )
     .ok_or(SparseBundleAdjustmentCovarianceError::NonFiniteInformation)?;
@@ -624,7 +883,6 @@ fn point_marginal(
             &mut local,
             &points[point_index],
             &priors.points[prior_index],
-            gauge.scene_scale,
             prior_sqrt_scale,
         );
     }
@@ -675,6 +933,7 @@ fn point_marginal(
     }
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 fn symmetrize<const N: usize>(matrix: &mut [[f64; N]; N]) {
     for row in 0..N {
         let (previous_rows, current_and_after) = matrix.split_at_mut(row);

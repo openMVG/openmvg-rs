@@ -3,10 +3,10 @@
 
 use nalgebra::{Point2, Point3, Rotation3};
 use openmvg_ba::{
-    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, ConvergenceReason,
-    Gauge, IntrinsicVariables, Observability, PoseVariables, ProblemError, ResidualScale,
-    ResidualSpace, RobustLoss, Solution, SolutionError, SolveConfig, SolveDiagnostics, SolveError,
-    SolveReport, SolveStatus, StationarityAudit,
+    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, BundleView,
+    ConvergenceReason, Gauge, IntrinsicVariables, Observability, PoseVariables, ProblemError,
+    ResidualScale, ResidualSpace, RobustLoss, Solution, SolutionError, SolveConfig,
+    SolveDiagnostics, SolveError, SolveReport, SolveStatus, StationarityAudit,
 };
 use openmvg_core::{
     AngularThreshold, PixelThreshold,
@@ -48,14 +48,15 @@ fn problem() -> BundleProblem {
             ),
         ],
         vec![BundleIntrinsic::try_new(intrinsic(true), IntrinsicVariables::FIXED).unwrap()],
+        vec![BundleView::new(0, 0), BundleView::new(1, 0)],
         vec![
             BundlePoint::try_new(Point3::new(0.0, 0.0, 4.0))
                 .unwrap()
                 .with_fixed(true),
         ],
         vec![
-            BundleObservation::try_new(0, 0, 0, Point2::new(320.0, 240.0)).unwrap(),
-            BundleObservation::try_new(1, 0, 0, Point2::new(120.0, 240.0)).unwrap(),
+            BundleObservation::try_new(0, 0, Point2::new(320.0, 240.0)).unwrap(),
+            BundleObservation::try_new(1, 0, Point2::new(120.0, 240.0)).unwrap(),
         ],
     )
     .with_robust_loss(pixel_huber())
@@ -69,9 +70,17 @@ fn problem_owns_one_checked_indexed_representation() {
     let problem = problem();
     assert_eq!(problem.poses().len(), 2);
     assert_eq!(problem.intrinsics().len(), 1);
+    assert_eq!(
+        problem.views(),
+        &[BundleView::new(0, 0), BundleView::new(1, 0)]
+    );
+    assert_eq!(problem.views()[1].pose(), 1);
+    assert_eq!(problem.views()[1].intrinsic(), 0);
     assert_eq!(problem.points().len(), 1);
     assert!(problem.points()[0].is_fixed());
     assert_eq!(problem.observations().len(), 2);
+    assert_eq!(problem.observations()[1].view(), 1);
+    assert_eq!(problem.observations()[1].point(), 0);
     assert_eq!(problem.residual_space(), ResidualSpace::Pixels);
     assert_eq!(problem.robust_loss(), pixel_huber());
     assert_eq!(problem.gauge(), BASELINE);
@@ -84,6 +93,7 @@ fn builder_defaults_and_validates_in_build_regardless_of_order() {
         BundleProblem::builder(
             problem.poses().to_vec(),
             problem.intrinsics().to_vec(),
+            problem.views().to_vec(),
             problem.points().to_vec(),
             problem.observations().to_vec(),
         )
@@ -182,40 +192,52 @@ fn problem_retains_repeated_rows_and_rejects_bad_indices_and_unit_mismatch() {
     let intrinsics =
         vec![BundleIntrinsic::try_new(intrinsic(true), IntrinsicVariables::FIXED).unwrap()];
     let points = vec![BundlePoint::try_new(Point3::new(0.0, 0.0, 4.0)).unwrap()];
-    let observation = BundleObservation::try_new(0, 0, 0, Point2::new(320.0, 240.0)).unwrap();
+    let views = vec![BundleView::new(0, 0)];
+    let observation = BundleObservation::try_new(0, 0, Point2::new(320.0, 240.0)).unwrap();
 
     let repeated = BundleProblem::builder(
         cameras.clone(),
         intrinsics.clone(),
+        views.clone(),
         points.clone(),
         vec![observation, observation],
     )
     .build()
     .unwrap();
     assert_eq!(repeated.observations(), &[observation, observation]);
-    for (pose, intrinsic, point, expected) in [
+    for (view, observed_view, point, expected) in [
         (
-            1,
+            BundleView::new(1, 0),
             0,
             0,
-            ProblemError::ObservationPoseOutOfBounds {
-                observation: 0,
+            ProblemError::ViewPoseOutOfBounds {
+                view: 0,
                 pose: 1,
                 pose_count: 1,
             },
         ),
         (
+            BundleView::new(0, 1),
             0,
-            1,
             0,
-            ProblemError::IntrinsicIndexOutOfBounds {
-                observation: 0,
+            ProblemError::ViewIntrinsicOutOfBounds {
+                view: 0,
                 intrinsic: 1,
                 intrinsic_count: 1,
             },
         ),
         (
+            BundleView::new(0, 0),
+            1,
             0,
+            ProblemError::ObservationViewOutOfBounds {
+                observation: 0,
+                view: 1,
+                view_count: 1,
+            },
+        ),
+        (
+            BundleView::new(0, 0),
             0,
             1,
             ProblemError::ObservationPointOutOfBounds {
@@ -225,11 +247,12 @@ fn problem_retains_repeated_rows_and_rejects_bad_indices_and_unit_mismatch() {
             },
         ),
     ] {
-        let row = BundleObservation::try_new(pose, intrinsic, point, *observation.pixel()).unwrap();
+        let row = BundleObservation::try_new(observed_view, point, *observation.pixel()).unwrap();
         assert_eq!(
             BundleProblem::builder(
                 cameras.clone(),
                 intrinsics.clone(),
+                vec![view],
                 points.clone(),
                 vec![row],
             )
@@ -238,7 +261,18 @@ fn problem_retains_repeated_rows_and_rejects_bad_indices_and_unit_mismatch() {
         );
     }
     assert_eq!(
-        BundleProblem::builder(cameras, intrinsics, points, vec![observation])
+        BundleProblem::builder(
+            cameras.clone(),
+            intrinsics.clone(),
+            Vec::new(),
+            points.clone(),
+            vec![observation],
+        )
+        .build(),
+        Err(ProblemError::EmptyViews)
+    );
+    assert_eq!(
+        BundleProblem::builder(cameras, intrinsics, views, points, vec![observation])
             .with_residual_space(ResidualSpace::Angular)
             .with_robust_loss(RobustLoss::Huber(ResidualScale::Pixels(
                 PixelThreshold::try_new(1.0).unwrap()
@@ -268,42 +302,20 @@ fn solution_is_owned_and_preserves_fixed_blocks() {
         ),
     )
     .unwrap();
-    let solution = Solution::try_new(
-        &problem,
-        problem
-            .poses()
-            .iter()
-            .map(|camera| camera.pose().clone())
-            .collect(),
-        problem
-            .intrinsics()
-            .iter()
-            .map(|intrinsic| intrinsic.intrinsics().clone())
-            .collect(),
-        problem
-            .points()
-            .iter()
-            .map(|point| *point.position())
-            .collect(),
-        report,
-    )
-    .unwrap();
+    let solution = Solution::try_new(&problem, problem.initial_state(), report).unwrap();
     assert_eq!(solution.poses().len(), 2);
     assert_eq!(solution.residual_space(), ResidualSpace::Pixels);
     solution
         .audit_for_commit(&problem, &SolveConfig::default())
         .unwrap();
 
-    let mut changed_points = solution.points().to_vec();
-    changed_points[0].x += 1.0;
+    let mut changed = problem.initial_state();
+    changed.poses = solution.poses().to_vec();
+    changed.intrinsics = solution.intrinsics().to_vec();
+    changed.points = solution.points().to_vec();
+    changed.points[0].x += 1.0;
     assert_eq!(
-        Solution::try_new(
-            &problem,
-            solution.poses().to_vec(),
-            solution.intrinsics().to_vec(),
-            changed_points,
-            solution.report().clone(),
-        ),
+        Solution::try_new(&problem, changed, solution.report().clone()),
         Err(SolutionError::FixedPointChanged { point: 0 })
     );
 }
@@ -379,7 +391,7 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
         )
         .unwrap(),
     ];
-    // Well triangulated, effectively at infinity (no parallax), and on the first camera centre.
+    // Well triangulated, effectively at infinity (no parallax), and on the first camera center.
     let points = vec![
         Point3::new(0.5, 0.0, 4.0),
         Point3::new(0.0, 0.0, 1.0e9),
@@ -398,7 +410,7 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
                 .map(move |(camera, _)| (camera, point))
         })
         .map(|(camera, point)| {
-            BundleObservation::try_new(camera, 0, point, pixel(&poses[camera], &points[point]))
+            BundleObservation::try_new(camera, point, pixel(&poses[camera], &points[point]))
                 .unwrap()
         })
         .collect();
@@ -408,6 +420,9 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
             .map(|pose| BundlePose::new(pose.clone(), PoseVariables::FIXED))
             .collect(),
         vec![BundleIntrinsic::try_new(intrinsic(true), IntrinsicVariables::FIXED).unwrap()],
+        (0..poses.len())
+            .map(|pose| BundleView::new(pose, 0))
+            .collect(),
         points
             .iter()
             .map(|point| BundlePoint::try_new(*point).unwrap())
@@ -433,8 +448,11 @@ fn weak_points_flags_unobservable_and_unprojectable_points() {
         ),
     )
     .unwrap();
-    let solution =
-        Solution::try_new(&problem, poses, vec![intrinsic(true)], points, report).unwrap();
+    let mut state = problem.initial_state();
+    state.poses = poses;
+    state.intrinsics = vec![intrinsic(true)];
+    state.points = points;
+    let solution = Solution::try_new(&problem, state, report).unwrap();
 
-    assert_eq!(solution.weak_points(&problem), vec![1, 2]);
+    assert_eq!(solution.weak_points(&problem).unwrap(), vec![1, 2]);
 }

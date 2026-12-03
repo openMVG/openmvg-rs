@@ -1,0 +1,4 @@
+{
+  "rule": "parquet.file",
+  "description": "a dictionary page claims 2^31 - 1 values in a few dozen bytes"
+}

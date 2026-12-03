@@ -12,7 +12,7 @@ use crate::ba::backend::{
 use crate::model::PoseRecord;
 use crate::two_view::ResidualUnit;
 use openmvg_ba::{
-    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, Gauge,
+    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, BundleView, Gauge,
     IntrinsicCertification, IntrinsicVariables, PoseVariables, ResidualScale, ResidualSpace,
     RobustLoss, Solution,
 };
@@ -181,6 +181,33 @@ pub fn bundle_adjust(
     ba: &dyn BundleAdjustmentBackend,
     cfg: &BundleAdjustConfig,
 ) -> Result<BundleReport> {
+    match bundle_adjust_attempt(workspace, ba, cfg)? {
+        BundleAttempt::Committed(report) => Ok(report),
+        BundleAttempt::RankDeficient { error, .. } => Err(error),
+    }
+}
+
+/// What [`bundle_adjust_attempt`] did.
+pub(crate) enum BundleAttempt {
+    /// The proposal passed its audit and was committed.
+    Committed(BundleReport),
+    /// The proposal failed its audit, for any reason, while its solve ended with a rank-deficient
+    /// camera system ([`openmvg_ba::Observability::RankDeficient`]), and the solver located the
+    /// poses that the deficiency lies on. `error` is the audit's rejection; nothing was committed.
+    RankDeficient {
+        error: SfmError,
+        poses: Vec<crate::PoseId>,
+    },
+}
+
+/// [`bundle_adjust`], except that a proposal that fails its audit while its solve is rank
+/// deficient, and whose deficiency the solver located, comes back with the poses it lies on for
+/// the caller to remove.
+pub(crate) fn bundle_adjust_attempt(
+    workspace: &mut SfmWorkspace,
+    ba: &dyn BundleAdjustmentBackend,
+    cfg: &BundleAdjustConfig,
+) -> Result<BundleAttempt> {
     if workspace.landmarks().is_empty() {
         return Err(SfmError::MissingPrerequisite {
             prerequisite: "landmarks",
@@ -193,13 +220,29 @@ pub fn bundle_adjust(
     let prepared =
         prepare_bundle_adjustment_problem(workspace, cfg, &std::collections::BTreeSet::new())?;
     let solution = propose_bundle_adjustment(ba, &prepared.problem, cfg)?;
-    certify_bundle_adjustment(ba, &prepared.problem, cfg, &solution)?;
+    if let Err(error) = certify_bundle_adjustment(ba, &prepared.problem, cfg, &solution) {
+        let rank_deficient = matches!(
+            solution.report().diagnostics().observability(),
+            openmvg_ba::Observability::RankDeficient
+        );
+        let poses: Vec<crate::PoseId> = solution
+            .report()
+            .rank_deficient_poses()
+            .iter()
+            .filter_map(|&pose| prepared.pose_ids.get(pose).copied())
+            .collect();
+        if rank_deficient && !poses.is_empty() {
+            return Ok(BundleAttempt::RankDeficient { error, poses });
+        }
+        return Err(error);
+    }
     // Landmarks the adjuster held out of the system it solved and certified are nuisance
     // parameters: the cameras stand without them, and their positions mean nothing.
     let unobservable: std::collections::BTreeSet<_> =
         if solution.report().diagnostics().quarantined_point_count() > 0 {
             solution
                 .weak_points(&prepared.problem)
+                .map_err(|error| SfmError::InvariantViolation(error.to_string()))?
                 .into_iter()
                 .map(|point| prepared.point_ids[point])
                 .collect()
@@ -301,13 +344,13 @@ pub fn bundle_adjust(
         refresh_primary_component(workspace);
     }
 
-    Ok(BundleReport {
+    Ok(BundleAttempt::Committed(BundleReport {
         adjusted_cameras: solution.poses().len(),
         adjusted_landmarks: solution.points().len(),
         rejected_landmarks: refresh.rejected_landmarks + unobservable.len(),
         removed_observations: refresh.removed_observations,
         ba: report,
-    })
+    }))
 }
 
 pub(super) fn config_with_complete_shared_pose_fixes(
@@ -771,7 +814,7 @@ fn prepare_bundle_adjustment_problem(
             PoseVariables::FREE
         }
     };
-    let cameras = pose_ids
+    let mut cameras = pose_ids
         .iter()
         .map(|id| {
             let record = workspace.pose_by_id(*id).ok_or(SfmError::InvalidId {
@@ -836,6 +879,33 @@ fn prepare_bundle_adjustment_problem(
                 .map_err(|error| SfmError::InvalidInput(error.to_string()))
         })
         .collect::<Result<Vec<_>>>()?;
+    // One bundle view per registered view, in `camera_ids` order: the pose it is taken from and
+    // the intrinsic group it is seen through.
+    let mut views = Vec::with_capacity(camera_ids.len());
+    let mut view_index = BTreeMap::new();
+    for &view_id in &camera_ids {
+        let view = workspace.view(view_id).ok_or(SfmError::InvalidId {
+            kind: ViewId::kind(),
+            index: view_id.index(),
+        })?;
+        let pose = pose_index
+            .get(&view.pose_id)
+            .copied()
+            .ok_or(SfmError::InvalidId {
+                kind: crate::PoseId::kind(),
+                index: view.pose_id.index(),
+            })?;
+        let intrinsic =
+            intrinsic_index
+                .get(&view.intrinsic_id)
+                .copied()
+                .ok_or(SfmError::InvalidId {
+                    kind: IntrinsicId::kind(),
+                    index: view.intrinsic_id.index(),
+                })?;
+        view_index.insert(view_id, views.len());
+        views.push(BundleView::new(pose, intrinsic));
+    }
     let point_records = workspace
         .landmarks()
         .as_slice()
@@ -882,25 +952,14 @@ fn prepare_bundle_adjustment_problem(
             })?;
         for (_, observation) in landmark.supporting_observations(track) {
             if workspace.has_pose(observation.view) {
-                let view = workspace
-                    .view(observation.view)
-                    .ok_or(SfmError::InvalidId {
-                        kind: ViewId::kind(),
-                        index: observation.view.index(),
-                    })?;
-                let pose = pose_index
-                    .get(&view.pose_id)
-                    .copied()
-                    .ok_or(SfmError::InvalidId {
-                        kind: crate::PoseId::kind(),
-                        index: view.pose_id.index(),
-                    })?;
-                let intrinsic = intrinsic_index.get(&view.intrinsic_id).copied().ok_or(
-                    SfmError::InvalidId {
-                        kind: IntrinsicId::kind(),
-                        index: view.intrinsic_id.index(),
-                    },
-                )?;
+                let view =
+                    view_index
+                        .get(&observation.view)
+                        .copied()
+                        .ok_or(SfmError::InvalidId {
+                            kind: ViewId::kind(),
+                            index: observation.view.index(),
+                        })?;
                 let point = point_index
                     .get(&landmark.id)
                     .copied()
@@ -910,8 +969,7 @@ fn prepare_bundle_adjustment_problem(
                     })?;
                 observations.push(
                     BundleObservation::try_new(
-                        pose,
-                        intrinsic,
+                        view,
                         point,
                         workspace.track_observation_pixel(observation)?,
                     )
@@ -960,6 +1018,23 @@ fn prepare_bundle_adjustment_problem(
             distance,
         },
     };
+    // Fixed points or another held camera center already set the scale; a fixed baseline to a
+    // free second center would be a second one, which openmvg-ba refuses. The first pose is then
+    // held whole, as the baseline would hold it, and those set the scale.
+    let gauge = match gauge {
+        Gauge::FixedBaseline { first, second, .. }
+            if first != second
+                && cameras[second].variables().translation()
+                && (points.iter().any(BundlePoint::is_fixed)
+                    || cameras.iter().enumerate().any(|(index, camera)| {
+                        index != first && !camera.variables().translation()
+                    })) =>
+        {
+            cameras[first] = BundlePose::new(cameras[first].pose().clone(), PoseVariables::FIXED);
+            Gauge::Free
+        }
+        gauge => gauge,
+    };
     let residual_space = if intrinsics.iter().any(|intrinsic| {
         matches!(
             intrinsic.intrinsics().camera(),
@@ -972,7 +1047,7 @@ fn prepare_bundle_adjustment_problem(
     };
     let radians_per_pixel = mean_radians_per_pixel(&intrinsics);
     let robust_loss = canonical_robust_loss(cfg.robust_loss(), residual_space, radians_per_pixel)?;
-    let problem = BundleProblem::builder(cameras, intrinsics, points, observations)
+    let problem = BundleProblem::builder(cameras, intrinsics, views, points, observations)
         .with_residual_space(residual_space)
         .with_robust_loss(robust_loss)
         .with_gauge(gauge)

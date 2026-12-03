@@ -1,7 +1,38 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fixed-size Lie-group and geometric-manifold operations used by refinement.
+//! Rotations, poses and the other curved parameter spaces of refinement, with their retractions.
+//!
+//! A rotation has three degrees of freedom but nine matrix entries, tied by `RᵀR = I` and
+//! `det R = 1`. A step on the entries themselves would leave `SO(3)`. Refinement instead solves
+//! for a step `δ` in the tangent space, a plain vector with one entry per degree of freedom, and
+//! maps it back onto the manifold with a retraction `x ⊞ δ`. The Jacobians are taken with respect
+//! to `δ` at zero, so the linear algebra sees an ordinary least-squares problem of the right size
+//! and the state never leaves its manifold:
+//!
+//! ```text
+//! state x ──► residual r(x ⊞ δ), Jacobian ∂r/∂δ at δ = 0 ──► solve for δ ∈ ℝⁿ
+//!    ▲                                                            │
+//!    └─────────────────── x ← x ⊞ δ (retraction) ◄────────────────┘
+//! ```
+//!
+//! | Space | Tangent `δ` | Retraction |
+//! |---|---|---|
+//! | Rotation, `SO(3)` | `ω ∈ ℝ³`, radians | `R ← Exp(ω) R`, a left update ([`exp_so3`]) |
+//! | Pose in bundle adjustment | `(ω, δt) ∈ ℝ⁶` | `R ← Exp(ω) R` and `t ← t + δt`, the product chart |
+//! | Pose in pose refinement | `(ω, v) ∈ ℝ⁶` | the coupled `SE(3)` exponential ([`try_exp_se3`]) |
+//! | Direction on the sphere `S²` | `d ∈ ℝ²` in [`s2_tangent_basis`] | a great-circle step ([`retract_s2`]) |
+//! | Fundamental matrix | seven directions ([`try_fundamental_tangent_basis`]) | applied by the caller |
+//!
+//! `Exp` is Rodrigues' formula, with a series near zero; [`log_so3`] is its inverse on the
+//! principal branch, angles in `[0, π]`. [`so3_left_jacobian`] relates a tangent increment to the
+//! change of the rotation vector. [`Rotation3`] and [`Pose3`] are checked values: they reject
+//! non-finite input and matrices that are not rotations.
+//!
+//! # References
+//!
+//! - J. Solà, J. Deray, D. Atchuthan. "A micro Lie theory for state estimation in robotics."
+//!   arXiv:1812.01537, 2018.
 
 #![deny(missing_docs)]
 
@@ -44,7 +75,7 @@ pub fn from_na(m: &Matrix3<f64>) -> Mat3 {
 
 #[inline]
 /// Return the skew-symmetric matrix satisfying `skew(v) * x = v cross x`.
-pub fn skew(v: &[f64; 3]) -> Mat3 {
+pub(crate) fn skew(v: &[f64; 3]) -> Mat3 {
     [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
 }
 
@@ -78,15 +109,9 @@ fn frobenius_norm(a: &Mat3) -> f64 {
     frobenius_dot(a, a).sqrt()
 }
 
-/// Canonical projective gauge: unit Frobenius norm and deterministic sign.
-///
-/// Invalid or zero input maps to the zero matrix. Use
-/// [`try_normalize_projective`] when invalid input must be distinguished.
-pub fn normalize_projective(m: &Mat3) -> Mat3 {
-    try_normalize_projective(m).unwrap_or([[0.0; 3]; 3])
-}
-
-/// Normalize a finite, nonzero projective matrix without overflow or underflow.
+/// Normalize a finite, nonzero projective matrix to unit Frobenius norm with a deterministic
+/// sign (its entry of largest magnitude positive), without overflow or underflow; `None` for a
+/// non-finite or zero input.
 pub fn try_normalize_projective(m: &Mat3) -> Option<Mat3> {
     let scale = m
         .iter()
@@ -125,7 +150,7 @@ pub fn try_normalize_projective(m: &Mat3) -> Option<Mat3> {
     Some(r)
 }
 
-/// An orthonormal basis of the tangent plane at t on S^2.
+/// Return an orthonormal basis of the tangent plane of `S²` at the direction of `t`.
 pub fn s2_tangent_basis(t: &[f64; 3]) -> [[f64; 3]; 2] {
     let tv = Vector3::new(t[0], t[1], t[2]).normalize();
     let reference = if tv[0].abs() <= tv[1].abs() && tv[0].abs() <= tv[2].abs() {
@@ -140,7 +165,8 @@ pub fn s2_tangent_basis(t: &[f64; 3]) -> [[f64; 3]; 2] {
     [[b0[0], b0[1], b0[2]], [b1[0], b1[1], b1[2]]]
 }
 
-/// Apply the S2 exponential-map retraction in a supplied tangent basis.
+/// Move the direction of `t` along the great circle of the tangent step `basis · d`, by the angle
+/// `‖basis · d‖`.
 pub fn retract_s2(t: &[f64; 3], basis: &[[f64; 3]; 2], d: &[f64; 2]) -> [f64; 3] {
     let v = Vector3::new(
         basis[0][0] * d[0] + basis[1][0] * d[1],
@@ -157,12 +183,8 @@ pub fn retract_s2(t: &[f64; 3], basis: &[[f64; 3]; 2], d: &[f64; 2]) -> [f64; 3]
     [out[0], out[1], out[2]]
 }
 
-/// Construct an essential matrix `E = [t]_x R` from a relative pose.
-pub fn essential_from_pose(r: &Mat3, t: &[f64; 3]) -> Mat3 {
-    mat_mul(&skew(t), r)
-}
-
-/// Fallible rank-2 projection for a finite, nonzero input matrix.
+/// Return the nearest rank-2 matrix to `f`, normalized as by [`try_normalize_projective`];
+/// `None` for a non-finite or zero input.
 pub fn try_project_rank2(f: &Mat3) -> Option<Mat3> {
     try_normalize_projective(f)?;
     let svd = SVD::new(to_na(f), true, true);
@@ -173,14 +195,16 @@ pub fn try_project_rank2(f: &Mat3) -> Option<Mat3> {
     try_normalize_projective(&projected)
 }
 
-/// Fallible rank-2 projective tangent construction.
+/// Return an orthonormal basis of the seven directions tangent, at `f`, to the unit-norm rank-2
+/// matrices: orthogonal to `f` itself (scale) and to the gradient of `det` (rank).
+///
+/// A full-rank `f` is first replaced by its nearest rank-2 matrix. `None` for a non-finite or zero
+/// input, or when `f` has rank below two.
 pub fn try_fundamental_tangent_basis(f: &Mat3) -> Option<[Mat3; 7]> {
     let input = try_normalize_projective(f)?;
     let projected = try_project_rank2(&input)?;
-    // Avoid a second SVD perturbation when the caller already supplied a
-    // rank-2 state. This keeps the returned directions orthogonal to the exact
-    // projective representative used by the retraction. Full-rank inputs are
-    // replaced by their nearest rank-2 matrix.
+    // A rank-2 input is kept as is, so the directions stay orthogonal to the exact representative
+    // the retraction uses, without the rounding of a second SVD.
     let projection_error = std::array::from_fn(|row| {
         std::array::from_fn(|column| input[row][column] - projected[row][column])
     });
@@ -224,8 +248,8 @@ pub fn try_fundamental_tangent_basis(f: &Mat3) -> Option<[Mat3; 7]> {
     for (ui, vj) in pairs {
         let outer = u.column(ui) * v.column(vj).transpose();
         let mut q = from_na(&outer);
-        // Reorthogonalized modified Gram--Schmidt is cheap for seven 3x3
-        // directions and prevents scale leakage for clustered singular values.
+        // Modified Gram-Schmidt run twice keeps the directions orthogonal to the scale when
+        // singular values cluster.
         for _ in 0..2 {
             let along_scale = frobenius_dot(&q, &f);
             for i in 0..3 {

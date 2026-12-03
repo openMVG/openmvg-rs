@@ -6,16 +6,18 @@
 #[cfg(feature = "parallel")]
 use super::super::api::SparseBundleAdjustmentError;
 
+pub(super) use super::super::parallel::join;
+
 #[cfg(feature = "parallel")]
 const AUTO_PARALLEL_MINIMUM_OBSERVATIONS: usize = 32_768;
 const AUTO_OBSERVATIONS_PER_THREAD: usize = 8_192;
 pub(crate) const AUTO_MAXIMUM_THREADS: usize = 32;
 pub(crate) const AUTO_MAXIMUM_PARALLEL_AUXILIARY_BYTES: usize = 128 * 1024 * 1024;
 
-/// Topology-only shard count for deterministic point-major reductions.
+/// Return the shard count of the point-major reductions, from the topology alone.
 ///
-/// This excludes the active executor width, because changing the number
-/// of numerical shards changes the grouping of floating-point additions.
+/// The pool width does not enter: a different shard count would group the floating-point
+/// additions differently and change the bits.
 pub(crate) fn deterministic_point_major_shards(
     observation_count: usize,
     shard_bytes: usize,
@@ -38,6 +40,9 @@ pub(crate) fn try_build_retained_schur_pool(
         .map_err(|_| SparseBundleAdjustmentError::RetainedSchurThreadPoolBuild)
 }
 
+/// Return the threads Auto runs for `observation_count` observations and workers of
+/// `worker_bytes` each; `None` below the parallel observation minimum, when the topology admits
+/// fewer than two shards, or without the `parallel` feature.
 pub(crate) fn auto_parallel_threads(
     observation_count: usize,
     worker_bytes: usize,
@@ -60,37 +65,18 @@ pub(crate) fn auto_parallel_threads(
     }
 }
 
-/// Resolve self-calibrating Auto without changing its arithmetic tree at 1T.
-///
-/// Eligible problems use the point-major operator even with a single
-/// execution thread; its numerical shards remain topology-defined.
-pub(crate) fn auto_self_calibration_threads(
-    observation_count: usize,
-    worker_bytes: usize,
-) -> Option<usize> {
-    #[cfg(feature = "parallel")]
-    {
-        if observation_count < AUTO_PARALLEL_MINIMUM_OBSERVATIONS {
-            return None;
-        }
-        deterministic_point_major_shards(observation_count, worker_bytes)
-            .map(|shards| shards.min(auto_available_threads()).max(1))
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = (observation_count, worker_bytes);
-        None
-    }
-}
-
+/// Return the current pool width. It caps the threads Auto runs, never the shard counts that
+/// the workspace estimates and budget decisions read.
 #[cfg(feature = "parallel")]
 pub(crate) fn auto_available_threads() -> usize {
     rayon::current_num_threads()
 }
 
-/// Partition prefix-summed work into nonempty contiguous entity ranges.
-/// Contiguity keeps output slices disjoint while balancing highly uneven BAL
-/// track and per-camera observation counts.
+/// Split the entities of the prefix sum `offsets` into at most `requested_threads` nonempty
+/// contiguous ranges of about equal work, and return the range boundaries.
+///
+/// Contiguous ranges keep the output slices disjoint; balancing on work rather than entity count
+/// handles uneven track lengths and per-camera observation counts.
 pub(crate) fn balanced_contiguous_ranges(
     offsets: &[usize],
     requested_threads: usize,

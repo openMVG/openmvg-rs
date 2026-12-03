@@ -3,12 +3,9 @@
 
 #![cfg(feature = "faer")]
 
-mod dense_parity;
+mod direct;
 mod iterative_schur;
 mod workspace;
-
-#[cfg(feature = "parallel")]
-use openmvg_ba::kernel::multi_view::sparse::DirectSchurAssembly;
 
 use openmvg_ba::kernel::multi_view::sparse::{
     SparseExecutionBackend, SparseExecutionReason, SparseWorkspaceMemoryBudget,
@@ -16,20 +13,14 @@ use openmvg_ba::kernel::multi_view::sparse::{
 
 use openmvg_ba::kernel::{
     RelativePose, multi_view::BundleAdjustmentPriors, multi_view::FixedVariableBlocks,
-    multi_view::PixelObservation, multi_view::PointPrior, multi_view::PosePrior,
-    multi_view::RadialIntrinsicPrior, multi_view::ScaleGauge,
+    multi_view::PixelObservation, multi_view::ScaleGauge,
     multi_view::self_calibration::RadialCamera,
     multi_view::self_calibration::SelfCalibratingMeasurements,
-    multi_view::self_calibration::SelfCalibrationWorkspace,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_dense_with_factors,
-    multi_view::self_calibration::refine_ba_multi_view_self_calibrating_grouped_dense_with_factors,
     multi_view::sparse::IterativeSchurOptions, multi_view::sparse::RetainedCrossPrecision,
     multi_view::sparse::RetainedSchurMatvec, multi_view::sparse::SparseBundleAdjustmentError,
     multi_view::sparse::SparseCameraRankAssessment, multi_view::sparse::SparseCameraSolveQuality,
-    multi_view::sparse::SparseCameraSolver, multi_view::sparse::SparseSelfCalibrationWorkspace,
+    multi_view::sparse::SparseCameraSolver, multi_view::sparse::SparseWorkspace,
     multi_view::sparse::refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors,
-    multi_view::sparse::refine_ba_multi_view_self_calibrating_sparse,
 };
 
 use openmvg_ba::numerics::manifold;
@@ -39,6 +30,9 @@ use openmvg_ba::numerics::refine::{
 };
 
 const CAMERA_COUNT: usize = 4;
+
+/// One intrinsic group per camera.
+const PER_VIEW: [usize; CAMERA_COUNT] = [0, 1, 2, 3];
 
 fn identity_pose() -> RelativePose {
     RelativePose::new(
@@ -131,10 +125,6 @@ fn perturbed_scene(
     (poses, points)
 }
 
-fn diagonal<const N: usize>(value: f64) -> [[f64; N]; N] {
-    std::array::from_fn(|row| std::array::from_fn(|column| if row == column { value } else { 0.0 }))
-}
-
 fn transform(pose: RelativePose, point: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|row| {
         (0..3)
@@ -155,66 +145,69 @@ fn norm(vector: &[f64; 3]) -> f64 {
     vector.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
-fn assert_objective_close(dense: f64, sparse: f64) {
-    let tolerance = 5e-8 * (1.0 + dense.abs().max(sparse.abs()));
+fn assert_objective_close(reference: f64, candidate: f64) {
+    let tolerance = 5e-8 * (1.0 + reference.abs().max(candidate.abs()));
     assert!(
-        (dense - sparse).abs() <= tolerance,
-        "dense cost {dense:.16e}, sparse cost {sparse:.16e}, tolerance {tolerance:.3e}"
+        (reference - candidate).abs() <= tolerance,
+        "reference cost {reference:.16e}, candidate cost {candidate:.16e}, tolerance {tolerance:.3e}"
     );
 }
 
 fn assert_state_close(
-    dense_poses: &[RelativePose],
-    dense_points: &[[f64; 3]],
-    dense_intrinsics: &[RadialCamera],
-    sparse_poses: &[RelativePose],
-    sparse_points: &[[f64; 3]],
-    sparse_intrinsics: &[RadialCamera],
+    reference_poses: &[RelativePose],
+    reference_points: &[[f64; 3]],
+    reference_intrinsics: &[RadialCamera],
+    candidate_poses: &[RelativePose],
+    candidate_points: &[[f64; 3]],
+    candidate_intrinsics: &[RadialCamera],
 ) {
-    for (dense, sparse) in dense_poses.iter().zip(sparse_poses) {
-        for (dense, sparse) in dense
+    for (reference, candidate) in reference_poses.iter().zip(candidate_poses) {
+        for (reference, candidate) in reference
             .rotation
             .iter()
             .flatten()
-            .zip(sparse.rotation.iter().flatten())
+            .zip(candidate.rotation.iter().flatten())
         {
             assert!(
-                (dense - sparse).abs() < 2e-5,
-                "rotation: {dense} != {sparse}"
+                (reference - candidate).abs() < 2e-5,
+                "rotation: {reference} != {candidate}"
             );
         }
-        for (dense, sparse) in dense.translation.iter().zip(sparse.translation) {
+        for (reference, candidate) in reference.translation.iter().zip(candidate.translation) {
             assert!(
-                (dense - sparse).abs() < 2e-5,
-                "translation: {dense} != {sparse}"
+                (reference - candidate).abs() < 2e-5,
+                "translation: {reference} != {candidate}"
             );
         }
     }
-    for (dense, sparse) in dense_points
+    for (reference, candidate) in reference_points
         .iter()
         .flatten()
-        .zip(sparse_points.iter().flatten())
+        .zip(candidate_points.iter().flatten())
     {
-        assert!((dense - sparse).abs() < 3e-5, "point: {dense} != {sparse}");
+        assert!(
+            (reference - candidate).abs() < 3e-5,
+            "point: {reference} != {candidate}"
+        );
     }
-    for (dense, sparse) in dense_intrinsics.iter().zip(sparse_intrinsics) {
+    for (reference, candidate) in reference_intrinsics.iter().zip(candidate_intrinsics) {
         assert!(
-            ((dense.focal - sparse.focal) / dense.focal).abs() < 2e-5,
+            ((reference.focal - candidate.focal) / reference.focal).abs() < 2e-5,
             "focal: {} != {}",
-            dense.focal,
-            sparse.focal
+            reference.focal,
+            candidate.focal
         );
         assert!(
-            (dense.k1 - sparse.k1).abs() < 2e-5,
+            (reference.k1 - candidate.k1).abs() < 2e-5,
             "k1: {} != {}",
-            dense.k1,
-            sparse.k1
+            reference.k1,
+            candidate.k1
         );
         assert!(
-            (dense.k2 - sparse.k2).abs() < 2e-5,
+            (reference.k2 - candidate.k2).abs() < 2e-5,
             "k2: {} != {}",
-            dense.k2,
-            sparse.k2
+            reference.k2,
+            candidate.k2
         );
     }
 }

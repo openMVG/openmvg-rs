@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Public data model for dense-Schur multi-view bundle adjustment.
+//! Public data model for multi-view bundle adjustment.
 
 #![deny(missing_docs)]
 
@@ -10,31 +10,22 @@ use std::fmt;
 
 use crate::numerics::refine::RefinementError;
 #[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::StepRejections;
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::nonlinear::DEFAULT_INITIAL_DAMPING;
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::{Loss, NoiseModel, RefinementStatus};
+use crate::numerics::refine::{NoiseModel, RefinementStatus};
 
-use super::super::PinholeCamera;
-#[cfg(feature = "unstable-internals")]
-use super::super::RelativePose;
-
-/// Uniform Jacobian dispatch chart for camera poses.
+/// Which coordinates of every camera pose a solve refines.
 ///
-/// Uniform workspace constructors explicitly anchor camera zero and select
-/// one specialized Jacobian/retraction kernel for the complete solve. The
-/// per-camera-mask constructor can enable camera zero and restrict individual
-/// rotation/center coordinates within this chart; its exact masks are available
-/// through the workspace's `camera_pose_masks` getter. Poses selected through
-/// [`FixedVariableBlocks`](super::FixedVariableBlocks) remain fixed.
+/// The uniform workspace constructors hold camera 0 as the world anchor and use one Jacobian and
+/// retraction for every camera of the solve. The per-camera-mask constructor can also free
+/// camera 0 and hold individual rotation or center coordinates; the workspace's
+/// `camera_pose_masks` getter returns those masks. Poses that
+/// [`FixedVariableBlocks`](super::FixedVariableBlocks) fixes stay fixed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CameraPoseVariables {
-    /// Optimize the ordinary six-dimensional `SE(3)` pose blocks.
+    /// Refine the rotation and the translation, six coordinates per pose.
     #[default]
     RotationAndTranslation,
-    /// Keep every rotation bit-exact and optimize only camera translations.
+    /// Keep every rotation bit-exact and refine only the translations.
     TranslationOnly,
 }
 
@@ -52,46 +43,6 @@ pub enum ScaleGauge {
         /// Non-anchor camera whose translation norm is preserved.
         camera: usize,
     },
-    /// Preserve one Cartesian translation component of a non-anchor camera.
-    ///
-    /// This is the subset-parameterization gauge commonly used by generic BA
-    /// frameworks. Unlike [`FixedBaseline`](Self::FixedBaseline), it leaves the
-    /// other two translation components in a Euclidean chart.
-    #[cfg_attr(
-        not(any(test, feature = "unstable-internals")),
-        allow(dead_code, reason = "constructed by the oracle gauge tests")
-    )]
-    FixedTranslationComponent {
-        /// Non-anchor camera containing the fixed component.
-        camera: usize,
-        /// Translation component kept at its input value.
-        component: TranslationComponent,
-    },
-}
-
-/// A Cartesian component of a camera translation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "unstable-internals")),
-    allow(dead_code, reason = "constructed by the oracle gauge tests")
-)]
-pub enum TranslationComponent {
-    /// Horizontal component.
-    X,
-    /// Vertical component.
-    Y,
-    /// Depth component.
-    Z,
-}
-
-impl TranslationComponent {
-    pub(super) const fn index(self) -> usize {
-        match self {
-            Self::X => 0,
-            Self::Y => 1,
-            Self::Z => 2,
-        }
-    }
 }
 
 /// Kind of bundle-adjustment variable block referenced by a typed error.
@@ -160,36 +111,47 @@ pub enum MultiViewMeasurements<'a> {
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
     },
-    /// Standard fixed-intrinsics pinhole residuals in pixels.
-    Pixel {
-        /// Point-major pixel observations.
-        observations: &'a [PixelObservation],
+    /// Bearings of views that share camera poses, with the residual of
+    /// [`Angular`](Self::Angular): `AngularObservation.camera` names a view, and `view_poses` the
+    /// camera pose each view is taken from.
+    AngularViews {
+        /// Point-major bearing observations, indexed by view.
+        observations: &'a [AngularObservation],
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
-        /// One fixed pinhole model per camera pose.
-        cameras: &'a [PinholeCamera],
+        /// The camera pose of each view.
+        view_poses: &'a [usize],
+        /// The sensor each view is seen through, an index into the sensor transforms of the
+        /// solve's state, composed with its pose; empty when no view has a sensor.
+        view_sensors: &'a [usize],
     },
-    /// Exact fixed Core pinhole or Brown-Conrady residuals in pixels.
+    /// Residuals in pixels through fixed Core cameras, pinhole, Brown-Conrady, fisheye or
+    /// spherical, which every camera projects with Core's pixel model in its own domain; a
+    /// spherical residual takes the shorter way around the image.
     FixedPerspective {
         /// Point-major pixel observations.
         observations: &'a [PixelObservation],
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
-        /// One fixed Core model per camera pose; only observed models must be perspective.
+        /// One fixed Core model per camera pose; only observed models must be valid.
         cameras: &'a [openmvg_core::camera::Camera],
     },
-    /// Fixed Core perspective models selected independently for every residual.
-    /// Physical pose indices remain in `PixelObservation.camera`; repeated
-    /// pose/point rows are independent measurements and are all retained.
-    FixedPerspectiveIndexed {
-        /// Point-major pixel observations, indexed by physical pose.
+    /// Views that share camera poses, each through its own fixed Core camera, projecting like a
+    /// [`FixedPerspective`](Self::FixedPerspective) camera: `PixelObservation.camera` names a
+    /// view, and `view_poses` the camera pose each view is taken from. Repeated rows of one view
+    /// and point are independent measurements, all kept.
+    FixedPerspectiveViews {
+        /// Point-major pixel observations, indexed by view.
         observations: &'a [PixelObservation],
         /// Compressed point-row offsets into `observations`.
         point_offsets: &'a [usize],
-        /// Fixed camera models; their count is independent of the pose count.
+        /// One fixed Core model per view.
         cameras: &'a [openmvg_core::camera::Camera],
-        /// One index into `cameras` per observation, in the same point-major order.
-        observation_intrinsics: &'a [usize],
+        /// The camera pose of each view.
+        view_poses: &'a [usize],
+        /// The sensor each view is seen through, an index into the sensor transforms of the
+        /// solve's state, composed with its pose; empty when no view has a sensor.
+        view_sensors: &'a [usize],
     },
 }
 
@@ -197,10 +159,11 @@ impl<'a> MultiViewMeasurements<'a> {
     /// Number of camera observations across all tracks.
     pub const fn observation_count(self) -> usize {
         match self {
-            Self::Angular { observations, .. } => observations.len(),
-            Self::Pixel { observations, .. }
-            | Self::FixedPerspective { observations, .. }
-            | Self::FixedPerspectiveIndexed { observations, .. } => observations.len(),
+            Self::Angular { observations, .. } | Self::AngularViews { observations, .. } => {
+                observations.len()
+            }
+            Self::FixedPerspective { observations, .. }
+            | Self::FixedPerspectiveViews { observations, .. } => observations.len(),
         }
     }
 
@@ -216,31 +179,9 @@ impl<'a> MultiViewMeasurements<'a> {
     pub(super) const fn point_offsets(self) -> &'a [usize] {
         match self {
             Self::Angular { point_offsets, .. }
-            | Self::Pixel { point_offsets, .. }
+            | Self::AngularViews { point_offsets, .. }
             | Self::FixedPerspective { point_offsets, .. }
-            | Self::FixedPerspectiveIndexed { point_offsets, .. } => point_offsets,
-        }
-    }
-
-    pub(super) const fn observation_intrinsics(self) -> Option<&'a [usize]> {
-        match self {
-            Self::FixedPerspectiveIndexed {
-                observation_intrinsics,
-                ..
-            } => Some(observation_intrinsics),
-            _ => None,
-        }
-    }
-
-    #[cfg(any(feature = "faer", test))]
-    pub(super) const fn observation_camera(self, observation: usize) -> usize {
-        match self {
-            Self::Angular { observations, .. } => observations[observation].camera,
-            Self::Pixel { observations, .. }
-            | Self::FixedPerspective { observations, .. }
-            | Self::FixedPerspectiveIndexed { observations, .. } => {
-                observations[observation].camera
-            }
+            | Self::FixedPerspectiveViews { point_offsets, .. } => point_offsets,
         }
     }
 }
@@ -310,8 +251,8 @@ impl<'a> CalibratedBundleAdjustmentProblem<'a> {
 
 /// Residual evidence for one point-major observation.
 ///
-/// The residual is always in the measurement model's native tangent units:
-/// pixels for pinhole measurements and radians for angular measurements.
+/// The residual is in the units of the measurement model: pixels for pixel measurements and
+/// radians for angular measurements.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg(feature = "unstable-internals")]
@@ -324,9 +265,9 @@ pub struct MultiViewObservationResidual {
 
 /// Observation-only quality evidence for one 3D point track.
 ///
-/// Conditioning uses the same analytic projection Jacobian, whitening, and
-/// robust IRLS weight as bundle adjustment. Priors are excluded
-/// so this describes geometric track support rather than external constraints.
+/// Conditioning uses the same analytic projection Jacobian, whitening, and robust IRLS weight as
+/// bundle adjustment. Priors are excluded, so the diagnostics describe what the observations
+/// alone determine.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(feature = "unstable-internals")]
@@ -422,9 +363,8 @@ pub struct MultiViewTrackLifecycleSummary {
 
 /// Result and numerical evidence for one independently triangulated track.
 ///
-/// The point is returned as a candidate; triangulation never mutates the
-/// caller's map. This lets an SfM front end apply lifecycle, cheirality, and
-/// application-specific acceptance policy outside the optimizer core.
+/// The point is returned as a candidate; triangulation never changes the caller's map, which
+/// leaves track lifecycle, cheirality and acceptance to the caller.
 #[must_use = "inspect status and conditioning before inserting the point"]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -432,7 +372,7 @@ pub struct MultiViewTrackLifecycleSummary {
 pub struct MultiViewTriangulationReport {
     /// Candidate point in the world frame.
     pub point: [f64; 3],
-    /// Explicit convergence or degeneracy status.
+    /// Convergence or degeneracy status.
     pub status: RefinementStatus,
     /// Number of retained observations used by the track.
     pub observation_count: usize,
@@ -456,11 +396,11 @@ pub struct MultiViewTriangulationReport {
 
 #[cfg(feature = "unstable-internals")]
 impl MultiViewTriangulationReport {
-    /// Return whether this candidate has enough finite, conditioned,
-    /// non-increasing numerical evidence for an SfM owner to consider it.
+    /// Whether this candidate's status, finite values, point conditioning and non-increasing cost
+    /// make it worth considering.
     ///
-    /// This remains a numerical test rather than an insertion:
-    /// cheirality, track identity, and map mutation stay caller-owned.
+    /// The test is numerical only: cheirality, track identity, and map edits stay with the
+    /// caller.
     #[cfg(feature = "unstable-internals")]
     pub fn is_usable_proposal(&self) -> bool {
         let status_usable = match self.status {
@@ -516,146 +456,12 @@ pub struct MultiViewTrackLifecycleEvaluation {
     pub lifecycle: MultiViewTrackLifecycleSummary,
 }
 
-/// Rank and conditioning evidence for the final undamped, diagonally
-/// equilibrated Schur system.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg(any(test, feature = "unstable-internals"))]
-pub struct MultiViewBundleAdjustmentDiagnostics {
-    /// Dimension of the reduced camera system.
-    pub pose_dimension: usize,
-    /// Whether the final undamped reduced camera Hessian rank was assessed.
-    pub pose_rank_assessed: bool,
-    /// Numerical rank of the final undamped reduced camera Hessian.
-    ///
-    /// This is zero when [`Self::pose_rank_assessed`] is false.
-    pub pose_rank: usize,
-    /// Null directions implied by the selected gauge, fixed blocks, and prior
-    /// information at the final state.
-    pub expected_gauge_nullity: usize,
-    /// Smallest observable/largest eigenvalue ratio after diagonal
-    /// equilibration and exclusion of expected gauge nulls.
-    pub observable_camera_hessian_reciprocal_condition_number: f64,
-    /// Whether final eliminated point-block ranks were assessed.
-    pub point_rank_assessed: bool,
-    /// Number of eliminated 3x3 point blocks that were numerically singular.
-    ///
-    /// This is zero when [`Self::point_rank_assessed`] is false.
-    pub weak_point_count: usize,
-    /// Worst reciprocal condition estimate among the point blocks.
-    pub minimum_point_hessian_reciprocal_condition_number: f64,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl MultiViewBundleAdjustmentDiagnostics {
-    /// Nullity beyond the direction implied by the selected gauge.
-    ///
-    /// This returns zero when camera rank was not assessed. Inspect
-    /// [`Self::pose_rank_assessed`] when affirmative rank evidence is needed.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn additional_camera_nullity(self) -> usize {
-        if self.pose_rank_assessed {
-            self.pose_dimension
-                .saturating_sub(self.pose_rank + self.expected_gauge_nullity)
-        } else {
-            0
-        }
-    }
-
-    /// Whether the camera Hessian contains only the expected gauge nullity.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn camera_has_only_expected_nullity(self) -> bool {
-        self.pose_rank_assessed
-            && self.pose_rank
-                == self
-                    .pose_dimension
-                    .saturating_sub(self.expected_gauge_nullity)
-    }
-
-    /// Whether no assessed camera or point degeneracy was detected.
-    ///
-    /// As with sparse BA, explicitly unassessed rank evidence does not turn a
-    /// numerically successful optimization into a degenerate result.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn is_well_constrained(self) -> bool {
-        (!self.pose_rank_assessed || self.camera_has_only_expected_nullity())
-            && (!self.point_rank_assessed || self.weak_point_count == 0)
-    }
-}
-
-/// Outcome of an in-place multi-view solve.
-#[must_use = "inspect status and diagnostics before accepting the BA solution"]
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg(feature = "unstable-internals")]
-pub struct MultiViewBundleAdjustmentReport {
-    /// Loss used by the solve.
-    pub loss: Loss,
-    /// Explicit numerical solution status.
-    pub status: RefinementStatus,
-    /// Scale-gauge treatment used by the solve.
-    pub scale_gauge: ScaleGauge,
-    /// Finite positive world-coordinate scale used by the local parameterization.
-    pub normalization_scale: f64,
-    /// Preserved baseline norm, or `None` for another gauge choice.
-    pub fixed_baseline: Option<f64>,
-    /// Preserved translation component, or `None` for other gauge choices.
-    pub fixed_translation_component: Option<f64>,
-    /// Number of camera poses.
-    pub pose_count: usize,
-    /// Number of refined 3D points.
-    pub point_count: usize,
-    /// Number of camera observations.
-    pub observation_count: usize,
-    /// Final measurements outside the camera model's unambiguous inverse
-    /// domain.
-    ///
-    /// A nonzero count does not invalidate the forward BA objective: robust
-    /// outliers may legitimately remain. Downstream triangulation should use
-    /// lifecycle decisions or otherwise exclude these measurements.
-    pub noninvertible_measurement_count: usize,
-    /// LM iterations attempted.
-    pub iteration_count: usize,
-    /// Trial steps accepted.
-    pub accepted_step_count: usize,
-    /// Trial steps rejected.
-    pub rejected_step_count: usize,
-    /// The rejected steps by reason; their total is `rejected_step_count`.
-    pub step_rejections: StepRejections,
-    /// Initial robust objective.
-    pub initial_cost: f64,
-    /// Final robust objective.
-    pub final_cost: f64,
-    /// Initial unweighted residual root-mean-square.
-    pub initial_rmse: f64,
-    /// Final unweighted residual root-mean-square.
-    pub final_rmse: f64,
-    /// Maximum full camera-or-point gradient divided by the square root of its
-    /// corresponding diagonal Gauss--Newton curvature.
-    ///
-    /// This is NaN when final diagnostics were explicitly disabled.
-    pub gradient_inf_norm: f64,
-    /// Root-sum-square of camera and dimensionless point-step RMS values.
-    pub step_norm: f64,
-    /// Initial dimensionless Nielsen damping value used by this solve.
-    pub initial_damping: f64,
-    /// Final dimensionless Nielsen damping value.
-    pub final_damping: f64,
-    /// Gain ratio from the last evaluated finite trial step, if available.
-    pub last_gain_ratio: Option<f64>,
-    /// Final undamped rank and conditioning evidence.
-    pub diagnostics: MultiViewBundleAdjustmentDiagnostics,
-}
-
 /// Invalid input or workspace for multi-view bundle adjustment.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultiViewBundleAdjustmentError {
     /// Workspace camera dimensions overflowed `usize`.
     CameraCapacityOverflow,
-    /// Initial LM damping is not finite and strictly positive.
-    #[cfg(feature = "unstable-internals")]
-    InitialDampingInvalid,
     /// Too few cameras were supplied.
     InsufficientCameras {
         /// Minimum accepted camera count.
@@ -698,11 +504,12 @@ pub enum MultiViewBundleAdjustmentError {
         /// Number of observations in the track.
         actual: usize,
     },
-    /// An observation refers to a camera outside the pose slice.
+    /// An observation refers to a camera outside the pose slice, or to a view outside the view
+    /// table, or its view's pose is outside the pose slice.
     InvalidObservationCamera {
         /// Invalid observation index.
         observation: usize,
-        /// Out-of-range camera index.
+        /// Out-of-range camera index: the view index when the view is missing, else the pose.
         camera: usize,
     },
     /// An observation component contains NaN or infinity.
@@ -715,28 +522,26 @@ pub enum MultiViewBundleAdjustmentError {
         /// Invalid observation index.
         observation: usize,
     },
-    /// Fixed or per-view intrinsic count does not match camera count.
+    /// Fixed or per-view intrinsic count does not match the camera or view count, or a
+    /// self-calibrating table of fixed lenses does not have one entry per intrinsic group.
     IntrinsicsCountMismatch {
-        /// Required number of camera models.
+        /// Required number of camera models, or of intrinsic groups for a fixed-lens table.
         expected: usize,
-        /// Supplied number of camera models.
+        /// Supplied number of camera models, or of fixed-lens entries.
         actual: usize,
     },
-    /// Per-observation intrinsic selectors do not match the residual row count.
-    ObservationIntrinsicCountMismatch {
-        /// Number of residual rows requiring a selector.
+    /// The view sensor table does not have one transform per view.
+    ViewSensorCountMismatch {
+        /// Number of views.
         expected: usize,
-        /// Number of supplied selectors.
+        /// Number of sensor transforms.
         actual: usize,
     },
-    /// A residual selects a fixed camera model outside its model table.
-    InvalidObservationIntrinsic {
-        /// Residual row index.
-        observation: usize,
-        /// Invalid fixed-camera model index.
-        intrinsic: usize,
-        /// Number of fixed-camera models.
-        intrinsic_count: usize,
+    /// A view's sensor transform has a non-finite translation or a rotation that
+    /// [`InvalidRotation`](Self::InvalidRotation) would refuse for a camera pose.
+    InvalidViewSensor {
+        /// Index of the view.
+        view: usize,
     },
     /// Grouped camera-to-intrinsic map does not match camera count.
     IntrinsicGroupMapCountMismatch {
@@ -771,6 +576,12 @@ pub enum MultiViewBundleAdjustmentError {
         /// Camera index, or intrinsic-group index for grouped calibration.
         camera: usize,
     },
+    /// A self-calibrating group seen through a fixed lens is not a fixed intrinsic block: a fixed
+    /// lens has no variable to refine.
+    FixedLensNotHeld {
+        /// Intrinsic-group index, or camera index for per-view calibration.
+        group: usize,
+    },
     /// The selected gauge camera is the anchor or outside the pose slice.
     InvalidGaugeCamera {
         /// Invalid gauge camera index.
@@ -780,13 +591,6 @@ pub enum MultiViewBundleAdjustmentError {
     InvalidGaugeBaseline {
         /// Invalid gauge camera index.
         camera: usize,
-    },
-    /// The selected fixed translation component is zero or non-finite.
-    InvalidGaugeTranslationComponent {
-        /// Invalid gauge camera index.
-        camera: usize,
-        /// Invalid component.
-        component: TranslationComponent,
     },
     /// A fixed-block mask is neither empty nor the required length.
     FixedBlockCountMismatch {
@@ -909,10 +713,6 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CameraCapacityOverflow => formatter.write_str("camera capacity is too large"),
-            #[cfg(feature = "unstable-internals")]
-            Self::InitialDampingInvalid => {
-                formatter.write_str("initial damping must be finite and positive")
-            }
             Self::InsufficientCameras { required, actual } => write!(
                 formatter,
                 "multi-view bundle adjustment requires at least {required} cameras, received {actual}"
@@ -955,16 +755,17 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
                 formatter,
                 "observation {observation} bearing must be finite and nonzero"
             ),
-            Self::ObservationIntrinsicCountMismatch { expected, actual } => write!(
-                formatter, "expected {expected} observation intrinsic selectors, got {actual}",
-            ),
-            Self::InvalidObservationIntrinsic { observation, intrinsic, intrinsic_count } => write!(
-                formatter, "observation {observation} selects intrinsic {intrinsic} outside {intrinsic_count} fixed models",
-            ),
             Self::IntrinsicsCountMismatch { expected, actual } => write!(
                 formatter,
                 "expected {expected} camera intrinsics, received {actual}"
             ),
+            Self::ViewSensorCountMismatch { expected, actual } => write!(
+                formatter,
+                "expected {expected} view sensor transforms, received {actual}"
+            ),
+            Self::InvalidViewSensor { view } => {
+                write!(formatter, "view {view} has an invalid sensor transform")
+            }
             Self::IntrinsicGroupMapCountMismatch { expected, actual } => write!(
                 formatter,
                 "expected {expected} camera-to-intrinsic-group entries, received {actual}"
@@ -988,6 +789,10 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
                 formatter,
                 "camera {camera} intrinsics must be finite with positive focal lengths"
             ),
+            Self::FixedLensNotHeld { group } => write!(
+                formatter,
+                "intrinsic group {group} is seen through a fixed lens and must be a fixed intrinsic block"
+            ),
             Self::InvalidGaugeCamera { camera } => write!(
                 formatter,
                 "fixed-baseline camera {camera} must be a non-anchor camera in the pose slice"
@@ -995,10 +800,6 @@ impl fmt::Display for MultiViewBundleAdjustmentError {
             Self::InvalidGaugeBaseline { camera } => write!(
                 formatter,
                 "fixed-baseline camera {camera} must have a finite nonzero translation"
-            ),
-            Self::InvalidGaugeTranslationComponent { camera, component } => write!(
-                formatter,
-                "fixed translation component {component:?} of camera {camera} must be finite and nonzero"
             ),
             Self::FixedBlockCountMismatch {
                 block,
@@ -1090,155 +891,5 @@ impl Error for MultiViewBundleAdjustmentError {
 impl From<RefinementError> for MultiViewBundleAdjustmentError {
     fn from(error: RefinementError) -> Self {
         Self::Configuration(error)
-    }
-}
-
-/// Reusable storage for the dynamic dense camera system.
-///
-/// [`try_new`](Self::try_new) allocates once. Refinement calls using a
-/// sufficiently large workspace do not allocate.
-#[cfg(any(test, feature = "unstable-internals"))]
-pub struct DenseBundleAdjustmentWorkspace {
-    pub(super) camera_capacity: usize,
-    pub(super) point_capacity: usize,
-    pub(super) camera_offsets: Vec<usize>,
-    pub(super) camera_dimensions: Vec<usize>,
-    pub(super) camera_pose_dimensions: Vec<usize>,
-    pub(super) intrinsic_offsets: Vec<usize>,
-    pub(super) intrinsic_dimensions: Vec<usize>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) candidate_poses: Vec<RelativePose>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) candidate_points: Vec<[f64; 3]>,
-    pub(super) hessian: Vec<f64>,
-    pub(super) factor: Vec<f64>,
-    pub(super) gradient: Vec<f64>,
-    pub(super) full_gradient: Vec<f64>,
-    pub(super) step: Vec<f64>,
-    pub(super) diagonal: Vec<f64>,
-    pub(super) cross: Vec<f64>,
-    pub(super) active_parameters: Vec<usize>,
-    pub(super) parameter_marks: Vec<bool>,
-    #[cfg(feature = "unstable-internals")]
-    pub(super) initial_damping: f64,
-    pub(super) exact_camera_rank_diagnostics: bool,
-    pub(super) final_diagnostics: bool,
-}
-
-#[cfg(any(test, feature = "unstable-internals"))]
-impl DenseBundleAdjustmentWorkspace {
-    /// Allocate scratch for calibrated BA up to the supplied capacities.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub fn try_new(
-        camera_capacity: usize,
-        point_capacity: usize,
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let camera_dimension = camera_capacity
-            .saturating_sub(1)
-            .checked_mul(6)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        Self::try_new_with_dimension(camera_capacity, point_capacity, camera_dimension)
-    }
-
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub(super) fn try_new_with_dimension(
-        camera_capacity: usize,
-        point_capacity: usize,
-        camera_dimension: usize,
-    ) -> Result<Self, MultiViewBundleAdjustmentError> {
-        let matrix_size = camera_dimension
-            .checked_mul(camera_dimension)
-            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-        #[cfg(feature = "unstable-internals")]
-        let placeholder = RelativePose::new(
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [0.0; 3],
-        );
-        Ok(Self {
-            camera_capacity,
-            point_capacity,
-            camera_offsets: vec![0; camera_capacity],
-            camera_dimensions: vec![0; camera_capacity],
-            camera_pose_dimensions: vec![0; camera_capacity],
-            intrinsic_offsets: vec![0; camera_capacity],
-            intrinsic_dimensions: vec![0; camera_capacity],
-            #[cfg(feature = "unstable-internals")]
-            candidate_poses: vec![placeholder; camera_capacity],
-            #[cfg(feature = "unstable-internals")]
-            candidate_points: vec![[0.0; 3]; point_capacity],
-            hessian: vec![0.0; matrix_size],
-            factor: vec![0.0; matrix_size],
-            gradient: vec![0.0; camera_dimension],
-            full_gradient: vec![0.0; camera_dimension],
-            step: vec![0.0; camera_dimension],
-            diagonal: vec![0.0; camera_dimension],
-            cross: vec![0.0; camera_dimension * 3],
-            active_parameters: vec![0; camera_dimension],
-            parameter_marks: vec![false; camera_dimension],
-            #[cfg(feature = "unstable-internals")]
-            initial_damping: DEFAULT_INITIAL_DAMPING,
-            exact_camera_rank_diagnostics: true,
-            final_diagnostics: true,
-        })
-    }
-
-    /// Select exact final camera-rank and condition-number diagnostics.
-    ///
-    /// The default is enabled. Disabling this preserves point-block checks and
-    /// nonlinear convergence while avoiding the cubic spectral decomposition.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn with_exact_camera_rank_diagnostics(mut self, enabled: bool) -> Self {
-        self.exact_camera_rank_diagnostics = enabled;
-        self
-    }
-
-    /// Whether exact final camera-rank diagnostics are enabled.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn exact_camera_rank_diagnostics(&self) -> bool {
-        self.exact_camera_rank_diagnostics
-    }
-
-    /// Select final undamped camera and point-rank diagnostics.
-    ///
-    /// The default is enabled. Disabling this avoids rebuilding the final
-    /// undamped Schur system. Nonlinear convergence and final objective metrics
-    /// are still evaluated, but rank fields are explicitly marked unassessed.
-    /// This setting takes precedence over exact camera-rank diagnostics.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn with_final_diagnostics(mut self, enabled: bool) -> Self {
-        self.final_diagnostics = enabled;
-        self
-    }
-
-    /// Whether final undamped rank diagnostics are enabled.
-    #[cfg(any(test, feature = "unstable-internals"))]
-    pub const fn final_diagnostics(&self) -> bool {
-        self.final_diagnostics
-    }
-
-    /// Set the positive finite initial dimensionless LM damping value.
-    /// Invalid values are rejected when refinement begins.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn with_initial_damping(mut self, initial_damping: f64) -> Self {
-        self.initial_damping = initial_damping;
-        self
-    }
-
-    /// Configured initial dimensionless LM damping value.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn initial_damping(&self) -> f64 {
-        self.initial_damping
-    }
-
-    /// Maximum number of cameras accepted by this workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn camera_capacity(&self) -> usize {
-        self.camera_capacity
-    }
-
-    /// Maximum number of points accepted by this workspace.
-    #[cfg(feature = "unstable-internals")]
-    pub const fn point_capacity(&self) -> usize {
-        self.point_capacity
     }
 }

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use arrow_array::Array;
 
 use super::rule::{Rule, Violation};
-use super::schema::{Bound, CAMERA_MODELS, LType, PAIR_MODELS, SCHEMA};
+use super::schema::{Bound, CAMERA_MODELS, INTRINSICS_SOURCES, LType, PAIR_MODELS, SCHEMA};
 use super::table::{Table, Values};
 
 /// Tolerance on ‖RᵀR − I‖_F and |det R − 1| (§4).
@@ -149,20 +149,13 @@ pub(crate) fn structural_checks(table: &Table) -> Vec<Violation> {
 // Row keys and lookups
 // ---------------------------------------------------------------------------------------------
 
-/// Key columns as integer arrays; a key column holding nulls becomes (validity, value), so that
-/// a null sorts first.
+/// Key columns as integer arrays. No key column is nullable: a table with a null key fails
+/// `structural_checks` and gets no key rule, so the order given to a null does not matter.
 pub(crate) fn key_arrays(table: &Table, key: &[&str]) -> Vec<Vec<i64>> {
-    let mut arrays = Vec::new();
-    for column in key {
-        let Some(values) = table.values(column) else {
-            continue;
-        };
-        if values.null_count() > 0 {
-            arrays.push(values.valid_mask().into_iter().map(i64::from).collect());
-        }
-        arrays.push(values.ints().unwrap_or_default());
-    }
-    arrays
+    key.iter()
+        .filter_map(|column| table.values(column))
+        .map(|values| values.ints().unwrap_or_default())
+        .collect()
 }
 
 fn compare_rows(a: &[Vec<i64>], i: usize, b: &[Vec<i64>], j: usize) -> Ordering {
@@ -262,6 +255,32 @@ pub(crate) fn image_path_ok(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// The rows of the fixed-size double column `column`, when the table's §5 schema has it, whose
+/// `N` values fail `bad`, reported under `rule`.
+fn row_rule<const N: usize>(
+    table: &Table,
+    column: &str,
+    rule: Rule,
+    what: &str,
+    bad: impl Fn(&[f64; N]) -> bool,
+) -> Option<Violation> {
+    table.spec.column(column)?;
+    let (rows, flat) = table.values(column)?.double_rows(N);
+    let failing: Vec<usize> = rows
+        .iter()
+        .zip(flat.as_chunks::<N>().0)
+        .filter(|(_, values)| bad(values))
+        .map(|(row, _)| *row)
+        .collect();
+    (!failing.is_empty()).then(|| {
+        Violation::in_table(
+            rule,
+            table.name(),
+            format!("{what}: {}", rows_text(&failing)),
+        )
+    })
+}
+
 /// Rules local to one canonical table: keys, ranges, rotations, camera models, and paths.
 fn table_rules(table: &Table) -> Vec<Violation> {
     let (name, spec) = (table.name(), table.spec);
@@ -306,44 +325,20 @@ fn table_rules(table: &Table) -> Vec<Violation> {
         }
     }
 
-    if spec.column("rotation").is_some()
-        && let Some(values) = table.values("rotation")
-    {
-        let (rows, flat) = values.double_rows(9);
-        let bad: Vec<usize> = rows
-            .iter()
-            .zip(flat.as_chunks::<9>().0)
-            .filter(|(_, r)| rotation_defect(r))
-            .map(|(row, _)| *row)
-            .collect();
-        if !bad.is_empty() {
-            out.push(Violation::in_table(
-                Rule::Rotation,
-                name,
-                format!("improper rotation: {}", rows_text(&bad)),
-            ));
-        }
-    }
-    if spec.column("translation").is_some()
-        && let Some(values) = table.values("translation")
-    {
-        let (rows, flat) = values.double_rows(3);
-        let bad: Vec<usize> = rows
-            .iter()
-            .zip(flat.as_chunks::<3>().0)
-            .filter(|(_, t)| {
-                ((t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() - 1.0).abs() > DIRECTION_TOLERANCE
-            })
-            .map(|(row, _)| *row)
-            .collect();
-        if !bad.is_empty() {
-            out.push(Violation::in_table(
-                Rule::UnitDirection,
-                name,
-                format!("translation is not a unit vector: {}", rows_text(&bad)),
-            ));
-        }
-    }
+    out.extend(row_rule::<9>(
+        table,
+        "rotation",
+        Rule::Rotation,
+        "improper rotation",
+        rotation_defect,
+    ));
+    out.extend(row_rule::<3>(
+        table,
+        "translation",
+        Rule::UnitDirection,
+        "translation is not a unit vector",
+        |t| ((t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() - 1.0).abs() > DIRECTION_TOLERANCE,
+    ));
 
     match name {
         "cameras" => out.extend(camera_rules(table)),
@@ -407,7 +402,8 @@ fn table_rules(table: &Table) -> Vec<Violation> {
 const CAMERA_COLUMNS: [&str; 10] = ["fx", "fy", "cx", "cy", "k1", "k2", "k3", "k4", "p1", "p2"];
 const INTRINSICS: &[&str] = &["fx", "fy", "cx", "cy"];
 
-/// §6: the columns each model uses, the prefix rule, and the spherical image size.
+/// §6: the columns each model uses, the prefix rule, the spherical image size, and the
+/// intrinsics source.
 fn camera_rules(table: &Table) -> Vec<Violation> {
     let ids = table.ints("id");
     let (widths, heights) = (table.ints("width"), table.ints("height"));
@@ -418,9 +414,16 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
         .iter()
         .map(|c| (*c, table.values(c)))
         .collect();
-    let (mut model_bad, mut columns_bad, mut prefix_bad, mut size_bad) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let sources = table.values("intrinsics_source");
+    let (mut model_bad, mut columns_bad, mut prefix_bad, mut size_bad, mut source_bad) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for row in 0..table.rows {
+        let model = models.str(row);
+        if let Some(source) = sources.and_then(|values| values.str(row))
+            && (!INTRINSICS_SOURCES.contains(&source) || model == Some("SPHERICAL"))
+        {
+            source_bad.push(ids[row]);
+        }
         let is_set = |c: &str| {
             coefficients
                 .iter()
@@ -431,7 +434,7 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
             .copied()
             .filter(|c| is_set(c))
             .collect();
-        let Some(model) = models.str(row).filter(|m| CAMERA_MODELS.contains(m)) else {
+        let Some(model) = model.filter(|m| CAMERA_MODELS.contains(m)) else {
             model_bad.push(ids[row]);
             continue;
         };
@@ -486,6 +489,13 @@ fn camera_rules(table: &Table) -> Vec<Violation> {
             Rule::CameraSphericalSize,
             size_bad,
             "SPHERICAL needs an even width and height = width / 2".to_owned(),
+        ),
+        (
+            Rule::CameraIntrinsicsSource,
+            source_bad,
+            format!(
+                "intrinsics_source must be one of {INTRINSICS_SOURCES:?} or null, and null for SPHERICAL"
+            ),
         ),
     ] {
         if !ids.is_empty() {

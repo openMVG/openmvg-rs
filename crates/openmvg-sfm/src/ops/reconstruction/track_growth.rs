@@ -25,7 +25,8 @@ pub(super) enum TrackUpdateIntent<'a> {
     /// New camera poses affect only tracks observing those images. Materialize missing tracks and
     /// retry rejected landmarks, but do not refit active geometry.
     GrowOrReviveForNewPoses(&'a [ViewId]),
-    /// Refit every stored landmark from its retained support.
+    /// Refit every active landmark from its retained support. No pose is new, so a landmark that
+    /// cleanup rejected has no new evidence and stays rejected.
     RefitAll,
     /// Restore missing and rejected tracks without replacing optimized active landmarks.
     RestoreArchived,
@@ -75,7 +76,8 @@ pub struct RetriangulationReport {
 /// observe `img` are re-fit / grown — every other track's posed-observation set is
 /// unchanged, so its result is identical. This turns the per-registration cost from
 /// O(all landmarks) into O(landmarks touching the new image). Pass `None` to process
-/// the whole map (e.g. after a batch of pose changes).
+/// the whole map (e.g. after a batch of pose changes); with no new pose, rejected landmarks
+/// stay rejected.
 pub(crate) fn retriangulate_incremental(
     workspace: &mut SfmWorkspace,
     triangulator: &dyn Triangulator,
@@ -219,7 +221,12 @@ fn retriangulate_incremental_inner(
             }
         }
         TrackUpdateIntent::RefitAll => {
-            for landmark in workspace.landmarks().as_slice() {
+            for landmark in workspace
+                .landmarks()
+                .as_slice()
+                .iter()
+                .filter(|landmark| landmark.status == LandmarkStatus::Active)
+            {
                 let track =
                     workspace
                         .tracks()

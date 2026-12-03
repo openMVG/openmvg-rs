@@ -13,6 +13,7 @@ use crate::workspace::pair_graph::PairGraph;
 use crate::{FeatureSet, IntrinsicId, PoseId, Result, SfmError, SfmWorkspace, ViewId, ViewPair};
 use openmvg_core::camera::Camera;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 enum PairInit {
@@ -352,9 +353,9 @@ impl SfmWorkspaceBuilder {
         }
         for (index, feature_set) in feature_sets.into_iter().enumerate() {
             feature_set.validate()?;
-            workspace.feature_sets.set(index, feature_set)?;
+            Arc::make_mut(&mut workspace.feature_sets).set(index, feature_set)?;
         }
-        workspace.tracks = tracks;
+        workspace.tracks = Arc::new(tracks);
         if config.validate_on_build() {
             workspace.validate()?;
         }

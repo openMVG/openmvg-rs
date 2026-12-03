@@ -65,30 +65,40 @@
 //! manifold. [`NoiseModel`] states the standard deviations `σᵢ` that a problem divides out
 //! before the [`Loss`] is evaluated, so loss scales are dimensionless. The losses are
 //! `ρ(r) = r²/2` (L2), `r²/2` up to `δ` and `δ(|r| − δ/2)` beyond (Huber), and
-//! `ln(1 + (r/s)²/2)` (Cauchy). Cauchy is not convex, which is why its schedule starts with L2.
-//! (`RobustLoss::Cauchy` of a bundle problem writes the same curve `ln(1 + (r/scale)²)`, with
-//! `scale = √2 · s`.)
+//! `ln(1 + (r/s)²/2)` (Cauchy). (`RobustLoss::Cauchy` of a bundle problem writes the same curve
+//! `ln(1 + (r/scale)²)`, with `scale = √2 · s`.)
+//!
+//! A robust loss enters Gauss-Newton through iteratively reweighted least squares (IRLS): at the
+//! current residual, the weight `w = ρ′(r) / r` makes the weighted squared residual `w r²/2`
+//! share the slope of `ρ`, and multiplying the residual and its Jacobian by `√w` turns the robust
+//! problem into an ordinary weighted one, re-weighted at every linearization. L2 gives `w = 1`.
+//! Huber gives `w = δ / |r|` beyond `δ`: a large residual keeps a constant pull, and the cost stays
+//! convex. Cauchy gives `w = 1 / (s² (1 + (r/s)²/2))`, which falls towards zero, so a gross outlier
+//! stops pulling the fit at all; the price is a cost that is not convex, with minima that depend
+//! on the start, which is why its schedule starts with a few L2 iterations.
+//!
 //! [`LinearizedResidual`] is the neutral residual and Jacobian row, and [`NormalEquations`] can be
-//! accumulated per worker and merged. [`ConvergenceCriteria`] documents that the gradient test
-//! divides each tangent coordinate by the square root of its curvature, so equivalent
-//! rescalings of a coordinate leave it unchanged.
-//! [`ConvergenceCriteria::DEFAULT`] sets `1e-10` for gradient and step and `1e-12` for relative
-//! cost; [`Options::default`] allows 30 iterations. [`NielsenController`] starts at `λ = 1e-4`.
+//! accumulated per worker and merged. The gradient test of [`ConvergenceCriteria`] divides each
+//! tangent coordinate by the square root of its curvature, so rescaling a coordinate leaves it
+//! unchanged. [`ConvergenceCriteria::DEFAULT`] sets `1e-10` for gradient and step and `1e-12` for
+//! relative cost; [`Options::default`] allows 30 iterations. [`NielsenController`] starts at
+//! `λ = 1e-4`.
 //!
 //! [`normal_equation_diagnostics`] reports the rank and reciprocal condition number of the
 //! Gauss-Newton Hessian from a Jacobi eigenvalue sweep: an eigenvalue counts when it exceeds
-//! `64 ε N λmax`, and the condition number is `√(λmin / λmax)` at full rank, zero otherwise.
+//! `64 ε N λmax`, and the reciprocal condition number is `√(λmin / λmax)`, that of the Jacobian,
+//! at full rank and zero otherwise.
 //!
 //! # Failure modes
 //!
-//! [`RefinementError`] covers invalid options, loss parameters, noise, observation counts and
-//! non-finite or degenerate initial models, all checked before the loop starts; call
-//! [`Options::try_validate`] and [`NoiseModel::try_validate`] to check them yourself. Inside the
-//! loop, a failed
-//! linearization, solve, retraction or cost evaluation, or a non-positive or non-finite
-//! predicted reduction, rejects the step and raises `λ`. [`RefinementProgress::status`] returns
-//! `Degenerate` first when the diagnostics are rank deficient, then `Converged` with the
-//! criterion, `Stalled` when no step was accepted in the last stage, else `MaxIterations`.
+//! [`RefinementError`] covers invalid options, loss parameters, noise models and error
+//! thresholds, all checked before the loop starts; call [`Options::try_validate`] and
+//! [`NoiseModel::try_validate`] to check them yourself. Inside the
+//! loop, a failed linearization, solve, retraction or cost evaluation, or a non-positive or
+//! non-finite predicted reduction, rejects the step and raises `λ`.
+//! [`RefinementProgress::status`] returns `Degenerate` first when the diagnostics are rank
+//! deficient, then `Converged` with the criterion, `Stalled` when no step was accepted in the last
+//! stage, else `MaxIterations`.
 //! [`RefinementReport::is_numerically_usable`] additionally requires a finite, non-increasing
 //! objective and, for `Stalled` or `MaxIterations`, at least one accepted step.
 //!
@@ -105,13 +115,17 @@ pub(crate) mod nonlinear;
 pub(crate) mod solver;
 pub use api::{
     ConvergenceCriteria, ConvergenceCriterion, Loss, NoiseModel, Options, RefinementError,
-    RefinementReport, RefinementStatus, is_numerically_usable, validate_matrix,
-    validate_observation_count, validate_points,
+    RefinementReport, RefinementStatus, is_numerically_usable,
 };
 pub use covariance::InformationDiagnostics;
-// Only the unstable covariance kernels take it; not part of the documented API.
+// Only the unstable covariance kernels report it; not part of the documented API.
+#[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub use covariance::UncertaintyModel;
+// The kernel tests reach it at the same path; without `faer` none of them uses it.
+#[cfg(all(test, not(feature = "unstable-internals")))]
+#[allow(unused_imports)]
+pub(crate) use covariance::UncertaintyModel;
 pub use nonlinear::{
     LmProblem, LmSolution, NielsenController, RefinementProgress, StepRejection, StepRejections,
     minimize,

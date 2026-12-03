@@ -11,6 +11,9 @@ use crate::kernel::multi_view::MultiViewBundleAdjustmentError;
 use crate::kernel::multi_view::model::ObservationModel;
 use crate::kernel::multi_view::sparse::api::SparseBundleAdjustmentError;
 
+use super::SparseWorkspaceCore;
+use super::topology::{RowGroups, SelfCalibrationSignature};
+
 pub(in crate::kernel::multi_view::sparse) struct SparseScatter {
     parameter_blocks: Vec<u32>,
     parameter_locals: Vec<u8>,
@@ -250,227 +253,476 @@ impl SparseScatter {
     }
 }
 
-/// Analyze the reduced pattern `(column_pointers, row_indices)` of a `dimension`-wide system
-/// whose parameter blocks start at `block_offsets`: its scalar scatter and its symbolic Cholesky
-/// factor, without numeric storage. Nothing is kept when either fails.
+/// Analyze the reduced pattern of a `dimension`-wide system whose blocks start at
+/// `block_offsets` and whose block columns are `block_columns`: its scalar scatter and its
+/// symbolic Cholesky factor, without numeric storage; a large system with a nearly dense factor
+/// is factored as dense tiles in parallel ([`SparseCholesky::analyze_tiled`]). Nothing is kept
+/// when either fails.
 pub(super) fn analyze_reduced_pattern(
     dimension: usize,
-    (column_pointers, row_indices): (Vec<usize>, Vec<usize>),
+    block_columns: &[Vec<usize>],
     block_offsets: &[usize],
     block_dimensions: &[usize],
 ) -> Result<(SparseCholesky, SparseScatter), SparseBundleAdjustmentError> {
+    let (column_pointers, row_indices) =
+        reduced_pattern(block_columns, dimension, block_offsets, block_dimensions);
     let pattern = SymmetricPattern::new(dimension, column_pointers, row_indices)
         .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
     let scatter = SparseScatter::try_new(&pattern, block_offsets, block_dimensions)?;
-    let cholesky = SparseCholesky::analyze(pattern)
+    let cholesky = SparseCholesky::analyze_tiled(pattern)
         .ok_or(SparseBundleAdjustmentError::SymbolicFactorization)?;
     Ok((cholesky, scatter))
 }
 
+/// Analyze the reduced pattern of `core`, whose rows see through the intrinsic groups of
+/// `grouping` (none for calibrated cameras), and keep it with its entry count. The pattern covers
+/// the camera and intrinsic-group blocks, and the free sensor blocks of a rig.
+pub(super) fn analyze_direct_pattern(
+    core: &mut SparseWorkspaceCore,
+    grouping: Option<&SelfCalibrationSignature>,
+) -> Result<(), SparseBundleAdjustmentError> {
+    let block_offsets = core.layout.block_offsets();
+    let block_dimensions = core.layout.block_dimensions();
+    // A rig with free sensors has its pattern from its global blocks, as at construction.
+    let block_columns = if core.layout.has_free_sensors() {
+        let (global_offsets, globals) = core.group_runs.global_blocks();
+        rig_block_columns(
+            core.signature.point_pose_offsets(),
+            core.signature.point_poses(),
+            global_offsets,
+            globals,
+            core.layout.camera_dimensions().len(),
+            &block_dimensions,
+            &core.rig_block_edges,
+            core.signature.fixed_points(),
+        )
+    } else {
+        let (camera_to_group, view_rows) = pattern_groups(grouping, core.signature.point_offsets());
+        reduced_block_columns(
+            core.signature.point_pose_offsets(),
+            core.signature.point_poses(),
+            camera_to_group,
+            view_rows,
+            core.layout.camera_dimensions(),
+            core.layout.intrinsic_dimensions(),
+            core.signature.fixed_points(),
+        )
+    };
+    let reduced_nonzero_count = reduced_nonzero_count(&block_columns, &block_dimensions);
+    let (cholesky, scatter) = analyze_reduced_pattern(
+        core.layout.dimension(),
+        &block_columns,
+        &block_offsets,
+        &block_dimensions,
+    )?;
+    core.reduced_nonzero_count = reduced_nonzero_count;
+    core.cholesky = Some(cholesky);
+    core.scatter = scatter;
+    Ok(())
+}
+
+/// Where each point's cross rows start, over its observing cameras' pose blocks and the free
+/// blocks of their views' sensors and intrinsic groups, each counted once; and the number of free
+/// blocks the points reference, summed over the points. Fixed points have no row.
 pub(super) fn point_cross_offsets(
     model: ObservationModel<'_>,
     point_count: usize,
     camera_dimensions: &[usize],
-    fixed_points: &[bool],
-) -> Result<Vec<usize>, MultiViewBundleAdjustmentError> {
-    let mut offsets = Vec::with_capacity(point_count + 1);
-    let mut count = 0usize;
-    let mut marked = vec![false; camera_dimensions.len()];
-    let mut touched = Vec::new();
-    offsets.push(0);
-    for point in 0..point_count {
-        if !fixed_points.is_empty() && fixed_points[point] {
-            offsets.push(count);
-            continue;
-        }
-        touched.clear();
-        for observation in model.offsets()[point]..model.offsets()[point + 1] {
-            let camera = model.camera(observation);
-            if !marked[camera] {
-                marked[camera] = true;
-                touched.push(camera);
-                count = count
-                    .checked_add(camera_dimensions[camera])
-                    .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-            }
-        }
-        for &camera in &touched {
-            marked[camera] = false;
-        }
-        offsets.push(count);
-    }
-    Ok(offsets)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn radial_point_parameters(
-    model: ObservationModel<'_>,
-    point_count: usize,
-    dimension: usize,
-    camera_offsets: &[usize],
-    camera_dimensions: &[usize],
-    intrinsic_offsets: &[usize],
     intrinsic_dimensions: &[usize],
+    sensor_dimensions: &[usize],
     fixed_points: &[bool],
-) -> Result<(Vec<usize>, Vec<u32>, usize), MultiViewBundleAdjustmentError> {
+) -> Result<(Vec<usize>, usize), MultiViewBundleAdjustmentError> {
+    let camera_count = camera_dimensions.len();
+    let sensor_start = camera_count + intrinsic_dimensions.len();
     let mut offsets = Vec::with_capacity(point_count + 1);
-    let mut parameters = Vec::new();
-    let mut active = Vec::with_capacity(dimension);
-    let mut marks = vec![false; dimension];
-    let mut active_block_references = 0usize;
+    let mut blocks = PointBlocks {
+        marks: vec![false; sensor_start + sensor_dimensions.len()],
+        touched: Vec::new(),
+        references: 0,
+        count: 0,
+    };
     offsets.push(0);
     for point in 0..point_count {
-        active.clear();
-        if !fixed_points.is_empty() && fixed_points[point] {
-            offsets.push(parameters.len());
-            continue;
-        }
-        for observation in model.offsets()[point]..model.offsets()[point + 1] {
-            let camera = model.camera(observation);
-            let camera_offset = camera_offsets[camera];
-            let camera_dimension = camera_dimensions[camera];
-            if camera_dimension > 0 && !marks[camera_offset] {
-                active_block_references = active_block_references
-                    .checked_add(1)
-                    .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-            }
-            for (parameter, mark) in marks
-                .iter_mut()
-                .enumerate()
-                .skip(camera_offset)
-                .take(camera_dimension)
-            {
-                if !*mark {
-                    *mark = true;
-                    active.push(parameter);
-                }
-            }
-            if let Some(group) = model.intrinsic_group(camera) {
-                let intrinsic_offset = intrinsic_offsets[group];
-                let intrinsic_dimension = intrinsic_dimensions[group];
-                if intrinsic_dimension > 0 && !marks[intrinsic_offset] {
-                    active_block_references = active_block_references
-                        .checked_add(1)
-                        .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
-                }
-                for (parameter, mark) in marks
-                    .iter_mut()
-                    .enumerate()
-                    .skip(intrinsic_offset)
-                    .take(intrinsic_dimension)
+        if fixed_points.is_empty() || !fixed_points[point] {
+            for observation in model.offsets()[point]..model.offsets()[point + 1] {
+                let camera = model.camera(observation);
+                blocks.visit(camera, camera_dimensions[camera])?;
+                if !sensor_dimensions.is_empty()
+                    && let Some(sensor) = model.sensor_index(observation)
                 {
-                    if !*mark {
-                        *mark = true;
-                        active.push(parameter);
-                    }
+                    blocks.visit(sensor_start + sensor, sensor_dimensions[sensor])?;
+                }
+                if let Some(group) = model.observation_group(observation) {
+                    blocks.visit(camera_count + group, intrinsic_dimensions[group])?;
                 }
             }
         }
-        for &parameter in &active {
-            parameters.push(
-                u32::try_from(parameter)
-                    .map_err(|_| MultiViewBundleAdjustmentError::CameraCapacityOverflow)?,
-            );
-            marks[parameter] = false;
+        for &block in &blocks.touched {
+            blocks.marks[block] = false;
         }
-        offsets.push(parameters.len());
+        blocks.touched.clear();
+        offsets.push(blocks.count);
     }
-    Ok((offsets, parameters, active_block_references))
+    Ok((offsets, blocks.references))
 }
 
-pub(super) fn radial_reduced_block_columns(
+/// The free blocks one point references, each counted once, and their summed dimension.
+struct PointBlocks {
+    marks: Vec<bool>,
+    touched: Vec<usize>,
+    references: usize,
+    count: usize,
+}
+
+impl PointBlocks {
+    fn visit(
+        &mut self,
+        block: usize,
+        dimension: usize,
+    ) -> Result<(), MultiViewBundleAdjustmentError> {
+        if dimension == 0 || self.marks[block] {
+            return Ok(());
+        }
+        self.marks[block] = true;
+        self.touched.push(block);
+        self.references = self
+            .references
+            .checked_add(1)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        self.count = self
+            .count
+            .checked_add(dimension)
+            .ok_or(MultiViewBundleAdjustmentError::CameraCapacityOverflow)?;
+        Ok(())
+    }
+}
+
+/// The rows of a self-calibrating topology whose rows name views: the rows of each point, the
+/// view each row names, and the distinct `(camera, group)` pairs the rows see through.
+#[derive(Clone, Copy)]
+pub(super) struct ViewRows<'a> {
+    pub(super) observation_offsets: &'a [usize],
+    pub(super) observation_views: &'a [u32],
+    pub(super) camera_group_pairs: &'a [(usize, usize)],
+}
+
+/// The group table and, when rows name views, the rows of `grouping` for the reduced pattern,
+/// with `observation_offsets` the rows of each point; no groups for calibrated cameras.
+pub(super) fn pattern_groups<'a>(
+    grouping: Option<&'a SelfCalibrationSignature>,
+    observation_offsets: &'a [usize],
+) -> (&'a [usize], Option<ViewRows<'a>>) {
+    match grouping.map(SelfCalibrationSignature::row_groups) {
+        None => (&[], None),
+        Some(RowGroups::PerCamera(camera_to_group)) => (camera_to_group, None),
+        Some(RowGroups::PerView {
+            observation_views,
+            view_groups,
+        }) => (
+            view_groups,
+            grouping.map(|grouping| ViewRows {
+                observation_offsets,
+                observation_views,
+                camera_group_pairs: grouping.camera_group_pairs(),
+            }),
+        ),
+    }
+}
+
+/// The block columns of the reduced pattern: for each pose block, then each intrinsic-group
+/// block, the ascending blocks of its lower triangle, itself included when it has free
+/// coordinates.
+///
+/// A free point couples every pair of free blocks it observes through. A fixed point couples
+/// only each observing camera with its intrinsic group. A calibrated topology passes no groups.
+/// With `view_rows`, `camera_to_group` holds each view's group, every `(camera, group)` pair a
+/// row sees through is coupled, and a free point's groups are its rows'.
+pub(super) fn reduced_block_columns(
     point_offsets: &[usize],
     observation_cameras: &[u32],
-    camera_to_group: Option<&[usize]>,
+    camera_to_group: &[usize],
+    view_rows: Option<ViewRows<'_>>,
     camera_dimensions: &[usize],
     intrinsic_dimensions: &[usize],
     fixed_points: &[bool],
-) -> Vec<BTreeSet<usize>> {
+) -> Vec<Vec<usize>> {
+    reduced_block_columns_with_bitmap_limit(
+        point_offsets,
+        observation_cameras,
+        camera_to_group,
+        view_rows,
+        camera_dimensions,
+        intrinsic_dimensions,
+        fixed_points,
+        MAX_BITMAP_BYTES,
+    )
+}
+
+/// [`reduced_block_columns`] with a bitmap of at most `maximum_bitmap_bytes`, beyond which the
+/// columns are ordered sets.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reduced_block_columns_with_bitmap_limit(
+    point_offsets: &[usize],
+    observation_cameras: &[u32],
+    camera_to_group: &[usize],
+    view_rows: Option<ViewRows<'_>>,
+    camera_dimensions: &[usize],
+    intrinsic_dimensions: &[usize],
+    fixed_points: &[bool],
+    maximum_bitmap_bytes: usize,
+) -> Vec<Vec<usize>> {
     let camera_count = camera_dimensions.len();
     let block_count = camera_count + intrinsic_dimensions.len();
-    let block_dimension = |block: usize| {
-        if block < camera_count {
-            camera_dimensions[block]
-        } else {
-            intrinsic_dimensions[block - camera_count]
-        }
+    let mut columns = BlockColumns::new(block_count, maximum_bitmap_bytes);
+    let group = |camera: usize| {
+        camera_to_group
+            .get(camera)
+            .map(|&group| (camera_count + group, intrinsic_dimensions[group]))
     };
-    let mut block_columns: Vec<BTreeSet<usize>> = (0..block_count)
-        .map(|block| {
-            if block_dimension(block) == 0 {
-                BTreeSet::new()
-            } else {
-                BTreeSet::from([block])
+    for (camera, &dimension) in camera_dimensions.iter().enumerate() {
+        if dimension > 0 {
+            columns.insert(camera, camera);
+        }
+    }
+    for (group, &dimension) in intrinsic_dimensions.iter().enumerate() {
+        if dimension > 0 {
+            columns.insert(camera_count + group, camera_count + group);
+        }
+    }
+    // Rows that name views couple every pair they see through, fixed points' rows included.
+    if let Some(rows) = view_rows {
+        for &(camera, group) in rows.camera_group_pairs {
+            if camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0 {
+                columns.insert(camera, camera_count + group);
             }
-        })
-        .collect();
+        }
+    }
     let mut active_blocks = Vec::new();
     for point in 0..point_offsets.len().saturating_sub(1) {
+        let cameras = &observation_cameras[point_offsets[point]..point_offsets[point + 1]];
         if !fixed_points.is_empty() && fixed_points[point] {
-            for &camera in &observation_cameras[point_offsets[point]..point_offsets[point + 1]] {
+            if view_rows.is_some() {
+                continue;
+            }
+            for &camera in cameras {
                 let camera = camera as usize;
-                let group = camera_to_group.map_or(camera, |groups| groups[camera]);
-                if camera_dimensions[camera] > 0 && intrinsic_dimensions[group] > 0 {
-                    block_columns[camera].insert(camera_count + group);
+                if let Some((group_block, group_dimension)) = group(camera)
+                    && camera_dimensions[camera] > 0
+                    && group_dimension > 0
+                {
+                    columns.insert(camera, group_block);
                 }
             }
             continue;
         }
         active_blocks.clear();
-        for &camera in &observation_cameras[point_offsets[point]..point_offsets[point + 1]] {
+        for &camera in cameras {
             let camera = camera as usize;
             if camera_dimensions[camera] > 0 {
                 active_blocks.push(camera);
             }
-            let group = camera_to_group.map_or(camera, |groups| groups[camera]);
-            if intrinsic_dimensions[group] > 0 {
-                active_blocks.push(camera_count + group);
+            if view_rows.is_none()
+                && let Some((group_block, group_dimension)) = group(camera)
+                && group_dimension > 0
+            {
+                active_blocks.push(group_block);
+            }
+        }
+        if let Some(rows) = view_rows {
+            let point_rows = rows.observation_offsets[point]..rows.observation_offsets[point + 1];
+            for &view in &rows.observation_views[point_rows] {
+                if let Some((group_block, group_dimension)) = group(view as usize)
+                    && group_dimension > 0
+                {
+                    active_blocks.push(group_block);
+                }
             }
         }
         active_blocks.sort_unstable();
         active_blocks.dedup();
         for (right_index, &row_block) in active_blocks.iter().enumerate() {
             for &column_block in &active_blocks[..=right_index] {
-                block_columns[column_block].insert(row_block);
+                columns.insert(column_block, row_block);
             }
         }
     }
-    block_columns
+    columns.into_rows(block_count)
 }
 
-pub(super) fn radial_reduced_pattern(
-    block_columns: &[BTreeSet<usize>],
-    dimension: usize,
-    block_offsets: &[usize],
+/// The blocks of each distinct view the rows of `model` name, besides points, coupled within one
+/// observation: its camera's pose block, its sensor's and its intrinsic group's, those with free
+/// coordinates in `block_dimensions` (cameras, then groups, then sensors). Each pair is returned
+/// once, the larger block first, ascending.
+pub(super) fn view_block_edges(
+    model: ObservationModel<'_>,
+    camera_count: usize,
+    group_count: usize,
     block_dimensions: &[usize],
-) -> (Vec<usize>, Vec<usize>) {
-    let mut col_ptr = Vec::with_capacity(dimension + 1);
-    let mut row_idx = Vec::new();
-    col_ptr.push(0);
-    for (column_block, column_rows) in block_columns.iter().enumerate() {
-        for column_local in 0..block_dimensions[column_block] {
-            for &row_block in column_rows {
-                let row_local_start = if row_block == column_block {
-                    column_local
-                } else {
-                    0
-                };
-                row_idx.extend(
-                    block_offsets[row_block] + row_local_start
-                        ..block_offsets[row_block] + block_dimensions[row_block],
-                );
+) -> Vec<(usize, usize)> {
+    let mut edges = BTreeSet::new();
+    for observation in 0..model.observation_count() {
+        let blocks = [
+            Some(model.camera(observation)),
+            model
+                .sensor_index(observation)
+                .map(|sensor| camera_count + group_count + sensor),
+            model
+                .observation_group(observation)
+                .map(|group| camera_count + group),
+        ];
+        let free = blocks
+            .into_iter()
+            .flatten()
+            .filter(|&block| block_dimensions.get(block).is_some_and(|&d| d > 0));
+        let free: Vec<usize> = free.collect();
+        for (index, &row) in free.iter().enumerate() {
+            for &column in &free[..index] {
+                edges.insert((row.max(column), row.min(column)));
             }
-            col_ptr.push(row_idx.len());
         }
     }
-    debug_assert_eq!(col_ptr.len(), dimension + 1);
-    (col_ptr, row_idx)
+    edges.into_iter().collect()
 }
 
-pub(super) fn radial_reduced_nonzero_count(
-    block_columns: &[BTreeSet<usize>],
-    dimensions: &[usize],
-) -> usize {
+/// The block columns of the reduced pattern of a rig with free sensors: for each block, the
+/// ascending blocks of its lower triangle, itself included when it has free coordinates. A free
+/// point couples its free cameras of `point_poses` and its global blocks of `runs` (camera count
+/// plus each stored index); every block pair of `edges`, the pairs one observation couples, is
+/// coupled too, which covers the rows of fixed points.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rig_block_columns(
+    point_pose_offsets: &[usize],
+    point_poses: &[u32],
+    global_offsets: &[usize],
+    globals: &[u32],
+    camera_count: usize,
+    block_dimensions: &[usize],
+    edges: &[(usize, usize)],
+    fixed_points: &[bool],
+) -> Vec<Vec<usize>> {
+    let block_count = block_dimensions.len();
+    let mut columns = BlockColumns::new(block_count, MAX_BITMAP_BYTES);
+    for (block, &dimension) in block_dimensions.iter().enumerate() {
+        if dimension > 0 {
+            columns.insert(block, block);
+        }
+    }
+    for &(row, column) in edges {
+        columns.insert(column, row);
+    }
+    let mut active = Vec::new();
+    for point in 0..point_pose_offsets.len().saturating_sub(1) {
+        if !fixed_points.is_empty() && fixed_points[point] {
+            continue;
+        }
+        active.clear();
+        active.extend(
+            point_poses[point_pose_offsets[point]..point_pose_offsets[point + 1]]
+                .iter()
+                .map(|&camera| camera as usize)
+                .filter(|&camera| block_dimensions[camera] > 0),
+        );
+        if let Some(range) = global_offsets.get(point..point + 2) {
+            active.extend(
+                globals[range[0]..range[1]]
+                    .iter()
+                    .map(|&global| camera_count + global as usize),
+            );
+        }
+        active.sort_unstable();
+        active.dedup();
+        for (index, &row) in active.iter().enumerate() {
+            for &column in &active[..=index] {
+                columns.insert(column, row);
+            }
+        }
+    }
+    columns.into_rows(block_count)
+}
+
+/// The largest bitmap of block columns; larger patterns use ordered sets.
+const MAX_BITMAP_BYTES: usize = 256 * 1024 * 1024;
+
+/// The lower-triangle block rows of every block column, as a bitmap or as ordered sets.
+///
+/// The pattern is built per block, one insertion per block pair, where scalar parameters would
+/// repeat up to 36 identical insertions for each 6×6 block.
+enum BlockColumns {
+    Bitmap {
+        bits: Vec<u64>,
+        words_per_column: usize,
+    },
+    Sets(Vec<BTreeSet<usize>>),
+}
+
+impl BlockColumns {
+    /// Empty columns of `block_count` blocks: a bitmap of at most `maximum_bitmap_bytes`, ordered
+    /// sets beyond.
+    fn new(block_count: usize, maximum_bitmap_bytes: usize) -> Self {
+        let words_per_column = block_count.div_ceil(u64::BITS as usize);
+        match block_count
+            .checked_mul(words_per_column)
+            .filter(|&len| len <= maximum_bitmap_bytes / std::mem::size_of::<u64>())
+        {
+            Some(bitmap_len) => Self::Bitmap {
+                bits: vec![0u64; bitmap_len],
+                words_per_column,
+            },
+            None => Self::Sets(vec![BTreeSet::new(); block_count]),
+        }
+    }
+
+    fn insert(&mut self, column: usize, row: usize) {
+        match self {
+            Self::Bitmap {
+                bits,
+                words_per_column,
+            } => {
+                let word = column * *words_per_column + row / u64::BITS as usize;
+                bits[word] |= 1 << (row % u64::BITS as usize);
+            }
+            Self::Sets(sets) => {
+                sets[column].insert(row);
+            }
+        }
+    }
+
+    /// The ascending rows of each of the `block_count` columns.
+    fn into_rows(self, block_count: usize) -> Vec<Vec<usize>> {
+        match self {
+            Self::Bitmap {
+                bits,
+                words_per_column,
+            } => (0..block_count)
+                .map(|column| {
+                    let mut rows = Vec::new();
+                    let start = column * words_per_column;
+                    for (word_index, &source) in
+                        bits[start..start + words_per_column].iter().enumerate()
+                    {
+                        let mut word = source;
+                        while word != 0 {
+                            let row =
+                                word_index * u64::BITS as usize + word.trailing_zeros() as usize;
+                            if row < block_count {
+                                rows.push(row);
+                            }
+                            word &= word - 1;
+                        }
+                    }
+                    rows
+                })
+                .collect(),
+            Self::Sets(sets) => sets
+                .into_iter()
+                .map(|set| set.into_iter().collect())
+                .collect(),
+        }
+    }
+}
+
+/// The scalar entries of the lower triangle of the pattern `block_columns` describes.
+pub(super) fn reduced_nonzero_count(block_columns: &[Vec<usize>], dimensions: &[usize]) -> usize {
     block_columns
         .iter()
         .enumerate()
@@ -490,175 +742,28 @@ pub(super) fn radial_reduced_nonzero_count(
         .sum()
 }
 
-pub(super) fn reduced_block_columns(
-    point_offsets: &[usize],
-    observation_cameras: &[u32],
-    dimensions: &[usize],
-    fixed_points: &[bool],
-) -> Vec<Vec<usize>> {
-    const MAX_BITMAP_BYTES: usize = 256 * 1024 * 1024;
-
-    reduced_block_columns_with_bitmap_limit(
-        point_offsets,
-        observation_cameras,
-        dimensions,
-        fixed_points,
-        MAX_BITMAP_BYTES,
-    )
-}
-
-pub(super) fn reduced_block_columns_with_bitmap_limit(
-    point_offsets: &[usize],
-    observation_cameras: &[u32],
-    dimensions: &[usize],
-    fixed_points: &[bool],
-    maximum_bitmap_bytes: usize,
-) -> Vec<Vec<usize>> {
-    let camera_count = dimensions.len();
-    let words_per_column = camera_count.div_ceil(u64::BITS as usize);
-    let maximum_words = maximum_bitmap_bytes / std::mem::size_of::<u64>();
-    if let Some(bitmap_len) = camera_count
-        .checked_mul(words_per_column)
-        .filter(|&len| len <= maximum_words)
-    {
-        let mut bitmap = vec![0u64; bitmap_len];
-        for (camera, &dimension) in dimensions.iter().enumerate() {
-            if dimension > 0 {
-                set_visibility_bit(&mut bitmap, words_per_column, camera, camera);
-            }
-        }
-        let mut active_cameras = Vec::new();
-        for point in 0..point_offsets.len().saturating_sub(1) {
-            if !fixed_points.is_empty() && fixed_points[point] {
-                continue;
-            }
-            active_cameras.clear();
-            for &camera in &observation_cameras[point_offsets[point]..point_offsets[point + 1]] {
-                let camera = camera as usize;
-                if dimensions[camera] > 0 {
-                    active_cameras.push(camera);
-                }
-            }
-            active_cameras.sort_unstable();
-            active_cameras.dedup();
-            for (right_index, &row_camera) in active_cameras.iter().enumerate() {
-                for &column_camera in &active_cameras[..=right_index] {
-                    set_visibility_bit(&mut bitmap, words_per_column, column_camera, row_camera);
-                }
-            }
-        }
-        return (0..camera_count)
-            .map(|camera| visibility_rows(&bitmap, words_per_column, camera, camera_count))
-            .collect();
-    }
-
-    // Build the visibility graph once at camera-block granularity. Expanding
-    // every observation pair directly to scalar parameters performs up to 36
-    // identical ordered-set insertions for each 6x6 block and dominates setup
-    // on multi-million-observation BAL scenes.
-    let mut camera_columns: Vec<BTreeSet<usize>> = (0..camera_count)
-        .map(|camera| {
-            if dimensions[camera] == 0 {
-                BTreeSet::new()
-            } else {
-                BTreeSet::from([camera])
-            }
-        })
-        .collect();
-    let mut active_cameras = Vec::new();
-    for point in 0..point_offsets.len().saturating_sub(1) {
-        if !fixed_points.is_empty() && fixed_points[point] {
-            continue;
-        }
-        active_cameras.clear();
-        for &camera in &observation_cameras[point_offsets[point]..point_offsets[point + 1]] {
-            let camera = camera as usize;
-            if dimensions[camera] > 0 {
-                active_cameras.push(camera);
-            }
-        }
-        active_cameras.sort_unstable();
-        active_cameras.dedup();
-        for (right_index, &row_camera) in active_cameras.iter().enumerate() {
-            for &column_camera in &active_cameras[..=right_index] {
-                camera_columns[column_camera].insert(row_camera);
-            }
-        }
-    }
-    camera_columns
-        .into_iter()
-        .map(|column| column.into_iter().collect())
-        .collect()
-}
-
-fn set_visibility_bit(bitmap: &mut [u64], words_per_column: usize, column: usize, row: usize) {
-    let word = column * words_per_column + row / u64::BITS as usize;
-    bitmap[word] |= 1 << (row % u64::BITS as usize);
-}
-
-fn visibility_rows(
-    bitmap: &[u64],
-    words_per_column: usize,
-    column: usize,
-    camera_count: usize,
-) -> Vec<usize> {
-    let start = column * words_per_column;
-    let mut rows = Vec::new();
-    for (word_index, &source) in bitmap[start..start + words_per_column].iter().enumerate() {
-        let mut word = source;
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            let row = word_index * u64::BITS as usize + bit;
-            if row < camera_count {
-                rows.push(row);
-            }
-            word &= word - 1;
-        }
-    }
-    rows
-}
-
-pub(super) fn reduced_nonzero_count(camera_columns: &[Vec<usize>], dimensions: &[usize]) -> usize {
-    camera_columns
-        .iter()
-        .enumerate()
-        .map(|(column_camera, row_cameras)| {
-            (0..dimensions[column_camera])
-                .map(|column_local| {
-                    row_cameras
-                        .iter()
-                        .map(|&row_camera| {
-                            dimensions[row_camera]
-                                - usize::from(row_camera == column_camera) * column_local
-                        })
-                        .sum::<usize>()
-                })
-                .sum::<usize>()
-        })
-        .sum()
-}
-
+/// The scalar lower-triangle pattern `(column_pointers, row_indices)` of the `dimension`-wide
+/// system whose block columns are `block_columns`.
 pub(super) fn reduced_pattern(
-    camera_columns: &[Vec<usize>],
+    block_columns: &[Vec<usize>],
     dimension: usize,
     offsets: &[usize],
     dimensions: &[usize],
 ) -> (Vec<usize>, Vec<usize>) {
-    let camera_count = dimensions.len();
     let mut col_ptr = Vec::with_capacity(dimension + 1);
     let mut row_idx = Vec::new();
     col_ptr.push(0);
-    for column_camera in 0..camera_count {
-        for column_local in 0..dimensions[column_camera] {
-            for &row_camera in &camera_columns[column_camera] {
-                let row_local_start = if row_camera == column_camera {
+    for (column_block, row_blocks) in block_columns.iter().enumerate() {
+        for column_local in 0..dimensions[column_block] {
+            for &row_block in row_blocks {
+                let row_local_start = if row_block == column_block {
                     column_local
                 } else {
                     0
                 };
                 row_idx.extend(
-                    offsets[row_camera] + row_local_start
-                        ..offsets[row_camera] + dimensions[row_camera],
+                    offsets[row_block] + row_local_start
+                        ..offsets[row_block] + dimensions[row_block],
                 );
             }
             col_ptr.push(row_idx.len());

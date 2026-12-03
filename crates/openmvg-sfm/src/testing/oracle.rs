@@ -262,7 +262,6 @@ pub fn synthetic_oracle_fixture() -> Result<OracleSfmFixture> {
         .with_cameras(5)
         .with_points(40)
         .with_seed(7)
-        .with_noise(0.0)
         .build()
         .map_err(|error| SfmError::InvalidInput(error.to_string()))?;
     let config: SyntheticSceneConfig = synthetic.config.clone();

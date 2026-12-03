@@ -22,8 +22,8 @@ use crate::TrackSet;
 use crate::ba::backend::BundleAdjustmentBackend;
 use crate::ba::config::BundleAdjustConfig;
 use crate::backends::{
-    CameraCenters, FeatureExtractor, GeometricVerifier, PairMatcher, PairProposer,
-    RotationEstimates, Triangulator,
+    CameraCenters, FeatureExtractor, GeometricVerifier, PairMatcher, RotationEstimates,
+    Triangulator,
 };
 use crate::config::GaugeScalePolicy;
 use crate::model::{Landmarks, PoseRecord, ReconstructionComponent, ViewRecord};
@@ -32,16 +32,16 @@ use crate::progress::SfmProgressSink;
 use crate::two_view::{GeometricModel, PairMatches};
 use crate::workspace::builder::SfmWorkspaceBuilder;
 use crate::workspace::pair_graph::PairGraph;
-use crate::workspace::reports::WorkspaceReports;
 use crate::workspace::selector::{PairSelector, ViewSelector};
 use crate::workspace::store::SparseStore;
-use crate::workspace::views::{FeaturesView, LandmarkSet, MatchesView, PairModelsView, PoseSet};
+use crate::workspace::views::{FeaturesView, MatchesView, PairModelsView};
 use crate::{FeatureId, FeatureSet, IntrinsicId, PoseId, Result, ViewId, ops};
 use openmvg_core::RunSeed;
 use openmvg_core::camera::Camera;
 use openmvg_features::model::{ExtractedFeatures, Keypoint};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 /// Mutable state for feature extraction, matching, verification, and reconstruction.
 ///
@@ -70,20 +70,22 @@ pub struct SfmWorkspace {
     camera_models: Vec<Camera>,
     intrinsic_priors: Vec<crate::model::IntrinsicPrior>,
     pair_graph: PairGraph,
-    pub(crate) features: SparseStore<ExtractedFeatures>,
-    pub(crate) keypoints: SparseStore<Vec<Keypoint>>,
-    pub(crate) feature_sets: SparseStore<FeatureSet>,
-    pub(crate) matches: SparseStore<PairMatches>,
-    pub(crate) geometric_models: SparseStore<GeometricModel>,
+    // The front-end data (features, matches, models and tracks) is shared, not copied, by the
+    // clones that the engines keep as snapshots and candidates, which read it and never change
+    // it. A write goes through `Arc::make_mut`, which copies a store only while a clone shares it.
+    pub(crate) features: Arc<SparseStore<ExtractedFeatures>>,
+    pub(crate) keypoints: Arc<SparseStore<Vec<Keypoint>>>,
+    pub(crate) feature_sets: Arc<SparseStore<FeatureSet>>,
+    pub(crate) matches: Arc<SparseStore<PairMatches>>,
+    pub(crate) geometric_models: Arc<SparseStore<GeometricModel>>,
     pub(crate) matching_data_released: bool,
     pub(crate) rotation_estimates: Option<RotationEstimates>,
     pub(crate) camera_centers: Option<CameraCenters>,
     pub(crate) poses: SparseStore<PoseRecord>,
-    pub(crate) tracks: TrackSet,
+    pub(crate) tracks: Arc<TrackSet>,
     pub(crate) landmarks: Landmarks,
     pub(crate) components: Vec<ReconstructionComponent>,
     pub(crate) registration_failures: Vec<RegistrationFailure>,
-    pub(crate) reports: WorkspaceReports,
 }
 
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
@@ -110,20 +112,19 @@ impl SfmWorkspace {
         Self {
             run_seed: root_seed,
             max_parallel_workers,
-            features: SparseStore::new(view_count),
-            keypoints: SparseStore::new(view_count),
-            feature_sets: SparseStore::new(view_count),
-            matches: SparseStore::new(pair_count),
-            geometric_models: SparseStore::new(pair_count),
+            features: Arc::new(SparseStore::new(view_count)),
+            keypoints: Arc::new(SparseStore::new(view_count)),
+            feature_sets: Arc::new(SparseStore::new(view_count)),
+            matches: Arc::new(SparseStore::new(pair_count)),
+            geometric_models: Arc::new(SparseStore::new(pair_count)),
             matching_data_released: false,
             rotation_estimates: None,
             camera_centers: None,
             poses: SparseStore::new(pose_count),
-            tracks: TrackSet::default(),
+            tracks: Arc::default(),
             landmarks: Landmarks::default(),
             components: Vec::new(),
             registration_failures: Vec::new(),
-            reports: WorkspaceReports::default(),
             views,
             intrinsic_priors: vec![crate::model::IntrinsicPrior::default(); camera_models.len()],
             camera_models,
@@ -266,16 +267,17 @@ impl SfmWorkspace {
 
     /// Store one view's extracted features and their keypoints.
     pub(crate) fn set_features(&mut self, index: usize, features: ExtractedFeatures) -> Result<()> {
-        self.keypoints.set(index, features.keypoints().to_vec())?;
-        self.features.set(index, features)?;
+        Arc::make_mut(&mut self.keypoints).set(index, features.keypoints().to_vec())?;
+        Arc::make_mut(&mut self.features).set(index, features)?;
         Ok(())
     }
 
     /// Drop every descriptor, keeping the keypoints that tracks and engines read.
+    ///
+    /// The store is replaced, not cleared in place, so a clone that shares it keeps its copy and
+    /// none is made.
     pub(crate) fn release_descriptors(&mut self) -> Result<()> {
-        for index in 0..self.features.slot_count() {
-            self.features.clear(index)?;
-        }
+        self.features = Arc::new(SparseStore::new(self.features.slot_count()));
         Ok(())
     }
 
@@ -394,11 +396,6 @@ impl SfmWorkspace {
         })
     }
 
-    /// Read-only pose table keyed by [`PoseId`].
-    pub fn poses(&self) -> PoseSet<'_> {
-        PoseSet::new(&self.poses)
-    }
-
     /// Multi-view feature tracks; empty until [`Self::build_tracks`] runs or the builder imports
     /// tracks.
     pub fn tracks(&self) -> &TrackSet {
@@ -410,11 +407,6 @@ impl SfmWorkspace {
         &self.landmarks
     }
 
-    /// Read-only, landmark-ID-keyed access to the landmarks.
-    pub fn landmarks_view(&self) -> LandmarkSet<'_> {
-        LandmarkSet::new(&self.landmarks)
-    }
-
     /// Connected, separately gauged parts of the current reconstruction.
     pub fn components(&self) -> &[ReconstructionComponent] {
         &self.components
@@ -423,11 +415,6 @@ impl SfmWorkspace {
     /// Registration attempts that did not produce a pose, in recording order.
     pub fn registration_failures(&self) -> &[RegistrationFailure] {
         &self.registration_failures
-    }
-
-    /// Stage and quality reports recorded in this workspace.
-    pub fn reports(&self) -> &WorkspaceReports {
-        &self.reports
     }
 
     pub(crate) fn record_registration_failure(&mut self, failure: RegistrationFailure) {
@@ -526,24 +513,6 @@ impl SfmWorkspace {
         Ok(self)
     }
 
-    /// Install the pairs returned by `proposer` as the pair graph; see
-    /// [`Self::propose_pairs_report`].
-    pub fn propose_pairs(&mut self, proposer: &dyn PairProposer) -> Result<&mut Self> {
-        let _ = ops::pairs::propose_pairs(self, proposer)?;
-        Ok(self)
-    }
-
-    /// Install the pairs returned by `proposer` as the pair graph and report the proposal.
-    ///
-    /// Requires features for every view and an empty pair graph with no pair-dependent or
-    /// reconstruction state; fails if the proposer returns no usable pair.
-    pub fn propose_pairs_report(
-        &mut self,
-        proposer: &dyn PairProposer,
-    ) -> Result<crate::ops::pairs::PairProposalReport> {
-        ops::pairs::propose_pairs(self, proposer)
-    }
-
     /// Match features for the selected pairs with `matcher` and store the putative matches.
     pub fn match_pairs(
         &mut self,
@@ -566,6 +535,7 @@ impl SfmWorkspace {
         Ok(self)
     }
 
+    #[cfg_attr(not(feature = "image-io"), allow(dead_code))]
     pub(crate) fn ensure_pair_graph_uninitialized(&self) -> Result<()> {
         let downstream_state_exists = !self.pair_graph.is_empty()
             || self.matches.populated_count() != 0
@@ -589,6 +559,7 @@ impl SfmWorkspace {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "image-io"), allow(dead_code))]
     pub(crate) fn install_pair_graph_before_matching(&mut self, graph: PairGraph) -> Result<()> {
         self.ensure_pair_graph_uninitialized()?;
         if graph.view_count() != self.views.len() {
@@ -603,8 +574,8 @@ impl SfmWorkspace {
         let matches = SparseStore::new(graph.len());
         let geometric_models = SparseStore::new(graph.len());
         self.pair_graph = graph;
-        self.matches = matches;
-        self.geometric_models = geometric_models;
+        self.matches = Arc::new(matches);
+        self.geometric_models = Arc::new(geometric_models);
         Ok(())
     }
 

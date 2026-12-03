@@ -186,8 +186,8 @@ fn map_solve_error_for(backend_name: &'static str, error: SolveError) -> BaBacke
 mod tests {
     use nalgebra::{Point2, Point3, Rotation3, Vector3};
     use openmvg_ba::{
-        BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, Gauge, IntrinsicVariables,
-        Observability, PoseVariables, SolveStatus,
+        BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleView, Gauge,
+        IntrinsicVariables, Observability, PoseVariables, SolveStatus,
     };
     use openmvg_core::{
         camera::{BrownConradyCamera, Camera, CameraModel, RadialDistortion, TangentialDistortion},
@@ -209,8 +209,9 @@ mod tests {
                 PoseVariables::FIXED,
             )],
             vec![BundleIntrinsic::try_new(data, IntrinsicVariables::FIXED).unwrap()],
+            vec![BundleView::new(0, 0)],
             vec![BundlePoint::try_new(Point3::new(0.0, 0.0, 4.0)).unwrap()],
-            vec![BundleObservation::try_new(0, 0, 0, Point2::new(32.0, 24.0)).unwrap()],
+            vec![BundleObservation::try_new(0, 0, Point2::new(32.0, 24.0)).unwrap()],
         )
         .build()
         .unwrap()
@@ -279,7 +280,6 @@ mod tests {
                         let camera_point = pose.project_to_camera(&point);
                         BundleObservation::try_new(
                             camera_index,
-                            0,
                             point_index,
                             camera.project(&camera_point.coords).unwrap(),
                         )
@@ -312,6 +312,9 @@ mod tests {
                 )
                 .unwrap(),
             ],
+            (0..truth_poses.len())
+                .map(|pose| BundleView::new(pose, 0))
+                .collect(),
             truth_points
                 .into_iter()
                 .map(|point| BundlePoint::try_new(point + Vector3::new(0.02, -0.01, 0.03)).unwrap())

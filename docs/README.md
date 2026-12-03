@@ -28,7 +28,7 @@ Build local rustdoc with `pixi run cargo doc --no-deps --features openmvg/full`.
 
 - [Architecture and feature boundaries](ARCHITECTURE.md)
 - [Reproducibility and random streams](REPRODUCIBILITY.md)
-- [OMVG format specification, 0.1-draft](format/OMVG_FORMAT_SPEC.md)
+- [OMVG format specification, 0.2](format/OMVG_FORMAT_SPEC.md)
 - [Independent format reference](format/reference/omvg.py) and
   [conformance vectors](format/testdata)
 

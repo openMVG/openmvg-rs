@@ -23,11 +23,10 @@ use std::collections::BTreeMap;
 /// Test a deterministic capped subset of fixed-rotation tracks with a sparse
 /// gauge-reduced Schur factorization.
 ///
-/// [`FixedRotationProbeStatus::FullRankCertified`] is a one-way admission
-/// certificate: adding the omitted positive-semidefinite track contributions
-/// cannot destroy full rank. [`FixedRotationProbeStatus::NotCertified`] is not
-/// evidence that the full problem is deficient and should trigger deferment or
-/// a more complete assessment.
+/// [`FixedRotationProbeStatus::FullRankCertified`] holds for the full problem: adding the omitted
+/// positive semidefinite track contributions cannot lower the rank.
+/// [`FixedRotationProbeStatus::NotCertified`] is not evidence that the full problem is rank
+/// deficient; defer the solve or run a complete assessment.
 pub fn probe_fixed_rotation_observability(
     problem: FixedRotationProblem<'_>,
     loss: Loss,
@@ -125,7 +124,7 @@ pub fn probe_fixed_rotation_observability(
         let mut blocks = Vec::with_capacity(track.len());
         for observation in track {
             // A point that one of its cameras cannot project has no usable block: it is weak.
-            let Ok(linearized) = linearize(
+            let Some(linearized) = linearize(
                 rotations[observation.camera],
                 centers[observation.camera],
                 points[point_index],
@@ -241,9 +240,8 @@ pub fn probe_fixed_rotation_observability(
             FixedRotationProbeStatus::NotCertified(FixedRotationProbeReason::ResourceLimit);
         return Ok(report);
     }
-    // This bounded probe needs only a positive-definiteness certificate. A supernodal
-    // factorization invokes Faer's large thread-local GEMM packing cache, which can dominate
-    // process RSS while providing no stronger certificate.
+    // A positive-definiteness certificate needs no supernodes, whose dense kernels fill faer's
+    // large thread-local packing cache.
     let Some(mut cholesky) = pattern.and_then(SparseCholesky::analyze_simplicial) else {
         report.status = FixedRotationProbeStatus::NotCertified(
             FixedRotationProbeReason::SparseFactorizationFailed,
@@ -534,12 +532,10 @@ pub(super) fn linearize(
     intrinsics: FixedRotationIntrinsics,
     observed: Vector2<f64>,
     loss: Loss,
-) -> Result<LinearizedObservation, FixedRotationError> {
+) -> Option<LinearizedObservation> {
     let camera_point = rotation * (point - center);
     if !camera_point.iter().all(|value| value.is_finite()) || camera_point.z <= 0.0 {
-        return Err(FixedRotationError::Numerical(
-            "fixed-rotation BA encountered a point behind a camera",
-        ));
+        return None;
     }
     let camera = PinholeCamera::try_new(
         intrinsics.focal_x,
@@ -554,14 +550,12 @@ pub(super) fn linearize(
             TangentialDistortion::P1P2(intrinsics.p1, intrinsics.p2),
         )
     })
-    .map_err(|_| FixedRotationError::Numerical("fixed-rotation BA intrinsics are invalid"))?;
-    let (pixel, projection_jacobian) = camera
-        .project_with_jacobian(&camera_point)
-        .map_err(|_| FixedRotationError::Numerical("fixed-rotation BA projection is not finite"))?;
+    .ok()?;
+    let (pixel, projection_jacobian) = camera.project_with_jacobian(&camera_point).ok()?;
     let residual = pixel.coords - observed;
     let point_jacobian = projection_jacobian * rotation.matrix();
     let sqrt_weight = loss.relative_sqrt_weight(residual.norm());
-    Ok(LinearizedObservation {
+    Some(LinearizedObservation {
         point_jacobian,
         weight: sqrt_weight * sqrt_weight,
     })

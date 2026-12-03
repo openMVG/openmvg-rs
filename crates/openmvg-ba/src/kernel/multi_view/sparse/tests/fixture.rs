@@ -4,15 +4,21 @@
 //! Deterministic sparse BA problem generator shared by the sparse solver tests.
 
 use super::super::*;
-use crate::kernel::{PinholeCamera, multi_view::PixelObservation};
+use crate::kernel::multi_view::PixelObservation;
 use crate::numerics::manifold;
+use openmvg_core::camera::Camera;
+
+/// The fixture camera's focal lengths and principal point.
+pub(crate) const FOCAL: [f64; 2] = [500.0, 505.0];
+pub(crate) const PRINCIPAL: [f64; 2] = [320.0, 240.0];
 
 pub(crate) struct Fixture {
     pub(crate) poses: Vec<RelativePose>,
     pub(crate) points: Vec<[f64; 3]>,
     pub(crate) observations: Vec<PixelObservation>,
     pub(crate) offsets: Vec<usize>,
-    pub(crate) cameras: Vec<PinholeCamera>,
+    /// One pinhole camera per pose, with [`FOCAL`] and [`PRINCIPAL`].
+    pub(crate) cameras: Vec<Camera>,
 }
 
 pub(crate) fn fixture(camera_count: usize, point_count: usize, track_length: usize) -> Fixture {
@@ -75,18 +81,19 @@ pub(crate) fn fixture(camera_count: usize, point_count: usize, track_length: usi
             ]
         })
         .collect();
-    let cameras = vec![PinholeCamera::new(500.0, 505.0, 320.0, 240.0); camera_count];
+    let camera = Camera::try_pinhole(FOCAL[0], FOCAL[1], PRINCIPAL[0], PRINCIPAL[1]).unwrap();
+    let cameras = vec![camera; camera_count];
     let track_length = track_length.clamp(2, camera_count);
     let mut observations = Vec::with_capacity(point_count * track_length);
     let mut offsets = Vec::with_capacity(point_count + 1);
     offsets.push(0);
     for (point_index, point) in truth_points.iter().enumerate() {
-        observations.push(PixelObservation::new(0, project(cameras[0], point)));
+        observations.push(PixelObservation::new(0, project(point)));
         for track_camera in 1..track_length {
             let camera = 1 + (point_index + track_camera - 1) % (camera_count - 1);
             observations.push(PixelObservation::new(
                 camera,
-                project(cameras[camera], &transform(&truth_poses[camera], point)),
+                project(&transform(&truth_poses[camera], point)),
             ));
         }
         offsets.push(observations.len());
@@ -109,10 +116,11 @@ fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
     })
 }
 
-fn project(camera: PinholeCamera, point: &[f64; 3]) -> [f64; 2] {
+/// The fixture camera's pixel of a camera-frame point.
+pub(crate) fn project(point: &[f64; 3]) -> [f64; 2] {
     [
-        camera.fx * point[0] / point[2] + camera.cx,
-        camera.fy * point[1] / point[2] + camera.cy,
+        FOCAL[0] * point[0] / point[2] + PRINCIPAL[0],
+        FOCAL[1] * point[1] / point[2] + PRINCIPAL[1],
     ]
 }
 

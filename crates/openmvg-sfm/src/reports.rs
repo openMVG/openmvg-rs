@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::IntrinsicId;
+use crate::{IntrinsicId, ViewId};
 
 pub use crate::workflow::run::{
     FinalRoute, GlobalEmptyReason, RUN_REPORT_SCHEMA_VERSION, RunReport, ViewOmissionReason,
@@ -15,9 +15,10 @@ pub use crate::pipelines::incremental::{RegistrationFailureReason, UnregisteredV
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct FrontendReport {
-    /// Views considered by the front end.
+    /// Views considered by the front end, including those of [`Self::skipped_images`].
     pub view_count: usize,
-    /// Views with a populated feature record.
+    /// Views with a populated feature record, including those of [`Self::skipped_images`],
+    /// whose record is empty.
     pub extracted_view_count: usize,
     /// Total detected keypoints across all images.
     #[serde(default)]
@@ -47,6 +48,20 @@ pub struct FrontendReport {
     /// Radial pre-calibration, when requested and some camera group has unknown distortion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radial_calibration: Option<RadialCalibrationReport>,
+    /// Images left without features because their pixels could not be decoded, in view order;
+    /// empty unless `Frontend::with_skip_undecodable_images` (feature `image-io`) is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_images: Vec<SkippedImage>,
+}
+
+/// An image whose pixels the front end could not decode, and which it left without features.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SkippedImage {
+    /// The image's view. It stays in the view graph, without features, so no engine registers it.
+    pub view: ViewId,
+    /// The decode error, which names the image file.
+    pub reason: String,
 }
 
 /// One camera group's radial-distortion estimate in one calibration round.

@@ -4,13 +4,15 @@
 //! Standard image front end that turns a dataset into a verified view graph.
 
 use super::{Dataset, ExtractionMethod, ViewGraph};
-use crate::{Result, SfmWorkspace};
+use crate::backends::{FeatureContext, FeatureExtractor, PairContext, PairMatcher};
+use crate::model::ImageMeta;
+use crate::reports::SkippedImage;
+use crate::two_view::PairMatches;
+use crate::{FeatureMatch, Keypoint, ViewPair};
+use crate::{Result, SfmError, SfmWorkspace};
 use openmvg_features::extraction::FeatureBudgetPolicy;
-
-/// Front-end JSON written before the field existed always extracted SIFT.
-fn legacy_extraction_method() -> ExtractionMethod {
-    ExtractionMethod::Sift
-}
+use openmvg_features::model::{DescriptorSet, ExtractedFeatures};
+use std::sync::Mutex;
 
 fn is_unlimited_budget(budget: &FeatureBudgetPolicy) -> bool {
     matches!(budget, FeatureBudgetPolicy::Unlimited)
@@ -19,8 +21,9 @@ fn is_unlimited_budget(budget: &FeatureBudgetPolicy) -> bool {
 /// Standard deterministic feature, matching, verification, and track-building policy.
 ///
 /// The front end matches every image pair and prepares a reusable [`ViewGraph`]; it does not
-/// choose an SfM engine or run bundle adjustment. Building fails when no pair passes geometric
-/// verification or the verified pairs yield no tracks.
+/// choose an SfM engine or run bundle adjustment. A graph is built even when no pair passes
+/// geometric verification or the verified pairs yield no tracks, so it can be saved and
+/// inspected; its report gives both counts, and the engines refuse such a graph.
 ///
 /// [`Frontend::default`] is the recommended profile. It detects ALP keypoints (Analytic
 /// Laplacian Polynomial, the default detector of `openmvg-features`) at
@@ -30,19 +33,20 @@ fn is_unlimited_budget(budget: &FeatureBudgetPolicy) -> bool {
 /// keeps the matches that pass Lowe's ratio test in both directions, and pre-calibrates radial
 /// distortion. The `with_*` knobs adjust it, and [`Frontend::with_extraction_method`] selects
 /// [`ExtractionMethod::Sift`] at the same density instead.
+///
+/// In its JSON form, a missing field takes its [`Frontend::default`] value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Frontend {
     pub(super) sift: crate::adapters::features::SiftFrontendConfig,
-    #[serde(default = "legacy_extraction_method")]
     pub(super) extraction_method: ExtractionMethod,
-    #[serde(default, skip_serializing_if = "is_unlimited_budget")]
+    #[serde(skip_serializing_if = "is_unlimited_budget")]
     pub(super) feature_budget: FeatureBudgetPolicy,
-    #[serde(default)]
     pub(super) matching_method: MatchingMethod,
-    #[serde(default)]
     pub(super) radial_calibration: bool,
-    #[serde(default)]
     pub(super) max_pairs_per_view: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skip_undecodable_images: bool,
 }
 
 /// How a [`Frontend`] finds descriptor correspondences between two images.
@@ -64,30 +68,19 @@ impl Default for Frontend {
     /// ALP keypoints at [`DetectorDensity::High`](crate::DetectorDensity::High), RootSIFT
     /// descriptors stored as bytes, and HNSW matching with Lowe's ratio 0.8 in both directions.
     fn default() -> Self {
-        Self::profile(
-            crate::adapters::features::SiftFrontendPreset::Quality,
-            crate::DetectorDensity::High,
-        )
-    }
-}
-
-impl Frontend {
-    const fn profile(
-        preset: crate::adapters::features::SiftFrontendPreset,
-        density: crate::DetectorDensity,
-    ) -> Self {
         Self {
-            sift: crate::adapters::features::SiftFrontendConfig::new(preset)
-                .with_density(density)
-                .with_max_dimension(1600),
+            sift: crate::adapters::features::SiftFrontendConfig::default(),
             extraction_method: ExtractionMethod::Alp,
             feature_budget: FeatureBudgetPolicy::Unlimited,
             matching_method: MatchingMethod::Hnsw,
             radial_calibration: true,
             max_pairs_per_view: None,
+            skip_undecodable_images: false,
         }
     }
+}
 
+impl Frontend {
     /// Feature extraction method; both emit the descriptors the profile's matching expects.
     #[must_use]
     pub const fn with_extraction_method(mut self, extraction_method: ExtractionMethod) -> Self {
@@ -198,6 +191,26 @@ impl Frontend {
         self.max_pairs_per_view
     }
 
+    /// Leave an image whose pixels cannot be decoded, such as a corrupt file, without features
+    /// instead of failing the build. The image keeps its view, so no engine registers it, and
+    /// [`FrontendReport::skipped_images`](crate::reports::FrontendReport::skipped_images) lists
+    /// it. Building still fails when fewer than two images decode, and on any other extraction
+    /// error, such as an image whose decoded size disagrees with the dataset.
+    ///
+    /// Off by default, so that every image of a curated dataset is accounted for. Turn it on for
+    /// a folder that may hold the leftovers of a failed copy or download.
+    #[must_use]
+    pub const fn with_skip_undecodable_images(mut self, skip: bool) -> Self {
+        self.skip_undecodable_images = skip;
+        self
+    }
+
+    /// Whether an image whose pixels cannot be decoded is left without features.
+    #[must_use]
+    pub const fn skips_undecodable_images(&self) -> bool {
+        self.skip_undecodable_images
+    }
+
     /// SIFT descriptor encoding, detector density and resolution settings.
     ///
     /// The shared budget is available separately through [`Self::feature_budget`].
@@ -236,6 +249,66 @@ impl Frontend {
         Ok((graph, report))
     }
 
+    /// Verify putative matches computed elsewhere, such as by another front end or read from a
+    /// dataset, and prepare an immutable [`ViewGraph`] without reading images; `progress` and the
+    /// returned report are those of [`Self::build_with_report`].
+    ///
+    /// `keypoints` holds the keypoints of every view of `dataset`, in view order and in
+    /// source-image pixels. `matches` holds the putative matches of each pair at most once, keyed
+    /// by its [`ViewPair`], whose first view is the lower one: the first feature of every match
+    /// belongs to that view, so reverse the matches of a pair computed in the other order. Only
+    /// these pairs are verified. Extraction and matching settings do not apply; verification,
+    /// radial calibration, [`Self::with_max_pairs_per_view`], and tracking run as in
+    /// [`Self::build`].
+    ///
+    /// # Errors
+    ///
+    /// - [`SfmError::InvalidInput`] if `keypoints` does not hold one list per view, a pair
+    ///   repeats, or a match names a missing keypoint.
+    /// - [`SfmError::InvalidId`] if a pair names a view outside the dataset.
+    /// - A feature-data error if a pair's matches are not sorted and unique.
+    pub fn verify(
+        &self,
+        dataset: &Dataset,
+        keypoints: Vec<Vec<Keypoint>>,
+        matches: Vec<(ViewPair, Vec<FeatureMatch>)>,
+        progress: &dyn crate::progress::SfmProgressSink,
+    ) -> Result<(ViewGraph, crate::reports::FrontendReport)> {
+        let mut workspace = dataset.workspace.clone();
+        if keypoints.len() != workspace.views().len() {
+            return Err(SfmError::InvalidInput(format!(
+                "{} keypoint lists for {} views",
+                keypoints.len(),
+                workspace.views().len()
+            )));
+        }
+        let pairs = crate::workspace::pair_graph::PairGraph::try_new(
+            workspace.views().len(),
+            matches.iter().map(|(pair, _)| *pair),
+        )?;
+        if pairs.len() != matches.len() {
+            return Err(SfmError::InvalidInput(
+                "a pair appears more than once in the matches".to_owned(),
+            ));
+        }
+        workspace.install_pair_graph_before_matching(pairs)?;
+        let extractor =
+            StoredKeypoints(keypoints.into_iter().map(|k| Mutex::new(Some(k))).collect());
+        let matcher = StoredMatches(Mutex::new(matches.into_iter().collect()));
+        let radial_calibration = self.radial_calibration && !dataset.calibrated_intrinsics;
+        let report = self.run_stages(
+            &mut workspace,
+            Some(&extractor),
+            Some(&matcher),
+            radial_calibration,
+            progress,
+        )?;
+        workspace.release_descriptors()?;
+        let graph = ViewGraph::try_from_workspace(workspace)?
+            .with_calibrated_intrinsics(dataset.calibrated_intrinsics);
+        Ok((graph, report))
+    }
+
     /// Run the front end on a workspace whose pair graph is already installed, completing only
     /// the images and pairs that still lack features, matches, or a verification verdict.
     ///
@@ -251,13 +324,19 @@ impl Frontend {
         matcher: Option<&dyn crate::backends::PairMatcher>,
         progress: &dyn crate::progress::SfmProgressSink,
     ) -> Result<crate::reports::FrontendReport> {
-        self.run_stages(
+        let report = self.run_stages(
             workspace,
             extractor,
             matcher,
             self.radial_calibration,
             progress,
-        )
+        )?;
+        super::engines::require_reconstructable(
+            report.verified_pair_count,
+            report.track_count,
+            workspace.pair_graph().len(),
+        )?;
+        Ok(report)
     }
 
     fn run_stages(
@@ -311,6 +390,12 @@ impl Frontend {
                     (&alp, Some(ExtractionMethod::Alp))
                 }
             };
+        // Only the built-in extractors, whose featureless images carry RootSIFT bytes, skip.
+        let skipping = (self.skip_undecodable_images && extraction_method.is_some())
+            .then(|| SkipUndecodable::new(extractor));
+        let extractor = skipping
+            .as_ref()
+            .map_or(extractor, |skipping| skipping as &dyn FeatureExtractor);
         let mut report = crate::ops::frontend::run_frontend(
             workspace,
             extractor,
@@ -321,25 +406,271 @@ impl Frontend {
             progress,
         )?;
         report.extraction_method = extraction_method;
+        if let Some(skipping) = skipping {
+            report.skipped_images = skipping.into_skipped()?;
+        }
         crate::progress::cancellation_point(progress)?;
-        if report.verified_pair_count == 0 {
-            return Err(crate::SfmError::InvalidInput(format!(
-                "none of the {} image pairs passed geometric verification",
-                workspace.pair_graph().len()
+        let decoded = report.view_count - report.skipped_images.len();
+        if !report.skipped_images.is_empty() && decoded < 2 {
+            return Err(SfmError::InvalidInput(format!(
+                "SfM requires at least two images; {decoded} could be decoded and {} could not",
+                report.skipped_images.len()
             )));
         }
-        if report.track_count == 0 {
-            return Err(crate::SfmError::InvalidInput(
-                "the verified image pairs produced no feature tracks".to_owned(),
-            ));
-        }
         Ok(report)
+    }
+}
+
+/// Extractor that hands each view its given keypoints, once, with placeholder descriptors that
+/// only [`StoredMatches`] sees. The keypoints move out instead of being copied.
+struct StoredKeypoints(Vec<Mutex<Option<Vec<Keypoint>>>>);
+
+impl FeatureExtractor for StoredKeypoints {
+    fn extract(&self, ctx: &FeatureContext, _meta: &ImageMeta) -> Result<ExtractedFeatures> {
+        let keypoints = self
+            .0
+            .get(ctx.view.index())
+            .ok_or_else(|| {
+                SfmError::InvalidInput(format!("no keypoints for view {}", ctx.view.index()))
+            })?
+            .lock()
+            .map_err(|_| SfmError::InvariantViolation("a feature worker panicked".to_owned()))?
+            .take()
+            .ok_or_else(|| {
+                SfmError::InvariantViolation(format!(
+                    "the keypoints of view {} were already extracted",
+                    ctx.view.index()
+                ))
+            })?;
+        let descriptors = DescriptorSet::try_u8(vec![0; keypoints.len()], 1)?;
+        Ok(ExtractedFeatures::try_new(keypoints, descriptors)?)
+    }
+
+    fn worker_memory_gib(&self) -> f64 {
+        0.0
+    }
+}
+
+/// Matcher that hands each pair its given putative matches, which move out instead of being
+/// copied.
+struct StoredMatches(Mutex<std::collections::BTreeMap<ViewPair, Vec<FeatureMatch>>>);
+
+impl PairMatcher for StoredMatches {
+    fn match_features(
+        &self,
+        ctx: &PairContext,
+        fi: &ExtractedFeatures,
+        fj: &ExtractedFeatures,
+    ) -> Result<PairMatches> {
+        let matches = self
+            .0
+            .lock()
+            .map_err(|_| SfmError::InvariantViolation("a matching worker panicked".to_owned()))?
+            .remove(&ctx.pair)
+            .unwrap_or_default();
+        if let Some(bad) = matches.iter().find(|m| {
+            m.first().index() >= fi.keypoints().len() || m.second().index() >= fj.keypoints().len()
+        }) {
+            return Err(SfmError::InvalidInput(format!(
+                "pair ({}, {}) matches feature {} to feature {}, but the views have {} and {} keypoints",
+                ctx.view_i.index(),
+                ctx.view_j.index(),
+                bad.first().index(),
+                bad.second().index(),
+                fi.keypoints().len(),
+                fj.keypoints().len()
+            )));
+        }
+        PairMatches::try_new(ctx.pair, matches)
+    }
+}
+
+/// Extractor that leaves an image without features when its pixels cannot be decoded, and
+/// records why.
+struct SkipUndecodable<'a> {
+    extractor: &'a dyn FeatureExtractor,
+    skipped: std::sync::Mutex<Vec<SkippedImage>>,
+}
+
+impl<'a> SkipUndecodable<'a> {
+    fn new(extractor: &'a dyn FeatureExtractor) -> Self {
+        Self {
+            extractor,
+            skipped: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The skipped images in view order, whatever order the workers recorded them in.
+    fn into_skipped(self) -> Result<Vec<SkippedImage>> {
+        let mut skipped = self
+            .skipped
+            .into_inner()
+            .map_err(|_| SfmError::InvariantViolation("a feature worker panicked".to_owned()))?;
+        skipped.sort_by_key(|image| image.view);
+        Ok(skipped)
+    }
+}
+
+impl FeatureExtractor for SkipUndecodable<'_> {
+    fn extract(&self, ctx: &FeatureContext, meta: &ImageMeta) -> Result<ExtractedFeatures> {
+        match self.extractor.extract(ctx, meta) {
+            Err(error @ (SfmError::Image(_) | SfmError::ImageRead { .. })) => {
+                self.skipped
+                    .lock()
+                    .map_err(|_| {
+                        SfmError::InvariantViolation("a feature worker panicked".to_owned())
+                    })?
+                    .push(SkippedImage {
+                        view: ctx.view,
+                        reason: error.to_string(),
+                    });
+                // What the built-in extractors return for an image without keypoints.
+                Ok(ExtractedFeatures::try_new(
+                    Vec::new(),
+                    DescriptorSet::try_u8(Vec::new(), 128)?,
+                )?)
+            }
+            result => result,
+        }
+    }
+
+    fn worker_memory_gib(&self) -> f64 {
+        self.extractor.worker_memory_gib()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::IncrementalSfmConfig;
+    use crate::{Camera, FeatureId, Incremental, ViewId};
+    use nalgebra::{Point3, Rotation3, Vector3};
+
+    const VIEWS: usize = 6;
+    const POINTS: usize = 300;
+
+    type PutativeMatches = Vec<(ViewPair, Vec<FeatureMatch>)>;
+
+    /// Cameras on an arc looking at a cloud of points: every view's projections as keypoints
+    /// (feature `i` sees point `i`), and for every pair the true matches plus a few wrong ones.
+    fn synthetic_correspondences() -> (Dataset, Vec<Vec<Keypoint>>, PutativeMatches) {
+        let (width, height, focal) = (640, 480, 500.0);
+        let mut state = 12_345_u64;
+        let mut uniform = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let points: Vec<Point3<f64>> = (0..POINTS)
+            .map(|_| Point3::new(4.0 * uniform(), 7.0 * uniform(), 2.0 * uniform()))
+            .collect();
+        let keypoints: Vec<Vec<Keypoint>> = (0..VIEWS)
+            .map(|view| {
+                let angle = (view as f64 - 2.5) * 0.12;
+                let rotation = Rotation3::from_axis_angle(&Vector3::y_axis(), -angle);
+                let center = Point3::new(10.0 * angle.sin(), 0.0, -10.0 * angle.cos());
+                points
+                    .iter()
+                    .map(|point| {
+                        let x = rotation * (point - center);
+                        Keypoint::try_new(
+                            (focal * x.x / x.z + 319.5) as f32,
+                            (focal * x.y / x.z + 239.5) as f32,
+                            1.0,
+                            0.0,
+                        )
+                        .unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let matches = (0..VIEWS)
+            .flat_map(|i| ((i + 1)..VIEWS).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                // Sorted by first feature, as `PairMatches` stores them.
+                let pair: Vec<FeatureMatch> = (0..POINTS)
+                    .map(|k| match k % 10 {
+                        // Every tenth match is wrong.
+                        0 => FeatureMatch::try_new(
+                            FeatureId::new(k),
+                            FeatureId::new((k + 37) % POINTS),
+                            None,
+                        ),
+                        _ => FeatureMatch::try_new(FeatureId::new(k), FeatureId::new(k), None),
+                    })
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap();
+                (ViewPair::new(ViewId::new(i), ViewId::new(j)), pair)
+            })
+            .collect();
+        let dataset = Dataset::builder()
+            .image_meta(
+                (0..VIEWS)
+                    .map(|view| ImageMeta::external_id(format!("view-{view}"), width, height)),
+            )
+            .camera_models([Camera::try_pinhole(focal, focal, 319.5, 239.5).unwrap()])
+            .calibrated_intrinsics(true)
+            .build()
+            .unwrap();
+        (dataset, keypoints, matches)
+    }
+
+    #[test]
+    fn verify_flags_wrong_matches_and_feeds_an_engine() {
+        let (dataset, keypoints, matches) = synthetic_correspondences();
+        let (graph, report) = Frontend::default()
+            .verify(&dataset, keypoints, matches, &())
+            .unwrap();
+        assert!(graph.has_calibrated_intrinsics());
+        assert_eq!(report.verified_pair_count, VIEWS * (VIEWS - 1) / 2);
+        // A wrong match can fall on its epipolar line by chance, which two views cannot detect.
+        let (mut wrong, mut wrong_kept) = (0, 0);
+        for pair in graph.pairs() {
+            let (_, inliers) = pair.verified().unwrap();
+            for (matched, &inlier) in pair.matches().iter().zip(inliers) {
+                if matched.first() == matched.second() {
+                    assert!(inlier, "{matched:?}");
+                } else {
+                    wrong += 1;
+                    wrong_kept += usize::from(inlier);
+                }
+            }
+        }
+        assert!(
+            wrong_kept * 10 < wrong,
+            "{wrong_kept} of {wrong} wrong matches kept"
+        );
+        let output = Incremental::new(IncrementalSfmConfig::default())
+            .run_prepared(&graph)
+            .unwrap();
+        assert_eq!(output.reconstruction().registered_view_count(), VIEWS);
+    }
+
+    #[test]
+    fn verify_rejects_inputs_that_do_not_fit_the_dataset() {
+        let (dataset, keypoints, matches) = synthetic_correspondences();
+        let frontend = Frontend::default();
+        let short = keypoints[1..].to_vec();
+        assert!(matches!(
+            frontend.verify(&dataset, short, matches.clone(), &()),
+            Err(SfmError::InvalidInput(message)) if message.contains("keypoint lists")
+        ));
+        let mut repeated = matches.clone();
+        repeated.push(matches[0].clone());
+        assert!(matches!(
+            frontend.verify(&dataset, keypoints.clone(), repeated, &()),
+            Err(SfmError::InvalidInput(message)) if message.contains("more than once")
+        ));
+        let mut out_of_range = matches;
+        out_of_range[0]
+            .1
+            .push(FeatureMatch::try_new(FeatureId::new(POINTS), FeatureId::new(0), None).unwrap());
+        assert!(matches!(
+            frontend.verify(&dataset, keypoints, out_of_range, &()),
+            Err(SfmError::InvalidInput(message)) if message.contains("keypoints")
+        ));
+    }
 
     #[test]
     fn compact_frontend_is_rejected_and_quality_keeps_its_wire_shape() {
@@ -390,14 +721,45 @@ mod tests {
         assert_eq!(sift.extraction_method(), ExtractionMethod::Sift);
     }
 
+    /// A front-end file that omits a field gets the field's `Frontend::default` value: ALP
+    /// extraction and radial pre-calibration, not SIFT and none.
     #[test]
-    fn legacy_serde_without_method_keeps_sift_and_unlimited() {
-        let legacy = serde_json::json!({
-            "sift": {"preset": "quality", "max_dimension": 1600},
-        });
-        let restored: Frontend = serde_json::from_value(legacy).unwrap();
-        assert_eq!(restored.extraction_method(), ExtractionMethod::Sift);
-        assert_eq!(restored.feature_budget(), FeatureBudgetPolicy::Unlimited);
-        assert_eq!(restored.density(), crate::DetectorDensity::Normal);
+    fn missing_fields_take_the_default_profile() {
+        let mut wire = serde_json::to_value(Frontend::default()).unwrap();
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("extraction_method");
+        fields.remove("radial_calibration");
+        fields.remove("matching_method");
+        assert_eq!(
+            serde_json::from_value::<Frontend>(wire).unwrap(),
+            Frontend::default()
+        );
+
+        // A partial `sift` block takes the rest of the default profile's block too.
+        for sift in [
+            serde_json::json!({ "preset": "quality" }),
+            serde_json::json!({}),
+        ] {
+            let partial = serde_json::json!({ "sift": sift });
+            assert_eq!(
+                serde_json::from_value::<Frontend>(partial).unwrap(),
+                Frontend::default(),
+                "{sift}"
+            );
+        }
+        let native = serde_json::json!({ "sift": { "max_dimension": null } });
+        assert_eq!(
+            serde_json::from_value::<Frontend>(native)
+                .unwrap()
+                .sift
+                .max_dimension(),
+            None
+        );
+
+        let partial = serde_json::json!({ "matching_method": "brute_force" });
+        assert_eq!(
+            serde_json::from_value::<Frontend>(partial).unwrap(),
+            Frontend::default().with_matching_method(MatchingMethod::BruteForce)
+        );
     }
 }

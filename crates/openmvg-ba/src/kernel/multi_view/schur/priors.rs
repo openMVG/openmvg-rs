@@ -16,7 +16,6 @@ pub(in crate::kernel::multi_view) fn accumulate_point_prior(
     local: &mut PointLinearization,
     point: &[f64; 3],
     prior: &PointPrior,
-    scene_scale: f64,
     prior_sqrt_scale: f64,
 ) {
     let residual = std::array::from_fn(|index| point[index] - prior.mean[index]);
@@ -24,7 +23,7 @@ pub(in crate::kernel::multi_view) fn accumulate_point_prior(
         .map(|value| value * prior_sqrt_scale);
     let weighted_jacobian: [[f64; 3]; 3] = prior
         .sqrt_information
-        .map(|row| row.map(|value| value * scene_scale * prior_sqrt_scale));
+        .map(|row| row.map(|value| value * prior_sqrt_scale));
     local.cost += 0.5 * dot3(&weighted_residual, &weighted_residual);
     for row in 0..3 {
         local.gradient[row] += (0..3)
@@ -123,7 +122,7 @@ pub(super) fn accumulate_camera_priors_impl<const TRANSLATION_ONLY: bool, H: Hes
         let jacobian = if TRANSLATION_ONLY {
             pose_prior_translation_jacobian(camera, gauge, dimension)
         } else {
-            pose_prior_jacobian(&residual, camera, gauge, dimension)
+            pose_prior_jacobian(&residual, gauge, dimension)
         };
         let weighted_residual = multiply_matrix_vector(&prior.sqrt_information, &residual)
             .map(|value| value * prior_sqrt_scale);
@@ -233,7 +232,6 @@ pub(super) fn pose_prior_residual(pose: &RelativePose, mean: &RelativePose) -> [
 
 pub(super) fn pose_prior_jacobian(
     residual: &[f64; 6],
-    camera: usize,
     gauge: GaugeState,
     dimension: usize,
 ) -> [[f64; 6]; 6] {
@@ -243,24 +241,14 @@ pub(super) fn pose_prior_jacobian(
     for row in 0..3 {
         jacobian[row][..3].copy_from_slice(&rotation_jacobian[row]);
     }
-    if dimension == 5 && gauge.fixed_component.is_none() {
+    if dimension == 5 {
         for coordinate in 0..3 {
             jacobian[3 + coordinate][3] = gauge.baseline * gauge.basis[0][coordinate];
             jacobian[3 + coordinate][4] = gauge.baseline * gauge.basis[1][coordinate];
         }
-    } else if dimension == 5 && gauge.fixed_camera == Some(camera) {
-        if let Some(fixed) = gauge.fixed_component {
-            let mut local = 3;
-            for coordinate in 0..3 {
-                if coordinate != fixed {
-                    jacobian[3 + coordinate][local] = gauge.scene_scale;
-                    local += 1;
-                }
-            }
-        }
     } else {
         for coordinate in 0..3 {
-            jacobian[3 + coordinate][3 + coordinate] = gauge.scene_scale;
+            jacobian[3 + coordinate][3 + coordinate] = 1.0;
         }
     }
     jacobian
@@ -276,29 +264,20 @@ fn pose_prior_translation_jacobian(
         return jacobian;
     }
     if dimension == 2 && gauge.fixed_camera == Some(camera) {
-        if let Some(fixed) = gauge.fixed_component {
-            let mut local = 0;
-            for coordinate in 0..3 {
-                if coordinate != fixed {
-                    jacobian[3 + coordinate][local] = gauge.scene_scale;
-                    local += 1;
-                }
-            }
-        } else {
-            for coordinate in 0..3 {
-                jacobian[3 + coordinate][0] = gauge.baseline * gauge.basis[0][coordinate];
-                jacobian[3 + coordinate][1] = gauge.baseline * gauge.basis[1][coordinate];
-            }
+        for coordinate in 0..3 {
+            jacobian[3 + coordinate][0] = gauge.baseline * gauge.basis[0][coordinate];
+            jacobian[3 + coordinate][1] = gauge.baseline * gauge.basis[1][coordinate];
         }
     } else {
         debug_assert_eq!(dimension, 3);
         for coordinate in 0..3 {
-            jacobian[3 + coordinate][coordinate] = gauge.scene_scale;
+            jacobian[3 + coordinate][coordinate] = 1.0;
         }
     }
     jacobian
 }
 
+#[cfg(feature = "faer")]
 pub(in crate::kernel::multi_view) fn prior_cost(
     model: ObservationModel<'_>,
     poses: &[RelativePose],

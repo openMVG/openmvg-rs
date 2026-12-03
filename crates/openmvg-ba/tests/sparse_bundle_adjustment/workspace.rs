@@ -4,12 +4,13 @@
 //! Workspace selection, memory budgets, and topology checks.
 
 use super::*;
+use openmvg_ba::kernel::multi_view::sparse::SparseTopology;
 
 #[cfg(feature = "parallel")]
 #[test]
 fn direct_solve_is_bitwise_stable_across_ambient_pool_widths() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -24,10 +25,8 @@ fn direct_solve_is_bitwise_stable_across_ambient_pool_widths() {
         pool.install(|| {
             let mut poses = initial_poses.clone();
             let mut points = initial_points.clone();
-            let mut workspace = SparseBundleAdjustmentWorkspace::try_new_with_options(
-                poses.len(),
-                measurements,
-                gauge,
+            let mut workspace = SparseWorkspace::try_new(
+                SparseTopology::calibrated(poses.len(), measurements, gauge),
                 SparseWorkspaceOptions::direct(),
             )
             .expect("fixture topology is valid");
@@ -54,7 +53,7 @@ fn direct_solve_is_bitwise_stable_across_ambient_pool_widths() {
 #[test]
 fn borrowed_problem_and_unified_sparse_options_preserve_workspace_policy() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -63,14 +62,17 @@ fn borrowed_problem_and_unified_sparse_options_preserve_workspace_policy() {
         measurements,
         ScaleGauge::FixedBaseline { camera: 1 },
     );
-    let workspace = problem
-        .try_sparse_workspace(
+    let workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(
             fixture.truth_poses.len(),
-            SparseWorkspaceOptions::direct_with_point_back_substitution(
-                SparsePointBackSubstitution::Recompute,
-            ),
-        )
-        .expect("fixture topology is valid");
+            problem.measurements(),
+            problem.gauge(),
+        ),
+        SparseWorkspaceOptions::direct_with_point_back_substitution(
+            SparsePointBackSubstitution::Recompute,
+        ),
+    )
+    .expect("fixture topology is valid");
 
     assert_eq!(problem.point_count(), fixture.truth_points.len());
     assert_eq!(problem.observation_count(), fixture.observations.len());
@@ -89,16 +91,14 @@ fn borrowed_problem_and_unified_sparse_options_preserve_workspace_policy() {
 #[test]
 fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
     let fixture = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.observations,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
     };
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
-    let direct = SparseBundleAdjustmentWorkspace::try_new_with_options(
-        fixture.truth_poses.len(),
-        measurements,
-        gauge,
+    let direct = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.truth_poses.len(), measurements, gauge),
         SparseWorkspaceOptions::auto(),
     )
     .expect("the default automatic budget supports the exact fixture");
@@ -121,10 +121,8 @@ fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
         direct.solver_specific_working_set_bytes()
     );
 
-    let mut recomputed = SparseBundleAdjustmentWorkspace::try_new_with_options(
-        fixture.truth_poses.len(),
-        measurements,
-        gauge,
+    let mut recomputed = SparseWorkspace::try_new(
+        SparseTopology::calibrated(fixture.truth_poses.len(), measurements, gauge),
         SparseWorkspaceOptions::auto_with_memory_budget(SparseWorkspaceMemoryBudget::Bytes(1)),
     )
     .expect("the soft budget selects the lowest-memory calibrated backend");
@@ -134,7 +132,7 @@ fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
     );
     assert_eq!(
         recomputed.execution_decision().reason(),
-        SparseExecutionReason::CachedRetainedExceedsBudget
+        SparseExecutionReason::LowestMemoryBackend
     );
     assert_eq!(
         recomputed.initial_damping(),
@@ -160,11 +158,9 @@ fn automatic_workspace_selection_is_visible_and_budget_monotonic() {
     );
 
     assert!(matches!(
-        SparseBundleAdjustmentWorkspace::try_new_with_options(
-            fixture.truth_poses.len(),
-            measurements,
-            gauge,
-            SparseWorkspaceOptions::auto_with_memory_budget(SparseWorkspaceMemoryBudget::Bytes(0),),
+        SparseWorkspace::try_new(
+            SparseTopology::calibrated(fixture.truth_poses.len(), measurements, gauge),
+            SparseWorkspaceOptions::auto_with_memory_budget(SparseWorkspaceMemoryBudget::Bytes(0),)
         ),
         Err(SparseBundleAdjustmentError::WorkspaceMemoryBudgetMustBePositive)
     ));
@@ -179,20 +175,19 @@ fn sparse_workspace_rejects_a_changed_visibility_graph() {
         offsets,
         cameras,
     } = fixture();
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
     };
-    let mut workspace = SparseBundleAdjustmentWorkspace::try_new(
-        4,
-        measurements,
-        ScaleGauge::FixedBaseline { camera: 1 },
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::calibrated(4, measurements, ScaleGauge::FixedBaseline { camera: 1 }),
+        SparseWorkspaceOptions::default(),
     )
     .expect("fixture topology is valid");
     let mut changed = observations.clone();
     changed[0].camera = 1;
-    let changed_measurements = MultiViewMeasurements::Pixel {
+    let changed_measurements = MultiViewMeasurements::FixedPerspective {
         observations: &changed,
         point_offsets: &offsets,
         cameras: &cameras,

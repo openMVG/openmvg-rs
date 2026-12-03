@@ -296,6 +296,10 @@ impl<'a> Runner<'a> {
     }
 
     /// Reconstruct a reusable prepared graph.
+    ///
+    /// Fails with [`SfmError::InvalidInput`](crate::SfmError::InvalidInput) when no pair of the
+    /// graph passed geometric verification or the verified pairs yield no tracks, which
+    /// `Frontend::build` reports without failing.
     pub fn run_prepared(self, graph: &ViewGraph) -> Result<SfmOutput> {
         self.run_prepared_owned(graph.clone())
     }
@@ -303,6 +307,11 @@ impl<'a> Runner<'a> {
     /// [`Self::run_prepared`], consuming the graph so reconstruction releases its matching data
     /// instead of working on a copy.
     pub fn run_prepared_owned(mut self, graph: ViewGraph) -> Result<SfmOutput> {
+        require_reconstructable(
+            graph.verified_pair_count(),
+            graph.tracks().len(),
+            graph.pair_count(),
+        )?;
         self.config = graph_config(self.config, &graph);
         let engine = self.config.engine();
         let calibrated_intrinsics = graph.has_calibrated_intrinsics();
@@ -310,6 +319,26 @@ impl<'a> Runner<'a> {
         let reconstruction = Reconstruction::new(workspace, engine, calibrated_intrinsics);
         Ok(SfmOutput::new(reconstruction, report))
     }
+}
+
+/// Refuse a graph of `pair_count` pairs that an engine cannot start from: one where no pair
+/// passed geometric verification, or the verified pairs yield no tracks.
+pub(super) fn require_reconstructable(
+    verified_pair_count: usize,
+    track_count: usize,
+    pair_count: usize,
+) -> Result<()> {
+    if verified_pair_count == 0 {
+        return Err(crate::SfmError::InvalidInput(format!(
+            "none of the {pair_count} image pairs passed geometric verification"
+        )));
+    }
+    if track_count == 0 {
+        return Err(crate::SfmError::InvalidInput(
+            "the verified image pairs produced no feature tracks".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Keep the camera models of a graph with calibrated intrinsics fixed.

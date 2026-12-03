@@ -13,7 +13,9 @@
 //! this initializer currently requires one pose per view and rejects aliases before any work.
 //!
 //! Every public entry point is transactional: on any failure the workspace is rolled back to
-//! its state at entry so a failed initial pair never leaves partial poses behind.
+//! its state at entry so a failed initial pair never leaves partial poses behind. When the best
+//! pair fails, the next candidates of the ranking are tried, each with a view no failed attempt
+//! used.
 
 use nalgebra::{Point2, Point3, Rotation3, Vector3};
 use openmvg_ba::RobustLoss;
@@ -37,13 +39,19 @@ use crate::ops::reconstruction::{
 use crate::ops::rollback::GeometryRollback;
 use crate::{ComponentId, Result, SfmError, SfmWorkspace, ViewId};
 
-use super::initial_pair::{InitialPairHypothesis, select_initial_pair_for_incremental};
+use super::initial_pair::{
+    InitialPairHypothesis, RejectedInitialPair, initial_pair_candidates_for_incremental,
+};
 
 /// Outcome of placing the initial pair and triangulating its initial structure.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalInitializationReport {
-    /// The initial pair that was initialized.
+    /// The initial pair that seeded the run.
     pub seed: InitialPairHypothesis,
+    /// Higher-ranked initial pairs that failed to seed the run, in ranking order. Empty when the
+    /// best-ranked pair seeded it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_seeds: Vec<RejectedInitialPair>,
     /// Views posed by the initialization.
     pub initialized_views: Vec<crate::ViewId>,
     /// Landmarks triangulated from the initial-pair views.
@@ -99,8 +107,37 @@ fn initialize_incremental_seed_inner(
         });
     }
 
-    let seed = select_initial_pair_for_incremental(workspace, config)?;
-    bootstrap_pair_seed(workspace, config, triangulator, seed, ba_backend)
+    // The candidates are tried in ranking order, which is total, so the seed is deterministic.
+    // A candidate is tried only if one of its views was in no failed attempt: every attempt
+    // brings a new view, so a run makes at most `views - 1` attempts, a scene where every pair
+    // fails costs a number of attempts linear in its size, and one bad view is not retried with
+    // each of its partners. If every attempt fails, the best pair's error is returned.
+    let mut tried_views = std::collections::BTreeSet::new();
+    let mut rejected_seeds = Vec::new();
+    let mut first_error = None;
+    for seed in initial_pair_candidates_for_incremental(workspace, config)? {
+        if seed.views.iter().all(|view| tried_views.contains(view)) {
+            continue;
+        }
+        tried_views.extend(seed.views.iter().copied());
+        let views = seed.views.clone();
+        let attempt = GeometryRollback::capture(workspace);
+        match bootstrap_pair_seed(workspace, config, triangulator, seed, ba_backend) {
+            Ok(mut report) => {
+                report.rejected_seeds = rejected_seeds;
+                return Ok(report);
+            }
+            Err(error) => {
+                attempt.rollback(workspace);
+                rejected_seeds.push(RejectedInitialPair {
+                    views,
+                    reason: error.to_string(),
+                });
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(SfmError::NoInitialPairCandidate))
 }
 
 /// Two-view bootstrap: place `view_a` at the origin (identity), place `view_b` from the
@@ -207,6 +244,7 @@ fn bootstrap_pair_seed(
         triangulation_rejections: tri.rejections,
         seed_bundle_adjustment,
         seed,
+        rejected_seeds: Vec::new(),
     })
 }
 
@@ -505,7 +543,10 @@ fn initialize_incremental_seed_from_oracle_inner(
         });
     }
 
-    let seed = select_initial_pair_for_incremental(workspace, config)?;
+    let seed = initial_pair_candidates_for_incremental(workspace, config)?
+        .into_iter()
+        .next()
+        .ok_or(SfmError::NoInitialPairCandidate)?;
     let component = ComponentId::new(0);
     for view in &seed.views {
         let pose = reconstruction
@@ -561,6 +602,7 @@ fn initialize_incremental_seed_from_oracle_inner(
         triangulation_rejections: TriangulationRejectionSummary::default(),
         seed_bundle_adjustment: None,
         seed,
+        rejected_seeds: Vec::new(),
     })
 }
 

@@ -226,6 +226,7 @@ impl BrownConradyCamera {
     }
 
     /// Returns whether this camera has any distortion (radial or tangential).
+    #[inline]
     pub fn has_distortion(&self) -> bool {
         !matches!(self.radial, RadialDistortion::None)
             || !matches!(self.tangential, TangentialDistortion::None)
@@ -240,9 +241,6 @@ impl BrownConradyCamera {
     fn validate_forward_domain(&self, x: f64, y: f64) -> Result<(), ProjectionError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(ProjectionError::NonFinite);
-        }
-        if !self.has_distortion() {
-            return Ok(());
         }
         if self.radial.k3() == 0.0 && self.tangential.p1() == 0.0 && self.tangential.p2() == 0.0 {
             let radius_squared = x.mul_add(x, y * y);
@@ -306,8 +304,61 @@ impl CameraModel for BrownConradyCamera {
     /// Projects a 3D point to 2D pixel coordinates, applying the lens distortion.
     ///
     /// The point is divided by its depth, distorted in normalized image coordinates, then
-    /// scaled by the focal lengths and shifted by the principal point.
+    /// scaled by the focal lengths and shifted by the principal point. A camera with
+    /// [`RadialDistortion::None`] and [`TangentialDistortion::None`] is its pinhole camera and
+    /// projects like it; zero coefficients, such as `RadialDistortion::K1(0.0)`, take the
+    /// distortion path, which rounds differently.
+    #[inline]
     fn project(&self, point: &Vector3<f64>) -> Result<Point2<f64>, ProjectionError> {
+        if self.has_distortion() {
+            self.project_distorted(point)
+        } else {
+            self.pinhole.project(point)
+        }
+    }
+
+    #[inline]
+    fn project_with_jacobian(
+        &self,
+        point: &Vector3<f64>,
+    ) -> Result<(Point2<f64>, Matrix2x3<f64>), ProjectionError> {
+        if self.has_distortion() {
+            self.project_distorted_with_jacobian(point)
+        } else {
+            self.pinhole.project_with_jacobian(point)
+        }
+    }
+
+    /// Unprojects a 2D pixel coordinate to a 3D ray direction with distortion removal.
+    ///
+    /// The distortion is removed iteratively, and the ray is returned at unit depth:
+    /// `(x, y, 1)` in normalized image coordinates.
+    #[inline]
+    fn unproject(&self, pixel: &Point2<f64>) -> Result<Vector3<f64>, ProjectionError> {
+        if self.has_distortion() {
+            self.unproject_distorted(pixel)
+        } else {
+            self.pinhole.unproject(pixel)
+        }
+    }
+
+    /// Returns the principal point of the camera.
+    fn principal_point(&self) -> Point2<f64> {
+        self.pinhole.principal_point()
+    }
+
+    /// Returns the intrinsic matrix K (from the underlying pinhole camera).
+    fn intrinsic_matrix(&self) -> Option<Matrix3<f64>> {
+        self.pinhole.intrinsic_matrix()
+    }
+}
+
+// The distorted paths stay out of line, so that the model dispatch above inlines where a camera
+// without distortion projects with its pinhole camera.
+impl BrownConradyCamera {
+    /// [`CameraModel::project`] of a camera with distortion.
+    #[inline(never)]
+    fn project_distorted(&self, point: &Vector3<f64>) -> Result<Point2<f64>, ProjectionError> {
         // Validate input: check for non-finite coordinates
         if !point.iter().all(|v| v.is_finite()) {
             return Err(ProjectionError::NonFinite);
@@ -325,17 +376,18 @@ impl CameraModel for BrownConradyCamera {
         // Step 2: Apply distortion
         let (x_dist, y_dist) = self.apply_distortion(x_norm, y_norm);
 
-        // Step 3: Convert to pixel coordinates using the underlying pinhole camera
-        let distorted_point = Vector3::new(x_dist, y_dist, 1.0);
-
-        self.pinhole.project(&distorted_point)
+        // Step 3: Convert to pixel coordinates with the underlying pinhole camera's focal lengths
+        // and principal point
+        self.pinhole.fused_pixel(x_dist, y_dist)
     }
 
-    fn project_with_jacobian(
+    /// [`CameraModel::project_with_jacobian`] of a camera with distortion.
+    #[inline(never)]
+    fn project_distorted_with_jacobian(
         &self,
         point: &Vector3<f64>,
     ) -> Result<(Point2<f64>, Matrix2x3<f64>), ProjectionError> {
-        let pixel = self.project(point)?;
+        let pixel = self.project_distorted(point)?;
         let inverse_depth = point.z.recip();
         let x = point.x * inverse_depth;
         let y = point.y * inverse_depth;
@@ -358,11 +410,9 @@ impl CameraModel for BrownConradyCamera {
         }
     }
 
-    /// Unprojects a 2D pixel coordinate to a 3D ray direction with distortion removal.
-    ///
-    /// The distortion is removed iteratively, and the ray is returned at unit depth:
-    /// `(x, y, 1)` in normalized image coordinates.
-    fn unproject(&self, pixel: &Point2<f64>) -> Result<Vector3<f64>, ProjectionError> {
+    /// [`CameraModel::unproject`] of a camera with distortion.
+    #[inline(never)]
+    fn unproject_distorted(&self, pixel: &Point2<f64>) -> Result<Vector3<f64>, ProjectionError> {
         // Validate input
         if !pixel.coords.iter().all(|v| v.is_finite()) {
             return Err(ProjectionError::NonFinite);
@@ -381,16 +431,6 @@ impl CameraModel for BrownConradyCamera {
         // Step 3: Create 3D ray direction
         Ok(Vector3::new(x_norm, y_norm, 1.0))
     }
-
-    /// Returns the principal point of the camera.
-    fn principal_point(&self) -> Point2<f64> {
-        self.pinhole.principal_point()
-    }
-
-    /// Returns the intrinsic matrix K (from the underlying pinhole camera).
-    fn intrinsic_matrix(&self) -> Option<Matrix3<f64>> {
-        self.pinhole.intrinsic_matrix()
-    }
 }
 
 #[cfg(test)]
@@ -399,6 +439,24 @@ mod tests {
 
     fn pinhole() -> PinholeCamera {
         PinholeCamera::try_with_focal(600.0, 320.0, 240.0).expect("valid pinhole")
+    }
+
+    #[test]
+    fn a_derivative_that_overflows_is_not_finite_even_where_the_pixel_is() {
+        let camera = BrownConradyCamera::try_with_focal(
+            1e300,
+            320.0,
+            240.0,
+            RadialDistortion::K1(0.1),
+            TangentialDistortion::None,
+        )
+        .unwrap();
+        let point = Vector3::new(0.0, 0.0, 1e-10);
+        assert_eq!(camera.project(&point), Ok(Point2::new(320.0, 240.0)));
+        assert_eq!(
+            camera.project_with_jacobian(&point),
+            Err(ProjectionError::NonFinite)
+        );
     }
 
     #[test]
@@ -421,6 +479,58 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_camera_without_distortion_is_its_pinhole_camera() {
+        let pinhole = PinholeCamera::try_new(600.0, 580.0, 320.0, 240.0).unwrap();
+        let camera = BrownConradyCamera::try_new(
+            pinhole.clone(),
+            RadialDistortion::None,
+            TangentialDistortion::None,
+        )
+        .unwrap();
+        for point in [
+            Vector3::new(0.4, -0.2, 3.0),
+            Vector3::new(-7.0, 5.0, 0.5),
+            Vector3::new(f64::MAX, 0.5 * f64::MAX, f64::MAX),
+            Vector3::new(0.1, 0.2, -1.0),
+            Vector3::new(f64::NAN, 0.0, 1.0),
+        ] {
+            assert_eq!(
+                bit_projection(&camera, &point),
+                bit_projection(&pinhole, &point)
+            );
+        }
+        for pixel in [Point2::new(17.0, -23.0), Point2::new(f64::INFINITY, 0.0)] {
+            assert_eq!(
+                camera.unproject(&pixel).map(|ray| bits(ray.as_slice())),
+                pinhole.unproject(&pixel).map(|ray| bits(ray.as_slice()))
+            );
+        }
+    }
+
+    /// The bits of `values`, so that the sign of a zero counts too.
+    fn bits(values: &[f64]) -> Vec<u64> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    /// The bits of `camera`'s projection of `point`, and of its projection with the derivative,
+    /// pixel then derivative.
+    fn bit_projection(
+        camera: &dyn CameraModel,
+        point: &Vector3<f64>,
+    ) -> [Result<Vec<u64>, ProjectionError>; 2] {
+        [
+            camera
+                .project(point)
+                .map(|pixel| bits(pixel.coords.as_slice())),
+            camera
+                .project_with_jacobian(point)
+                .map(|(pixel, jacobian)| {
+                    [bits(pixel.coords.as_slice()), bits(jacobian.as_slice())].concat()
+                }),
+        ]
     }
 
     #[test]

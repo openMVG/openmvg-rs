@@ -13,7 +13,7 @@ use openmvg_core::PixelThreshold;
 
 use super::{
     FINISH_RETRIANGULATION_MIN_OBSERVATIONS, GlobalBaIterationLimits, GlobalFinishTransaction,
-    pose_trust::{graph_candidate_is_acceptable, graph_consistency_stats},
+    pose_trust::{PairParallax, graph_candidate_is_acceptable, graph_consistency_stats},
     recoverable_refinement_round_error,
     report::{
         GlobalRetriangulationRoundReport, GlobalSelfCalibrationRejection,
@@ -34,10 +34,11 @@ pub(crate) fn run_self_calibration(
     robust_triangulator: &dyn Triangulator,
     max_reproj: f64,
     iteration_limits: GlobalBaIterationLimits,
+    pair_parallax: &PairParallax,
     branch: SfmEventBranch,
     events: &mut EventEmitter<'_>,
 ) -> Result<GlobalSelfCalibrationStatus> {
-    let graph_before = graph_consistency_stats(workspace);
+    let graph_before = graph_consistency_stats(workspace, pair_parallax);
     let state = GlobalFinishTransaction::capture(workspace);
     let config = BundleAdjustConfig::default()
         .with_scope(OptimizationScope::SelfCalibration)
@@ -67,6 +68,7 @@ pub(crate) fn run_self_calibration(
             GlobalRetriangulationRoundReport {
                 retriangulation,
                 bundle_adjustment: refit,
+                removed_views: Vec::new(),
                 removed_landmark_count: refit_cleanup.rejected_landmarks,
                 removed_observation_count: refit_cleanup.removed_observations,
             },
@@ -99,7 +101,8 @@ pub(crate) fn run_self_calibration(
         SfmEventTransition::Tentative,
         workspace,
     );
-    let graph_after = graph_consistency_stats(workspace);
+    // The refined intrinsics change every pair's parallax.
+    let graph_after = graph_consistency_stats(workspace, &PairParallax::measure(workspace));
     if !graph_candidate_is_acceptable(&graph_before, &graph_after) {
         let rejection = GlobalSelfCalibrationRejection::GraphDegraded {
             translation_graph_p90_before_deg: graph_before.translation_p90_deg,

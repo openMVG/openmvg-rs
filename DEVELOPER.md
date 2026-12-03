@@ -15,7 +15,8 @@ curl -fsSL https://pixi.sh/install.sh | bash
 |---------|-------------|
 | `pixi run build` | Build the supported crates |
 | `pixi run cargo check --all-targets` | Check supported crate libraries, tests and examples |
-| `pixi run test` | Run the supported crates' default tests |
+| `pixi run test` | Run the supported crates' tests as CI does, integration-test features included |
+| `pixi run test-basic` | Run the supported crates' tests with default features only |
 | `pixi run cargo clippy --all-targets --all-features -- -D warnings` | Lint the supported crates and their opt-in configurations |
 | `pixi run fmt` | Format code with rustfmt |
 | `pixi run doc` | Generate documentation |
@@ -58,10 +59,17 @@ pixi run cargo test -- --test-threads=1
 
 ### Ignored tests
 
-`#[ignore]` is reserved for checks that need external data; the ignore reason names
-what the test needs. Public numerical regressions use self-contained fixtures. Every other test runs in the normal suite: one-off performance
-probes and development studies are deleted once they have served their purpose
-rather than kept as ignored tests.
+`#[ignore]` marks three kinds of test, and the ignore reason says which:
+
+- a check that needs external data: the reason names what it needs;
+- the release-mode digest run of `openmvg-ba` (see
+  [Maintaining bundle adjustment](#maintaining-bundle-adjustment));
+- the pin of a known defect, which asserts the correct behavior and fails today: the reason
+  states the defect and when to un-ignore the test.
+
+Public numerical regressions use self-contained fixtures. Every other test runs in the normal
+suite: one-off performance probes and development studies are deleted once they have served
+their purpose rather than kept as ignored tests.
 
 ## Quick start
 
@@ -120,8 +128,20 @@ pixi run --locked cargo test --locked -p openmvg-ba \
 ```
 
 They exercise camera models, variable masks, controls, gauges, shared poses and intrinsics, and
-transactional failure; the kernel regressions compare the dense, direct sparse and iterative
-paths on the same fixtures. They do not certify memory or accuracy on external datasets.
+transactional failure; the kernel regressions compare the direct sparse and iterative paths on
+the same fixtures, and a full-Jacobian dense Levenberg-Marquardt oracle in the crate's unit tests
+(`dense_oracle`) checks the first step of each against an assembly that shares only the
+objective. They do not certify memory or accuracy on external datasets.
+
+A change meant to leave every result bit-identical must leave the native adjuster's digests
+unchanged. This run, about two minutes, prints one digest per configuration, linear solver and
+thread count, and checks that 1, 2 and 7 threads agree; diff its output before and after the
+change:
+
+```sh
+pixi run --locked cargo test --locked --release -p openmvg-ba --features parallel \
+  --test digests -- --ignored --nocapture --exact digests_are_thread_identical
+```
 
 - Nielsen gain-ratio Levenberg-Marquardt is the only nonlinear controller. A new public
   controller must first beat it on the seeded and BAL acceptance gates without an objective or

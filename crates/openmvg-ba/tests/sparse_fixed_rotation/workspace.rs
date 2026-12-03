@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn translation_only_auto_selection_and_memory_receipts_are_consistent() {
     let fixture = chain_fixture(300, 2);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -69,15 +69,18 @@ fn translation_only_auto_selection_and_memory_receipts_are_consistent() {
         cached.camera_pose_variables(),
         CameraPoseVariables::TranslationOnly
     );
-    assert_eq!(cached.camera_dimension(), 3 * (fixture.poses.len() - 2) + 2);
-    assert!(cached.reduced_nonzero_count() >= cached.camera_dimension());
+    assert_eq!(
+        cached.reduced_dimension(),
+        3 * (fixture.poses.len() - 2) + 2
+    );
+    assert!(cached.reduced_nonzero_count() >= cached.reduced_dimension());
 }
 
 #[test]
 fn translation_only_sparse_workspace_scales_to_two_thousand_cameras() {
     const CAMERA_COUNT: usize = 2_000;
     let fixture = chain_fixture(CAMERA_COUNT, 2);
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &fixture.pixels,
         point_offsets: &fixture.offsets,
         cameras: &fixture.cameras,
@@ -89,12 +92,12 @@ fn translation_only_sparse_workspace_scales_to_two_thousand_cameras() {
         gauge,
         SparseWorkspaceOptions::auto(),
     );
-    // The dense fixed-rotation path materializes about eight (3N)^2 f64 matrices.
+    // A dense translation-only solve would hold about eight (3N)² f64 matrices.
     let dense_bytes = (3 * CAMERA_COUNT as u128).pow(2) * 8 * 8;
     let sparse_bytes = workspace.solver_specific_working_set_bytes();
 
-    assert_eq!(workspace.camera_dimension(), 3 * (CAMERA_COUNT - 2) + 2);
-    assert!(workspace.reduced_nonzero_count() >= workspace.camera_dimension());
+    assert_eq!(workspace.reduced_dimension(), 3 * (CAMERA_COUNT - 2) + 2);
+    assert!(workspace.reduced_nonzero_count() >= workspace.reduced_dimension());
     assert!((sparse_bytes as u128).saturating_mul(10) < dense_bytes);
     assert_eq!(
         workspace.execution_decision().selected_workspace_bytes(),

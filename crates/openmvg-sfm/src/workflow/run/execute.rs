@@ -446,7 +446,7 @@ fn run_global_branch(
         result,
     };
     let report = RunReport::try_new(&completed, global_report_config(config), outcome)?;
-    // Candidate failures are recorded rather than raised, so a canceled candidate surfaces here.
+    // A cancellation requested after the cascade's last check surfaces here.
     cancellation_point(progress)?;
     Ok((completed, report))
 }

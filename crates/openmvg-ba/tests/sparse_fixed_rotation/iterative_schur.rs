@@ -265,7 +265,6 @@ fn translation_only_pcg_uses_guarded_direct_fallback() {
     .expect("translation-only PCG falls back to direct LLT");
 
     assert!(report.direct_fallback_steps > 0);
-    assert!(report.linear_guard_fallback_steps > 0);
     assert_eq!(
         report.camera_solve_quality,
         SparseCameraSolveQuality::IterativeSchurWithDirectFallback

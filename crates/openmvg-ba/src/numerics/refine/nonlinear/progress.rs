@@ -15,21 +15,27 @@ pub enum StepRejection {
     Linearization,
     /// The damped linear system had no usable solution.
     StepSolve,
-    /// The trial state could not be formed or scored: its back-substitution, retraction or
-    /// cost was not finite.
+    /// The trial state could not be formed or scored: a point vetoed the step because the
+    /// camera step collapses a camera onto it or leaves it unprojectable, or its
+    /// back-substitution, retraction or cost was not finite.
     Candidate,
     /// The trial state was valid but failed the gain-ratio test.
     InsufficientReduction,
 }
 
 /// Rejected trial steps, counted by [`StepRejection`] reason.
+///
+/// Read the counts by field; a later release can add a reason, so build a value with
+/// [`Default`] and [`Self::record`] rather than a struct literal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StepRejections {
     /// Steps rejected because the normal equations could not be assembled.
     pub linearization: usize,
     /// Steps rejected because the damped linear system had no usable solution.
     pub step_solve: usize,
-    /// Steps rejected because the trial state could not be formed or scored.
+    /// Steps rejected because the trial state could not be formed or scored, a point veto
+    /// included.
     pub candidate: usize,
     /// Steps rejected by the gain-ratio test.
     pub insufficient_reduction: usize,

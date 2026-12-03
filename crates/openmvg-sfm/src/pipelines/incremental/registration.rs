@@ -598,7 +598,15 @@ impl PoseRegistrar for GenRansacP3pRegistrar {
         ctx: &PoseRegistrationContext,
         observations: &[PoseRegistrationObservation],
     ) -> Result<Option<PoseRegistrationEstimate>> {
-        if observations.len() < 3 {
+        // A pixel outside the lens model's domain (past the fold of a strong radial distortion)
+        // has no bearing; it is dropped and counts as an outlier, as in Global positioning.
+        let (kept, corrs): (Vec<_>, Vec<_>) = observations
+            .iter()
+            .filter_map(|obs| {
+                bearing_pose_correspondence(obs.point, obs.xy, &ctx.camera).map(|corr| (*obs, corr))
+            })
+            .unzip();
+        if kept.len() < 3 {
             return Ok(None);
         }
         let gate = match ctx.camera {
@@ -609,10 +617,6 @@ impl PoseRegistrar for GenRansacP3pRegistrar {
             Ok(threshold) => threshold,
             Err(_) => return Ok(None),
         };
-        let corrs = observations
-            .iter()
-            .map(|obs| bearing_pose_correspondence(obs.point, obs.xy, &ctx.camera))
-            .collect::<Result<Vec<_>>>()?;
         let refinement = match &ctx.camera {
             Camera::Pinhole(_) | Camera::BrownConrady(_) => PoseRefinement::Perspective,
             Camera::Fisheye(_) | Camera::Spherical(_) => PoseRefinement::Bearing,
@@ -631,7 +635,7 @@ impl PoseRegistrar for GenRansacP3pRegistrar {
         };
         Ok(finalize_p3p_pose(
             result,
-            observations,
+            &kept,
             "genransac-fused-p3p-resection",
         ))
     }
@@ -889,18 +893,15 @@ pub(crate) fn translation_edge_consistency_deg(
     Some(errs[errs.len() / 2])
 }
 
+/// The bearing-to-point correspondence of one observation, or `None` when the pixel has no
+/// bearing under `camera`.
 fn bearing_pose_correspondence(
     point: Point3<f64>,
     xy: Point2<f64>,
     camera: &openmvg_core::camera::Camera,
-) -> Result<BearingToPoint> {
-    let bearing = camera.bearing(&xy).map_err(|error| {
-        SfmError::InvalidInput(format!(
-            "pose registration could not compute a bearing: {error}"
-        ))
-    })?;
-    BearingToPoint::try_new(point, bearing)
-        .map_err(|error| SfmError::InvalidInput(error.to_string()))
+) -> Option<BearingToPoint> {
+    let bearing = camera.bearing(&xy).ok()?;
+    BearingToPoint::try_new(point, bearing).ok()
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -1108,6 +1109,71 @@ mod tests {
         assert!(center_error < 1.0e-2, "center error: {center_error}");
         assert!(estimate.inliers >= points.len() - 1);
         assert_eq!(estimate.method, "genransac-fused-p3p-resection");
+    }
+
+    #[test]
+    fn p3p_registration_drops_a_point_without_a_bearing() {
+        use openmvg_core::{RadialDistortion, TangentialDistortion};
+        // Barrel distortion folds back past a normalized radius of about 0.70 (351 px), so the
+        // image corner, 400 px from the centre, has no bearing.
+        let camera = Camera::try_brown_conrady(
+            500.0,
+            500.0,
+            320.0,
+            240.0,
+            RadialDistortion::K1(-0.3),
+            TangentialDistortion::None,
+        )
+        .unwrap();
+        let corner = Point2::new(0.0, 0.0);
+        assert!(camera.bearing(&corner).is_err());
+        let expected = openmvg_core::model::WorldToCameraPose::from_rotation_center(
+            Rotation3::from_euler_angles(0.08, -0.13, 0.05),
+            Point3::new(0.31, -0.18, 0.24),
+        )
+        .unwrap();
+        let points = (0..24)
+            .map(|index| {
+                let u = index as f64;
+                Point3::new(
+                    1.2 * (0.71 * u + 0.2).sin(),
+                    1.0 * (1.17 * u - 0.3).cos(),
+                    4.0 + 0.12 * u + 0.5 * (0.43 * u).sin().abs(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut observations = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| PoseRegistrationObservation {
+                landmark: crate::LandmarkId::new(index),
+                point: *point,
+                xy: camera
+                    .project(&expected.project_to_camera(point).coords)
+                    .unwrap(),
+            })
+            .collect::<Vec<_>>();
+        observations.push(PoseRegistrationObservation {
+            landmark: crate::LandmarkId::new(points.len()),
+            point: Point3::new(0.0, 0.0, 5.0),
+            xy: corner,
+        });
+
+        let estimate = GenRansacP3pRegistrar::default()
+            .estimate_pose(
+                &PoseRegistrationContext {
+                    view: ViewId::new(0),
+                    camera,
+                    focal_estimable: false,
+                    seed: 41.into(),
+                },
+                &observations,
+            )
+            .expect("a point without a bearing must not fail the registration")
+            .expect("the other points determine the pose");
+
+        assert_eq!(estimate.inliers, points.len());
+        assert!((estimate.pose.center() - expected.center()).norm() < 1e-6);
     }
 
     #[test]

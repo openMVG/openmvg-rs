@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Reference reader, writer, and checker for the OMVG format, version 0.1-draft.
+"""Reference reader, writer, and checker for the OMVG format, version 0.2.
+
+The reader also reads every earlier version, 0.1-draft, and returns it upgraded to 0.2 (§3.1);
+the writer writes only 0.2.
 
 The normative text is ``docs/format/OMVG_FORMAT_SPEC.md``; section numbers in this module refer
 to it. Where this module and the specification disagree, the specification wins.
@@ -34,6 +37,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -45,12 +49,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-VERSION = "0.1-draft"
+VERSION = "0.2"
+# Every version the reader reads, the current one first (§3.1).
+READ_VERSIONS = (VERSION, "0.1-draft")
 LENGTH_UNITS = ("unknown", "meter")
 ALLOWED_CODECS = ("SNAPPY", "UNCOMPRESSED")
 ROTATION_TOLERANCE = 1e-8
 DIRECTION_TOLERANCE = 1e-8
 ROW_GROUP_SIZE = 131_072
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
 _NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
 _TABLE_NAME = re.compile(r"[a-z0-9_]+\Z")
@@ -185,7 +192,7 @@ SCHEMA: dict[str, TableSpec] = {
             Column("k4", DOUBLE, True),
             Column("p1", DOUBLE, True),
             Column("p2", DOUBLE, True),
-            Column("calibrated", BOOLEAN, True),
+            Column("intrinsics_source", STRING, True),
         ),
     ),
     "views": TableSpec(
@@ -271,9 +278,46 @@ SCHEMA: dict[str, TableSpec] = {
 # A table §5 does not define: every column is an extra column, and there is no key.
 _EXTENSION_TABLE = TableSpec((), ())
 
+# The 0.1-draft `cameras` table: the nullable BOOLEAN `calibrated` instead of
+# `intrinsics_source` (§3.1).
+_CAMERAS_0_1_DRAFT = TableSpec(
+    SCHEMA["cameras"].key,
+    (*SCHEMA["cameras"].columns[:-1], Column("calibrated", BOOLEAN, True)),
+)
+
 
 def _spec(name: str) -> TableSpec:
     return SCHEMA.get(name, _EXTENSION_TABLE)
+
+
+def _stored_spec(name: str, version: str) -> TableSpec:
+    """The schema a stored table follows in a dataset of ``version``."""
+    if version == "0.1-draft" and name == "cameras":
+        return _CAMERAS_0_1_DRAFT
+    return _spec(name)
+
+
+def _upgrade(name: str, table: pa.Table, version: str) -> pa.Table:
+    """A stored table of ``version``, checked and hashed as stored, in the shape of this version
+    (§3.1). In 0.1-draft, ``cameras.calibrated`` becomes ``intrinsics_source``: true gives
+    ``calibration``, false ``metadata``, and null null; a SPHERICAL camera always gets null. It
+    replaces an extra column named ``intrinsics_source``, after hashing it as stored."""
+    if version != "0.1-draft" or name != "cameras":
+        return table
+    rows = table.select(["model", "calibrated"]).to_pylist()
+    sources = [
+        None
+        if row["calibrated"] is None or row["model"] == "SPHERICAL"
+        else "calibration"
+        if row["calibrated"]
+        else "metadata"
+        for row in rows
+    ]
+    if "intrinsics_source" in table.column_names:
+        table = table.drop_columns(["intrinsics_source"])
+    index = table.column_names.index("calibrated")
+    field = pa.field("intrinsics_source", arrow_type(STRING), nullable=True)
+    return table.set_column(index, field, pa.array(sources, arrow_type(STRING)))
 
 
 PROFILES: dict[str, tuple[str, ...]] = {
@@ -283,6 +327,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
 }
 
 CAMERA_MODELS = ("PINHOLE", "BROWN_CONRADY", "FISHEYE", "SPHERICAL")
+INTRINSICS_SOURCES = ("calibration", "metadata", "guess")
 PAIR_MODELS = ("essential", "fundamental", "homography", "rotation")
 
 # Columns that get min/max statistics (§8).
@@ -321,7 +366,9 @@ class Dataset:
     """A dataset read by ``read``: the manifest and every table it lists.
 
     Each §5 table holds every §5 column of its schema (absent nullable columns as all-null
-    columns) followed by its extra columns; any other table holds its columns as stored.
+    columns) followed by its extra columns; any other table holds its columns as stored. The
+    tables of an earlier version are upgraded to this version (§3.1), while the manifest stays
+    as stored, so ``manifest["omvg"]`` names the version the files follow.
     """
 
     manifest: dict
@@ -563,8 +610,10 @@ def _is_column_leaf(leaf, column: str) -> bool:
     )
 
 
-def _ltype_of_parquet(column: str, leaves: Sequence) -> LType | None:
-    """The logical type of a Parquet column from its leaf schema, or None if not allowed."""
+def _ltype_of_parquet(column: str, leaves: Sequence, lists: set[str]) -> LType | None:
+    """The logical type of a Parquet column from its leaf schema, or None if not allowed. A
+    list leaf forms a column only inside a group annotated ``LIST`` (``lists``): pyarrow reads
+    a ``MAP`` group of one field as a list too."""
     if len(leaves) != 1 or not _is_column_leaf(leaves[0], column):
         return None
     c = leaves[0]
@@ -595,7 +644,7 @@ def _ltype_of_parquet(column: str, leaves: Sequence) -> LType | None:
     if kind is None:
         return None
     if c.max_repetition_level == 1:
-        return list_of(kind) if kind.kind in _SCALARS else None
+        return list_of(kind) if kind.kind in _SCALARS and column in lists else None
     return kind
 
 
@@ -946,13 +995,19 @@ _CAMERA_COLUMNS = ("fx", "fy", "cx", "cy", "k1", "k2", "k3", "k4", "p1", "p2")
 
 
 def _camera_rules(table: pa.Table) -> list[Violation]:
-    """§6: the columns each model uses, the prefix rule, and the spherical image size."""
+    """§6: the columns each model uses, the prefix rule, the spherical image size, and the
+    intrinsics source."""
     out: list[Violation] = []
-    rows = table.select(["id", "model", "width", "height", *_CAMERA_COLUMNS]).to_pylist()
-    columns_bad, prefix_bad, model_bad, size_bad = [], [], [], []
+    rows = table.select(
+        ["id", "model", "width", "height", *_CAMERA_COLUMNS, "intrinsics_source"]
+    ).to_pylist()
+    columns_bad, prefix_bad, model_bad, size_bad, source_bad = [], [], [], [], []
     for row in rows:
         model = row["model"]
         present = {c for c in _CAMERA_COLUMNS if row[c] is not None}
+        source = row["intrinsics_source"]
+        if source is not None and (source not in INTRINSICS_SOURCES or model == "SPHERICAL"):
+            source_bad.append(row["id"])
         if model not in CAMERA_MODELS:
             model_bad.append(row["id"])
             continue
@@ -983,6 +1038,11 @@ def _camera_rules(table: pa.Table) -> list[Violation]:
         ("camera.columns", columns_bad, "parameter columns do not match the model"),
         ("camera.prefix", prefix_bad, "coefficients break the prefix rule"),
         ("camera.spherical_size", size_bad, "SPHERICAL needs an even width and height = width / 2"),
+        (
+            "camera.intrinsics_source",
+            source_bad,
+            f"intrinsics_source must be one of {INTRINSICS_SOURCES} or null, and null for SPHERICAL",
+        ),
     ):
         if ids:
             out.append(Violation(rule, "cameras", f"{what}: camera id(s) {ids[:5]}"))
@@ -1287,8 +1347,8 @@ def _check_manifest(m) -> list[Violation]:
             bad("manifest.member", f"missing required member {member!r}")
     if out:
         return out
-    if m["omvg"] != VERSION:
-        bad("manifest.version", f"omvg must be {VERSION!r}, found {m['omvg']!r}")
+    if m["omvg"] not in READ_VERSIONS:
+        bad("manifest.version", f"omvg must be one of {READ_VERSIONS}, found {m['omvg']!r}")
     profiles = m["profiles"]
     if not _sorted_names(profiles, _NAME) or not profiles:
         bad("manifest.profiles", "profiles must be a non-empty sorted array of distinct names")
@@ -1318,14 +1378,14 @@ def _check_manifest(m) -> list[Violation]:
         and isinstance(entry, dict)
         and isinstance(entry.get("rows"), int)
         and not isinstance(entry.get("rows"), bool)
-        and entry["rows"] >= 0
+        and 0 <= entry["rows"] < 2**64
         and isinstance(entry.get("hash"), str)
         and _HASH.match(entry["hash"])
         for name, entry in tables.items()
     ):
         bad(
             "manifest.tables",
-            "tables must map table names to {rows: integer >= 0, hash: sha256:<hex>}",
+            "tables must map table names to {rows: integer from 0 to 2^64 - 1, hash: sha256:<hex>}",
         )
     if not isinstance(m["content_hash"], str) or not _HASH.match(m["content_hash"]):
         bad(
@@ -1360,18 +1420,323 @@ def _manifest_content_hash(m: dict) -> bytes:
 
 
 # --------------------------------------------------------------------------------------------
+# Parquet structure (§8)
+# --------------------------------------------------------------------------------------------
+
+_MAX_DEPTH = 64
+_DICTIONARY_PAGE = 2
+_HEADER_READ = 256
+
+
+class Compact:
+    """A cursor over Thrift compact bytes that bounds every count by the bytes left and the
+    nesting depth by 64, raising ``ValueError`` on bytes that break either bound."""
+
+    def __init__(self, data: bytes, what: str = "the footer"):
+        self.data, self.at, self.what = data, 0, what
+
+    def byte(self) -> int:
+        if self.at >= len(self.data):
+            raise ValueError(f"{self.what} ends inside a value")
+        self.at += 1
+        return self.data[self.at - 1]
+
+    def varint(self) -> int:
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = self.byte()
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+        raise ValueError(f"{self.what} holds a varint longer than 10 bytes")
+
+    def zigzag(self) -> int:
+        u = self.varint()
+        return (u >> 1) ^ -(u & 1)
+
+    def bound(self, count: int) -> None:
+        if count > len(self.data) - self.at:
+            raise ValueError(
+                f"{self.what} claims {count} elements in {len(self.data) - self.at} bytes"
+            )
+
+    def skip_bytes(self, n: int) -> None:
+        if n > len(self.data) - self.at:
+            raise ValueError(f"{self.what} ends inside a value")
+        self.at += n
+
+    def binary(self) -> bytes:
+        length = self.varint()
+        start = self.at
+        self.skip_bytes(length)
+        return self.data[start : self.at]
+
+    def header(self, last: int) -> tuple[int, int]:
+        """The id and type of the next field after field ``last``; type 0 ends the struct."""
+        byte = self.byte()
+        if byte == 0:
+            return last, 0
+        if byte & 0x0F == 0:
+            raise ValueError(f"{self.what} holds the unknown Thrift type 0")
+        if byte >> 4:
+            return last + (byte >> 4), byte & 0x0F
+        return self.zigzag(), byte & 0x0F
+
+    def skip(self, kind: int, depth: int = 0, in_field: bool = True) -> None:
+        """Skip one value of type ``kind``; a boolean field carries its value in its header."""
+        if depth > _MAX_DEPTH:
+            raise ValueError(f"{self.what} nests deeper than {_MAX_DEPTH} levels")
+        if kind in (1, 2):
+            if not in_field:
+                self.skip_bytes(1)
+        elif kind == 3:
+            self.skip_bytes(1)
+        elif kind in (4, 5, 6):
+            self.varint()
+        elif kind == 7:
+            self.skip_bytes(8)
+        elif kind == 8:
+            self.skip_bytes(self.varint())
+        elif kind in (9, 10):
+            header = self.byte()
+            count = self.varint() if header >> 4 == 15 else header >> 4
+            self.bound(count)
+            for _ in range(count):
+                self.skip(header & 0x0F, depth + 1, in_field=False)
+        elif kind == 11:
+            count = self.varint()
+            if count:
+                types = self.byte()
+                self.bound(2 * count)
+                for _ in range(count):
+                    self.skip(types >> 4, depth + 1, in_field=False)
+                    self.skip(types & 0x0F, depth + 1, in_field=False)
+        elif kind == 12:
+            self.fields(depth + 1, lambda cursor, field, kind: False)
+        elif kind == 13:
+            self.skip_bytes(16)
+        else:
+            raise ValueError(f"{self.what} holds the unknown Thrift type {kind}")
+
+    def fields(self, depth: int, visit) -> None:
+        """Walk the fields of a struct; ``visit(cursor, id, type)`` returns whether it read the
+        value, and the walker skips the values it did not."""
+        if depth > _MAX_DEPTH:
+            raise ValueError(f"{self.what} nests deeper than {_MAX_DEPTH} levels")
+        field, kind = self.header(0)
+        while kind:
+            if not visit(self, field, kind):
+                self.skip(kind, depth)
+            field, kind = self.header(field)
+
+    def find(self, wanted: int) -> None:
+        """Move to the value of top-level field ``wanted``."""
+        field, kind = self.header(0)
+        while field != wanted:
+            if not kind:
+                raise ValueError(f"{self.what} has no field {wanted}")
+            self.skip(kind)
+            field, kind = self.header(field)
+
+
+def _read_footer(path: Path) -> bytes:
+    """The footer bytes of a Parquet file, after the length and magic checks (§8)."""
+    size = path.stat().st_size
+    if size < 12:
+        raise ValueError(f"{size} bytes are too few for a Parquet file")
+    with open(path, "rb") as f:
+        f.seek(size - 8)
+        tail = f.read(8)
+        if tail[4:] != b"PAR1":
+            raise ValueError("the file does not end with the Parquet magic PAR1")
+        length = struct.unpack("<I", tail[:4])[0]
+        if length > size - 12:
+            raise ValueError(f"the footer claims {length} bytes of a {size}-byte file")
+        f.seek(size - 8 - length)
+        return f.read(length)
+
+
+def _schema_element(cursor: Compact, count: int) -> dict:
+    """Read one ``SchemaElement`` of a schema of ``count`` elements."""
+    element = {"name": "", "children": 0, "converted": None, "logical": None}
+
+    def logical(cursor: Compact, field: int, kind: int) -> bool:
+        if element["logical"] is None:
+            element["logical"] = field  # the LogicalType union names its type by field id
+        return False
+
+    def member(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) == (4, 8):
+            element["name"] = cursor.binary().decode("utf-8", "replace")
+        elif (field, kind) == (5, 5):
+            children = cursor.zigzag()
+            if not 0 <= children <= count:
+                raise ValueError(f"a schema element claims {children} children of {count} elements")
+            element["children"] = children
+        elif (field, kind) == (6, 5):
+            element["converted"] = cursor.zigzag()
+        elif (field, kind) == (10, 12):
+            cursor.fields(3, logical)
+        else:
+            return False
+        return True
+
+    cursor.fields(2, member)
+    return element
+
+
+def _list_columns(footer: bytes) -> set[str]:
+    """Walk a footer with every count bounded (§8), and return the names of the top-level
+    groups annotated ``LIST``: by the logical type ``LIST`` or, without a logical type, the
+    converted type ``LIST``."""
+    elements: list[dict] = []
+
+    def schema(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) != (2, 9):
+            return False
+        header = cursor.byte()
+        count = cursor.varint() if header >> 4 == 15 else header >> 4
+        cursor.bound(count)
+        for _ in range(count):
+            if header & 0x0F == 12:
+                elements.append(_schema_element(cursor, count))
+            else:
+                cursor.skip(header & 0x0F, 1, in_field=False)
+        return True
+
+    Compact(footer).fields(0, schema)
+    lists: set[str] = set()
+    at = 1
+    for _ in range(elements[0]["children"] if elements else 0):
+        if at >= len(elements):
+            break
+        top = elements[at]
+        logical, converted = top["logical"], top["converted"]
+        if top["children"] and (logical == 3 or (logical is None and converted == 3)):
+            lists.add(top["name"])
+        pending = 1  # elements left in the subtree of ``top``
+        while pending and at < len(elements):
+            pending += elements[at]["children"] - 1
+            at += 1
+    return lists
+
+
+@dataclass
+class _PageHeader:
+    length: int = 0
+    kind: int = -1
+    uncompressed: int = -1
+    compressed: int = -1
+    dictionary_values: int | None = None
+
+
+def _page_header(data: bytes) -> _PageHeader:
+    """Parse the page header at the start of ``data``."""
+    header = _PageHeader()
+
+    def dictionary(cursor: Compact, field: int, kind: int) -> bool:
+        if (field, kind) != (1, 5):
+            return False
+        header.dictionary_values = cursor.zigzag()
+        return True
+
+    def visit(cursor: Compact, field: int, kind: int) -> bool:
+        if kind == 5 and field in (1, 2, 3):
+            value = cursor.zigzag()
+            if field == 1:
+                header.kind = value
+            elif field == 2:
+                header.uncompressed = value
+            else:
+                header.compressed = value
+            return True
+        if (field, kind) == (7, 12):
+            cursor.fields(1, dictionary)
+            return True
+        return False
+
+    cursor = Compact(data, "a page header")
+    cursor.fields(0, visit)
+    header.length = cursor.at
+    return header
+
+
+def _value_bits(column) -> int:
+    """The fewest bits one plain-encoded value of a Parquet leaf takes."""
+    physical = column.physical_type
+    if physical == "FIXED_LEN_BYTE_ARRAY":
+        return 8 * max(column.length, 0)
+    return {"BOOLEAN": 1, "INT32": 32, "FLOAT": 32, "BYTE_ARRAY": 32, "INT96": 96}.get(physical, 64)
+
+
+def _check_pages(path: Path, md) -> None:
+    """Walk the pages of every column chunk: each chunk lies before the footer, each page
+    inside its chunk, and each dictionary page holds the values it claims (§8)."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(size - 8)
+        end = size - 8 - struct.unpack("<I", f.read(4))[0]
+        for g in range(md.num_row_groups):
+            for c in range(md.num_columns):
+                chunk = md.row_group(g).column(c)
+                where = f"column {chunk.path_in_schema!r}"
+                start = (
+                    chunk.dictionary_page_offset
+                    if chunk.has_dictionary_page
+                    else chunk.data_page_offset
+                )
+                stop = start + chunk.total_compressed_size
+                if start < 0 or chunk.total_compressed_size < 0 or stop > end:
+                    raise ValueError(f"the column chunk of {where} lies outside the pages")
+                bits = _value_bits(md.schema.column(c))
+                at = start
+                while at < stop:
+                    read = min(stop - at, _HEADER_READ)
+                    while True:
+                        f.seek(at)
+                        try:
+                            header = _page_header(f.read(read))
+                            break
+                        except ValueError as error:
+                            if read == stop - at:
+                                raise ValueError(f"{where} at byte {at}: {error}") from None
+                            read = min(stop - at, 2 * read)
+                    page_end = at + header.length + header.compressed
+                    if header.compressed < 0 or page_end > stop:
+                        raise ValueError(f"{where} at byte {at}: the page runs past its chunk")
+                    if header.kind == _DICTIONARY_PAGE and header.dictionary_values is not None:
+                        stored = (
+                            header.compressed
+                            if chunk.compression == "UNCOMPRESSED"
+                            else header.uncompressed
+                        )
+                        values, data = header.dictionary_values, max(stored, 0)
+                        if values < 0 or values * bits > 8 * data:
+                            raise ValueError(
+                                f"{where} at byte {at}: a dictionary page claims {values} "
+                                f"values in {data} bytes"
+                            )
+                    at = page_end
+
+
+# --------------------------------------------------------------------------------------------
 # Reader
 # --------------------------------------------------------------------------------------------
 
 
-def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list[Violation]]:
-    """Open one table file and apply the §8 checks; return the canonical table."""
+def _load_table(
+    root: Path, name: str, rows: int, spec: TableSpec
+) -> tuple[pa.Table | None, list[Violation]]:
+    """Open one table file and apply the §8 checks against ``spec``, the schema of the table in
+    the dataset's version; return the canonical table."""
     out: list[Violation] = []
     path = root / f"{name}.parquet"
     try:
+        _regular_file(path)
+        lists = _list_columns(_read_footer(path))
         pf = pq.ParquetFile(path)
         md = pf.metadata
-    except (OSError, pa.ArrowException) as error:
+    except (OSError, ValueError, pa.ArrowException) as error:
         return None, [Violation("parquet.file", name, f"cannot open {path.name}: {error}")]
 
     codecs = {
@@ -1407,11 +1772,10 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     for i in range(len(md.schema)):
         leaf = md.schema.column(i)
         leaves.setdefault(_column_of(leaf), []).append(leaf)
-    spec = _spec(name)
     found: dict[str, LType] = {}  # logical type of each column's Parquet type
     types: dict[str, LType] = {}  # logical type each column is read as
     for column, group in leaves.items():
-        lt = _ltype_of_parquet(column, group)
+        lt = _ltype_of_parquet(column, group, lists)
         c = spec.column(column)
         if sum(_is_column_leaf(leaf, column) for leaf in group) > 1:
             out.append(
@@ -1447,8 +1811,9 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     if out:
         return None, out
     try:
+        _check_pages(path, md)
         raw = pf.read()
-    except (OSError, pa.ArrowException) as error:
+    except (OSError, ValueError, pa.ArrowException) as error:
         return None, [Violation("parquet.file", name, f"cannot read {path.name}: {error}")]
     if raw.num_rows != rows or any(len(column) != rows for column in raw.columns):
         return None, [
@@ -1479,10 +1844,29 @@ def _load_table(root: Path, name: str, rows: int) -> tuple[pa.Table | None, list
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields)), []
 
 
+def _regular_file(path: Path) -> None:
+    """Raise ``ValueError`` unless ``path`` is a regular file; checked before opening it,
+    since opening a FIFO blocks until a writer appears."""
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path.name} is not a regular file")
+
+
+def _read_manifest(path: Path) -> bytes:
+    _regular_file(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        data = f.read(MAX_MANIFEST_BYTES + 1)
+    if max(size, len(data)) > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"manifest.json holds {max(size, len(data))} bytes, more than {MAX_MANIFEST_BYTES}"
+        )
+    return data
+
+
 def _load(path: str | os.PathLike) -> tuple[dict | None, dict[str, pa.Table], list[Violation]]:
     root = Path(path)
     try:
-        manifest = _parse_manifest((root / "manifest.json").read_bytes())
+        manifest = _parse_manifest(_read_manifest(root / "manifest.json"))
     except (OSError, UnicodeDecodeError, ValueError) as error:
         return None, {}, [Violation("manifest.file", None, f"cannot read manifest.json: {error}")]
     violations = _check_manifest(manifest)
@@ -1497,18 +1881,21 @@ def _load(path: str | os.PathLike) -> tuple[dict | None, dict[str, pa.Table], li
 
     tables: dict[str, pa.Table] = {}
     broken: set[str] = set()
+    version = manifest["omvg"]
     for name, entry in manifest["tables"].items():
-        table, problems = _load_table(root, name, entry["rows"])
+        table, problems = _load_table(root, name, entry["rows"], _stored_spec(name, version))
         if table is not None:
             problems += _structural_checks(name, table)
+        if not problems:
+            if _hex(table_hash(name, table)) != entry["hash"]:
+                violations.append(
+                    Violation("hash.table", name, "table hash does not match the manifest")
+                )
+            table = _upgrade(name, table, version)
         violations += problems
         if problems:
             broken.add(name)
             continue
-        if _hex(table_hash(name, table)) != entry["hash"]:
-            violations.append(
-                Violation("hash.table", name, "table hash does not match the manifest")
-            )
         tables[name] = table
     violations += validate_tables(tables, broken, manifest["profiles"])
     return manifest, tables, violations
@@ -1520,7 +1907,9 @@ def check(path: str | os.PathLike) -> list[Violation]:
 
 
 def read(path: str | os.PathLike) -> Dataset:
-    """Read and fully verify the dataset at ``path``."""
+    """Read and fully verify the dataset at ``path``. A dataset of an earlier version is checked
+    under its own rules and returned upgraded to this version (§3.1); its manifest is returned
+    as stored."""
     manifest, tables, violations = _load(path)
     if violations:
         raise OmvgError(violations)
@@ -1535,7 +1924,8 @@ def compute_hashes(path: str | os.PathLike) -> dict:
     manifest = _parse_manifest((root / "manifest.json").read_bytes())
     hashes = {}
     for name, entry in manifest["tables"].items():
-        table, problems = _load_table(root, name, entry["rows"])
+        spec = _stored_spec(name, manifest.get("omvg"))
+        table, problems = _load_table(root, name, entry["rows"], spec)
         if table is not None:
             problems += _structural_checks(name, table)
         if problems:
@@ -1693,7 +2083,13 @@ def _write_parquet(
 
 
 def _fsync(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
+    # Windows flushes only a handle opened for writing, and cannot open a directory at all.
+    if os.name == "nt":
+        if path.is_dir():
+            return
+        fd = os.open(path, os.O_RDWR)
+    else:
+        fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -1917,6 +2313,19 @@ def conformance(testdata: str | os.PathLike) -> list[str]:
         if found:
             failures.append(f"valid/{vector.name}: {[str(v) for v in found]}")
             continue
+        # A vector of an earlier version lists the hashes of its tables as read, upgraded (§3.1).
+        upgraded = json.loads((vector / "expected.json").read_text("utf-8")).get("upgraded")
+        if upgraded is not None:
+            dataset = read(vector)
+            hashes = {name: table_hash(name, t) for name, t in dataset.tables.items()}
+            m = dataset.manifest
+            core = manifest_core(VERSION, m["profiles"], m["length_unit"], m["extensions_used"], [])
+            found = {
+                "tables": {name: _hex(h) for name, h in sorted(hashes.items())},
+                "content_hash": _hex(content_hash(core, hashes)),
+            }
+            if found != upgraded:
+                failures.append(f"valid/{vector.name}: read as {found}, expected {upgraded}")
     a = json.loads((root / "valid/reconstruction/manifest.json").read_text("utf-8"))
     b = json.loads((root / "valid/reconstruction_plain/manifest.json").read_text("utf-8"))
     if (a["tables"], a["content_hash"]) != (b["tables"], b["content_hash"]):

@@ -16,7 +16,7 @@ use super::workspace::SparseScatter;
 // The fixed-size kernel dispatch below covers every reduced block dimension.
 const _: () = assert!(MAX_REDUCED_BLOCK_DIMENSION == 6);
 
-/// One retained `V^-1 W` row, widened to `f64` before every product.
+/// One retained `V⁻¹ W` row, widened to `f64` before every product.
 pub(super) trait CrossRow: Copy + Sync {
     fn widen(self) -> [f64; 3];
 }

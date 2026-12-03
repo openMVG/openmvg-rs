@@ -1,62 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bookkeeping a workspace keeps about its run: per-stage item accounting and the
-//! reproducibility manifest.
+//! The reproducibility manifest of a run.
 
 #[cfg(feature = "unstable-internals")]
 use crate::Result;
 #[cfg(feature = "unstable-internals")]
 use crate::SfmWorkspace;
-use crate::workspace::quality::QualityReport;
 use openmvg_core::RunSeed;
-
-/// Number of items a stage rejected for one reason.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct RejectionSummary {
-    /// Rejection reason label.
-    pub reason: String,
-    /// Number of items rejected for this reason.
-    pub count: usize,
-}
-
-/// Item accounting for one pipeline stage recorded in a workspace.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct StageReport {
-    /// Stage name.
-    pub stage: String,
-    /// Number of items offered to the stage.
-    pub input_count: usize,
-    /// Number of items the stage processed.
-    pub attempted_count: usize,
-    /// Number of processed items that succeeded.
-    pub success_count: usize,
-    /// Number of processed items that were rejected.
-    pub rejected_count: usize,
-    /// Number of offered items the stage did not process.
-    pub skipped_count: usize,
-    /// Seed the stage derived for its randomized work, or `None` for a deterministic stage.
-    pub seed: Option<RunSeed>,
-    /// Digest of the stage configuration.
-    pub config_digest: String,
-    /// Non-fatal diagnostics raised by the stage.
-    pub warnings: Vec<String>,
-    /// Rejection counts broken down by reason.
-    pub rejection_reasons: Vec<RejectionSummary>,
-}
-
-/// Reports accumulated by a workspace; snapshot rollbacks restore them with the geometry.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct WorkspaceReports {
-    /// Stage reports in recording order.
-    pub stages: Vec<StageReport>,
-    /// Stored quality summary, or `None` when none is stored (cleared by a verified-prefix
-    /// append, whose new domain invalidates it).
-    pub quality: Option<QualityReport>,
-}
 
 /// Build, configuration, and determinism provenance of a run.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

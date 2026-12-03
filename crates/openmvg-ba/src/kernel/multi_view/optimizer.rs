@@ -1,481 +1,87 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Allocation-free solve over a reusable dynamic dense-Schur workspace.
+//! The retraction, camera-step bound and model-reduction arithmetic of the sparse driver.
 
-use crate::numerics::manifold;
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::nonlinear::{LmRunState, StepRejection, final_stage_index, stages};
-#[cfg(feature = "unstable-internals")]
-use crate::numerics::refine::{NoiseModel, Options};
-
-use super::super::RelativePose;
-use super::ScaleGauge;
-use super::schur::GaugeState;
-#[cfg(feature = "unstable-internals")]
-use super::{
-    BundleAdjustmentPriors, FixedVariableBlocks, MultiViewBundleAdjustmentError,
-    MultiViewBundleAdjustmentReport, MultiViewMeasurements,
-    dense::{self, DenseBundleAdjustmentWorkspace},
-    model::ObservationModel,
-    schur, validation,
-};
-
-/// Refine fixed camera 0, all remaining camera poses, and all 3D points.
-///
-/// Measurements are point-major CSR tracks. `noise` contains one standard
-/// deviation per observation (or one shared value). The workspace must be
-/// allocated before the call; the solve itself allocates no memory.
-#[cfg(feature = "unstable-internals")]
-pub fn refine_ba_multi_view_dense(
-    poses: &mut [RelativePose],
-    points: &mut [[f64; 3]],
-    measurements: MultiViewMeasurements<'_>,
-    gauge: ScaleGauge,
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    options: Options,
-    noise: NoiseModel<'_>,
-) -> Result<MultiViewBundleAdjustmentReport, MultiViewBundleAdjustmentError> {
-    refine_ba_multi_view_dense_with_factors(
-        poses,
-        points,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        BundleAdjustmentPriors::NONE,
-        workspace,
-        options,
-        noise,
-    )
-}
-
-/// Refine a multi-view problem with exact block fixes and unary priors.
-///
-/// Fixed blocks are removed from the normal equations. Priors are finite
-/// Gaussian factors and therefore remain part of the objective and posterior
-/// information. The solve allocates no memory.
-#[allow(clippy::too_many_arguments)]
-#[cfg(feature = "unstable-internals")]
-pub fn refine_ba_multi_view_dense_with_factors(
-    poses: &mut [RelativePose],
-    points: &mut [[f64; 3]],
-    measurements: MultiViewMeasurements<'_>,
-    gauge: ScaleGauge,
-    fixed: FixedVariableBlocks<'_>,
-    priors: BundleAdjustmentPriors<'_>,
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    options: Options,
-    noise: NoiseModel<'_>,
-) -> Result<MultiViewBundleAdjustmentReport, MultiViewBundleAdjustmentError> {
-    options.try_validate()?;
-    if !(workspace.initial_damping.is_finite() && workspace.initial_damping > 0.0) {
-        return Err(MultiViewBundleAdjustmentError::InitialDampingInvalid);
-    }
-    let model = ObservationModel::from(measurements);
-    noise.try_validate(model.observation_count())?;
-    validation::problem(poses, points, model, gauge, workspace)?;
-    validation::factors(poses, points, model, gauge, fixed, priors)?;
-    let dimension = schur::configure_layout_with_fixed(
-        workspace,
-        poses.len(),
-        gauge,
-        model.intrinsic_dimension(),
-        fixed,
-    );
-    validation::projection_domain(model, poses, points)?;
-    let scene_scale = scene_scale(poses, points, gauge);
-
-    let (observation_cost, initial_rmse) =
-        schur::metrics(model, poses, points, options.loss, noise);
-    let initial_cost =
-        observation_cost + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
-    let fixed_baseline = match gauge {
-        ScaleGauge::Free => None,
-        ScaleGauge::FixedBaseline { camera } => Some(norm(&poses[camera].translation)),
-        ScaleGauge::FixedTranslationComponent { .. } => None,
-    };
-    let fixed_translation_component = match gauge {
-        ScaleGauge::FixedTranslationComponent { camera, component } => {
-            Some(poses[camera].translation[component.index()])
-        }
-        ScaleGauge::Free | ScaleGauge::FixedBaseline { .. } => None,
-    };
-    let schedule = stages(options);
-    let target_stage = final_stage_index(&schedule);
-    let mut run = LmRunState::with_initial_damping(workspace.initial_damping);
-
-    'optimization: for (stage_index, stage) in schedule.into_iter().enumerate() {
-        for _ in 0..stage.max_iterations {
-            run.begin_iteration();
-            let gauge_state = GaugeState::new(gauge, poses, scene_scale);
-            let assembly = schur::assemble_problem(
-                schur::BaProblemView {
-                    model,
-                    poses,
-                    points,
-                    fixed,
-                    priors,
-                },
-                schur::LinearizationPolicy {
-                    gauge: gauge_state,
-                    loss: stage.loss,
-                    noise,
-                    damping: run.damping(),
-                    prior_sqrt_scale: 1.0,
-                },
-                dimension,
-                workspace,
-            );
-            if !assembly.valid {
-                run.reject_failure(StepRejection::Linearization);
-                continue;
-            }
-            let gradient_norm = assembly.scaled_gradient_inf_norm;
-            let current_cost = assembly.cost;
-            if stage_index == target_stage
-                && run.gradient_converged(gradient_norm, current_cost, options.convergence)
-            {
-                break 'optimization;
-            }
-            if !dense::solve_camera_step(workspace, dimension) {
-                run.reject_failure(StepRejection::StepSolve);
-                continue;
-            }
-            limit_camera_step(
-                &mut workspace.step[..dimension],
-                &workspace.camera_offsets,
-                &workspace.camera_dimensions,
-                poses.len(),
-                0.5,
-            );
-            retract_poses(
-                poses,
-                &mut workspace.candidate_poses[..poses.len()],
-                gauge_state,
-                &workspace.camera_offsets,
-                &workspace.camera_dimensions,
-                &workspace.step[..dimension],
-                0,
-            );
-            let Some((point_step_rms, point_damping_norm, candidate_cost)) = candidate_points(
-                model,
-                poses,
-                points,
-                gauge_state,
-                stage.loss,
-                noise,
-                run.damping(),
-                dimension,
-                workspace,
-                fixed,
-                priors,
-            ) else {
-                run.reject_failure(StepRejection::Candidate);
-                continue;
-            };
-            let damped_reduction = dense_damped_model_reduction(
-                assembly.point_model_reduction,
-                &workspace.gradient[..dimension],
-                &workspace.hessian[..dimension * dimension],
-                &workspace.step[..dimension],
-                dimension,
-            );
-            let predicted_reduction = undamped_model_reduction(
-                damped_reduction,
-                &workspace.diagonal[..dimension],
-                &workspace.step[..dimension],
-                run.damping(),
-                point_damping_norm,
-            );
-            let reduction = current_cost - candidate_cost;
-            if run.accept_gain(reduction, predicted_reduction) {
-                poses.copy_from_slice(&workspace.candidate_poses[..poses.len()]);
-                points.copy_from_slice(&workspace.candidate_points[..points.len()]);
-                let camera_step_rms =
-                    (squared_norm(&workspace.step[..dimension]) / dimension.max(1) as f64).sqrt();
-                let step_norm =
-                    (camera_step_rms * camera_step_rms + point_step_rms * point_step_rms).sqrt();
-                let is_target = stage_index == target_stage;
-                let candidate_convergence = run.record_accepted_step(
-                    step_norm,
-                    reduction,
-                    current_cost,
-                    is_target,
-                    options.convergence,
-                );
-                if is_target && run.certify_convergence(candidate_convergence) {
-                    break 'optimization;
-                }
-            }
-        }
-    }
-
-    let expected_gauge_nullity = schur::expected_gauge_nullity(gauge, poses, points, fixed, priors);
-    let (gradient_inf_norm, diagnostics, final_system_valid) = if workspace.final_diagnostics() {
-        let final_assembly = schur::assemble_problem(
-            schur::BaProblemView {
-                model,
-                poses,
-                points,
-                fixed,
-                priors,
-            },
-            schur::LinearizationPolicy {
-                gauge: GaugeState::new(gauge, poses, scene_scale),
-                loss: options.loss,
-                noise,
-                damping: 0.0,
-                prior_sqrt_scale: 1.0,
-            },
-            dimension,
-            workspace,
-        );
-        let gradient_inf_norm = if final_assembly.valid {
-            final_assembly.scaled_gradient_inf_norm
-        } else {
-            f64::INFINITY
-        };
-        let diagnostics = schur::diagnostics_with_expected_nullity(
-            workspace,
-            dimension,
-            expected_gauge_nullity,
-            &final_assembly,
-        );
-        (gradient_inf_norm, diagnostics, final_assembly.valid)
-    } else {
-        (
-            f64::NAN,
-            schur::unassessed_diagnostics(dimension, expected_gauge_nullity),
-            true,
-        )
-    };
-    let status = run.status(final_system_valid && diagnostics.is_well_constrained());
-
-    // Objective metrics remain meaningful when an undamped Hessian is
-    // singular. Keep numerical observability in `status` and `diagnostics`
-    // without discarding the last accepted finite objective.
-    let (observation_cost, final_rmse) = schur::metrics(model, poses, points, options.loss, noise);
-    let final_cost =
-        observation_cost + schur::prior_cost(model, poses, points, priors).unwrap_or(f64::INFINITY);
-
-    Ok(MultiViewBundleAdjustmentReport {
-        loss: options.loss,
-        status,
-        scale_gauge: gauge,
-        normalization_scale: scene_scale,
-        fixed_baseline,
-        fixed_translation_component,
-        pose_count: poses.len(),
-        point_count: points.len(),
-        observation_count: model.observation_count(),
-        noninvertible_measurement_count: model.noninvertible_measurement_count(),
-        iteration_count: run.iterations(),
-        accepted_step_count: run.accepted_steps(),
-        rejected_step_count: run.rejected_steps(),
-        step_rejections: run.rejections(),
-        initial_cost,
-        final_cost,
-        initial_rmse,
-        final_rmse,
-        gradient_inf_norm,
-        step_norm: run.step_norm(),
-        initial_damping: workspace.initial_damping,
-        final_damping: run.damping(),
-        last_gain_ratio: run.last_gain_ratio(),
-        diagnostics,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(feature = "unstable-internals")]
-fn candidate_points(
-    model: ObservationModel<'_>,
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    gauge: GaugeState,
-    loss: crate::numerics::refine::Loss,
-    noise: NoiseModel<'_>,
-    damping: f64,
-    dimension: usize,
-    workspace: &mut DenseBundleAdjustmentWorkspace,
-    fixed: FixedVariableBlocks<'_>,
-    priors: BundleAdjustmentPriors<'_>,
-) -> Option<(f64, f64, f64)> {
-    let mut squared = 0.0;
-    let mut point_damping_norm = 0.0;
-    let mut candidate_cost = 0.0;
-    let layout = schur::VariableLayout {
-        offsets: &workspace.camera_offsets,
-        pose_dimensions: &workspace.camera_pose_dimensions,
-        intrinsic_offsets: &workspace.intrinsic_offsets,
-        intrinsic_dimensions: &workspace.intrinsic_dimensions,
-        pose_masks: &[],
-        #[cfg(feature = "faer")]
-        pose_variables: super::CameraPoseVariables::RotationAndTranslation,
-    };
-    let mut point_prior_index = 0;
-    for (point_index, point) in points.iter().enumerate() {
-        let point_prior = priors
-            .points
-            .get(point_prior_index)
-            .filter(|prior| prior.point == point_index);
-        if point_prior.is_some() {
-            point_prior_index += 1;
-        }
-        if !fixed.points.is_empty() && fixed.points[point_index] {
-            workspace.candidate_points[point_index] = *point;
-            candidate_cost += schur::fixed_point_cost(
-                model,
-                &workspace.candidate_poses[..poses.len()],
-                point,
-                point_index,
-                loss,
-                noise,
-            )?;
-            continue;
-        }
-        let (step, damping_norm) = schur::point_step_with_prior_and_damping_norm(
-            model,
-            poses,
-            point,
-            point_index,
-            gauge,
-            loss,
-            noise,
-            damping,
-            &workspace.step[..dimension],
-            layout,
-            &mut workspace.cross,
-            &mut workspace.active_parameters,
-            &mut workspace.parameter_marks,
-            point_prior,
-        )?;
-        let evaluated = schur::candidate_point(
-            model,
-            poses,
-            &workspace.candidate_poses[..poses.len()],
-            point,
-            std::array::from_fn(|coordinate| {
-                point[coordinate] + gauge.scene_scale * step[coordinate]
-            }),
-            point_index,
-            loss,
-            noise,
-            gauge.scene_scale,
-        )?;
-        workspace.candidate_points[point_index] = evaluated.position;
-        candidate_cost += evaluated.cost;
-        if evaluated.moved {
-            point_damping_norm += damping_norm;
-            squared += squared_norm(&step);
-        }
-    }
-    candidate_cost += schur::prior_cost(
-        model,
-        &workspace.candidate_poses[..poses.len()],
-        &workspace.candidate_points[..points.len()],
-        priors,
-    )?;
-    Some((
-        (squared / points.len() as f64).sqrt(),
-        point_damping_norm,
-        candidate_cost,
-    ))
-}
-
-pub(super) fn retract_poses(
-    poses: &[RelativePose],
-    candidates: &mut [RelativePose],
-    gauge: GaugeState,
-    offsets: &[usize],
-    dimensions: &[usize],
-    step: &[f64],
-    intrinsic_dimension: usize,
-) {
-    for camera in 0..poses.len() {
-        let offset = offsets[camera];
-        let pose_dimension = dimensions[camera] - intrinsic_dimension;
-        if pose_dimension == 0 {
-            candidates[camera] = poses[camera];
-            continue;
-        }
-        let rotation_update =
-            manifold::exp_so3(&[step[offset], step[offset + 1], step[offset + 2]]);
-        let translation = if gauge.fixed_camera == Some(camera) && gauge.fixed_component.is_none() {
-            let direction = manifold::retract_s2(
-                &gauge.direction,
-                &gauge.basis,
-                &[step[offset + 3], step[offset + 4]],
-            );
-            direction.map(|value| gauge.baseline * value)
-        } else if let Some(fixed) = gauge
-            .fixed_component
-            .filter(|_| gauge.fixed_camera == Some(camera))
-        {
-            let mut translation = poses[camera].translation;
-            let mut local = 3;
-            for (coordinate, value) in translation.iter_mut().enumerate() {
-                if coordinate != fixed {
-                    *value += gauge.scene_scale * step[offset + local];
-                    local += 1;
-                }
-            }
-            translation[fixed] = gauge.fixed_component_value;
-            translation
-        } else {
-            debug_assert_eq!(pose_dimension, 6);
-            std::array::from_fn(|coordinate| {
-                poses[camera].translation[coordinate]
-                    + gauge.scene_scale * step[offset + 3 + coordinate]
-            })
-        };
-        candidates[camera] = RelativePose::new(
-            manifold::mat_mul(&rotation_update, &poses[camera].rotation),
-            translation,
-        );
-    }
-}
-
-/// Retract the requested camera coordinates without an implicit camera-zero lock.
 #[cfg(feature = "faer")]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn retract_poses_with_masks(
+use crate::numerics::manifold;
+
+#[cfg(feature = "faer")]
+use super::super::RelativePose;
+#[cfg(feature = "faer")]
+use super::schur::{GaugeState, VariableLayout};
+#[cfg(feature = "faer")]
+use super::self_calibration::RadialCamera;
+
+/// Retract `step` onto every camera's pose chart and, with `lenses`, onto every free lens group.
+///
+/// A camera with no pose block keeps its pose. Otherwise its mask in `layout` picks the chart: a
+/// free rotation moves as `Exp(omega) R`; a free translation moves by its coordinates, or on the
+/// sphere of radius `baseline` for the fixed-baseline camera; a rotation-only camera keeps its
+/// center `C = -Rᵀ t`. Sparse layouts list every camera's mask;
+/// an empty list leaves every camera with a pose block free. A lens group moves its free prefix
+/// as `f exp(d)`, `k1 + d`, `k2 + d` and keeps the rest of its parameters. A free sensor of
+/// `sensors` moves like a free camera, `Exp(omega) R` and `t + d`; a fixed one keeps its
+/// transform.
+#[cfg(feature = "faer")]
+pub(super) fn retract(
+    layout: VariableLayout<'_>,
+    gauge: GaugeState,
+    step: &[f64],
     poses: &[RelativePose],
     candidates: &mut [RelativePose],
-    gauge: GaugeState,
-    offsets: &[usize],
-    dimensions: &[usize],
-    masks: &[crate::PoseVariables],
-    step: &[f64],
+    lenses: Option<(&[RadialCamera], &mut [RadialCamera])>,
+    sensors: (&[RelativePose], &mut [RelativePose]),
 ) {
-    for (camera, &mask) in masks.iter().enumerate() {
-        let dimension = dimensions[camera];
+    let (sensors, candidate_sensors) = sensors;
+    for (index, (sensor, candidate)) in sensors.iter().zip(candidate_sensors.iter_mut()).enumerate()
+    {
+        *candidate = match layout.sensor(index) {
+            Some((offset, _)) => {
+                let update = manifold::exp_so3(&[step[offset], step[offset + 1], step[offset + 2]]);
+                RelativePose::new(
+                    manifold::mat_mul(&update, &sensor.rotation),
+                    std::array::from_fn(|axis| sensor.translation[axis] + step[offset + 3 + axis]),
+                )
+            }
+            None => *sensor,
+        };
+    }
+    for (camera, (pose, candidate)) in poses.iter().zip(candidates.iter_mut()).enumerate() {
+        let dimension = layout.pose_dimensions[camera];
         if dimension == 0 {
-            candidates[camera] = poses[camera];
+            *candidate = *pose;
             continue;
         }
-        let offset = offsets[camera];
+        let mask = layout.pose_mask(camera);
+        debug_assert_eq!(
+            dimension,
+            3 * usize::from(mask.rotation())
+                + match (mask.translation(), gauge.fixed_camera == Some(camera)) {
+                    (false, _) => 0,
+                    (true, true) => 2,
+                    (true, false) => 3,
+                },
+            "camera {camera}'s pose block does not match its mask"
+        );
+        let offset = layout.offsets[camera];
         let (rotation, rotation_update, translation_start) = if mask.rotation() {
             let update = manifold::exp_so3(&[step[offset], step[offset + 1], step[offset + 2]]);
-            (
-                manifold::mat_mul(&update, &poses[camera].rotation),
-                Some(update),
-                3,
-            )
+            (manifold::mat_mul(&update, &pose.rotation), Some(update), 3)
         } else {
-            (poses[camera].rotation, None, 0)
+            (pose.rotation, None, 0)
         };
         let translation = if !mask.translation() {
             // t' = Exp(omega)t keeps C=-R^T t fixed under the same left update.
             match rotation_update {
                 Some(update) => std::array::from_fn(|row| {
                     (0..3)
-                        .map(|column| update[row][column] * poses[camera].translation[column])
+                        .map(|column| update[row][column] * pose.translation[column])
                         .sum()
                 }),
-                None => poses[camera].translation,
+                None => pose.translation,
             }
-        } else if gauge.fixed_camera == Some(camera) && gauge.fixed_component.is_none() {
+        } else if gauge.fixed_camera == Some(camera) {
             let direction = manifold::retract_s2(
                 &gauge.direction,
                 &gauge.basis,
@@ -485,108 +91,116 @@ pub(super) fn retract_poses_with_masks(
                 ],
             );
             direction.map(|value| gauge.baseline * value)
-        } else if let Some(fixed) = gauge
-            .fixed_component
-            .filter(|_| gauge.fixed_camera == Some(camera))
-        {
-            let mut translation = poses[camera].translation;
-            let mut local = translation_start;
-            for (coordinate, value) in translation.iter_mut().enumerate() {
-                if coordinate != fixed {
-                    *value += gauge.scene_scale * step[offset + local];
-                    local += 1;
-                }
-            }
-            translation[fixed] = gauge.fixed_component_value;
-            translation
         } else {
             std::array::from_fn(|coordinate| {
-                poses[camera].translation[coordinate]
-                    + gauge.scene_scale * step[offset + translation_start + coordinate]
+                pose.translation[coordinate] + step[offset + translation_start + coordinate]
             })
         };
-        candidates[camera] = RelativePose::new(rotation, translation);
+        *candidate = RelativePose::new(rotation, translation);
     }
+    let Some((cameras, candidates)) = lenses else {
+        return;
+    };
+    for (group, (camera, candidate)) in cameras.iter().zip(candidates.iter_mut()).enumerate() {
+        let Some((offset, dimension)) = layout.intrinsic(group) else {
+            *candidate = *camera;
+            continue;
+        };
+        let mut delta = [0.0; 3];
+        delta[..dimension].copy_from_slice(&step[offset..offset + dimension]);
+        *candidate = camera.plus(&delta);
+    }
+}
+
+/// The largest angle, in radians, by which one step may turn a camera.
+#[cfg(feature = "faer")]
+const CAMERA_STEP_ANGLE_LIMIT: f64 = 0.5;
+
+/// Shrink the whole of `step` so that no camera of `layout` turns by more than
+/// [`CAMERA_STEP_ANGLE_LIMIT`], and return the factor applied: 1 for a step within the bound.
+///
+/// A camera turns by its rotation, by its angle on the baseline sphere, and by about
+/// `‖δt‖ / dᵢ` for a translation `δt`: the angle that moves its rays to points at its depth `dᵢ`
+/// (`camera_depths`, the geometric mean of its distances to the points it observes; zero leaves
+/// its translation unbounded). Each is an angle, so the bound does not depend on world units. A
+/// free sensor turns its camera the same way, by its rotation and by its translation over its
+/// depth, which `camera_depths` lists after the cameras'.
+///
+/// The gain ratio alone lets a translation-only solve from a far start accept long steps that
+/// stall it far from the minimum or settle it in a wrong one; the bound prevents them. The
+/// camera and intrinsic coordinates shrink together and the points then take their best step for
+/// the shrunk camera step, so the model reduction of the applied step stays exact.
+#[cfg(feature = "faer")]
+pub(super) fn bound_camera_step(
+    layout: VariableLayout<'_>,
+    gauge: GaugeState,
+    camera_depths: &[f64],
+    step: &mut [f64],
+) -> f64 {
+    let mut largest = 0.0f64;
+    for (camera, (&offset, &dimension)) in layout
+        .offsets
+        .iter()
+        .zip(layout.pose_dimensions)
+        .enumerate()
+    {
+        if dimension == 0 {
+            continue;
+        }
+        let mask = layout.pose_mask(camera);
+        let mut start = offset;
+        if mask.rotation() {
+            largest = largest.max(norm(&step[start..start + 3]));
+            start += 3;
+        }
+        if !mask.translation() {
+            continue;
+        }
+        let depth = camera_depths[camera];
+        if gauge.fixed_camera == Some(camera) {
+            largest = largest.max(norm(&step[start..start + 2]));
+        } else if depth > 0.0 {
+            largest = largest.max(norm(&step[start..start + 3]) / depth);
+        }
+    }
+    let camera_count = layout.offsets.len();
+    for sensor in 0..layout.sensor_offsets.len() {
+        let Some((offset, _)) = layout.sensor(sensor) else {
+            continue;
+        };
+        largest = largest.max(norm(&step[offset..offset + 3]));
+        let depth = camera_depths
+            .get(camera_count + sensor)
+            .copied()
+            .unwrap_or(0.0);
+        if depth > 0.0 {
+            largest = largest.max(norm(&step[offset + 3..offset + 6]) / depth);
+        }
+    }
+    if largest <= CAMERA_STEP_ANGLE_LIMIT {
+        return 1.0;
+    }
+    let factor = CAMERA_STEP_ANGLE_LIMIT / largest;
+    for value in step {
+        *value *= factor;
+    }
+    factor
 }
 
 #[cfg(feature = "faer")]
-pub(super) fn retract_translations(
-    poses: &[RelativePose],
-    candidates: &mut [RelativePose],
-    gauge: GaugeState,
-    offsets: &[usize],
-    dimensions: &[usize],
-    step: &[f64],
-) {
-    for camera in 0..poses.len() {
-        let offset = offsets[camera];
-        let dimension = dimensions[camera];
-        if dimension == 0 {
-            candidates[camera] = poses[camera];
-            continue;
-        }
-        let translation = if gauge.fixed_camera == Some(camera) && gauge.fixed_component.is_none() {
-            debug_assert_eq!(dimension, 2);
-            let direction = manifold::retract_s2(
-                &gauge.direction,
-                &gauge.basis,
-                &[step[offset], step[offset + 1]],
-            );
-            direction.map(|value| gauge.baseline * value)
-        } else if let Some(fixed) = gauge
-            .fixed_component
-            .filter(|_| gauge.fixed_camera == Some(camera))
-        {
-            debug_assert_eq!(dimension, 2);
-            let mut translation = poses[camera].translation;
-            let mut local = 0;
-            for (coordinate, value) in translation.iter_mut().enumerate() {
-                if coordinate != fixed {
-                    *value += gauge.scene_scale * step[offset + local];
-                    local += 1;
-                }
-            }
-            translation[fixed] = gauge.fixed_component_value;
-            translation
-        } else {
-            debug_assert_eq!(dimension, 3);
-            std::array::from_fn(|coordinate| {
-                poses[camera].translation[coordinate]
-                    + gauge.scene_scale * step[offset + coordinate]
-            })
-        };
-        candidates[camera] = RelativePose::new(poses[camera].rotation, translation);
-    }
-}
-
 pub(super) fn norm(vector: &[f64]) -> f64 {
     squared_norm(vector).sqrt()
 }
 
+#[cfg(feature = "faer")]
 pub(super) fn squared_norm(vector: &[f64]) -> f64 {
     vector.iter().map(|value| value * value).sum()
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
-fn dense_damped_model_reduction(
-    point_model_reduction: f64,
-    gradient: &[f64],
-    hessian: &[f64],
-    step: &[f64],
-    dimension: usize,
-) -> f64 {
-    let mut quadratic = 0.0;
-    for row in 0..dimension {
-        let product = hessian[row * dimension..(row + 1) * dimension]
-            .iter()
-            .zip(step)
-            .map(|(value, step)| value * step)
-            .sum::<f64>();
-        quadratic += step[row] * product;
-    }
-    reduced_model_reduction(point_model_reduction, gradient, step, quadratic)
-}
-
+/// The model reduction of the reduced camera step `step`: the point elimination's constant
+/// `point_model_reduction`, minus `gᵀ δc`, minus half the quadratic `δcᵀ S δc` passed as
+/// `hessian_quadratic`.
+#[cfg(feature = "faer")]
 pub(super) fn reduced_model_reduction(
     point_model_reduction: f64,
     gradient: &[f64],
@@ -602,6 +216,10 @@ pub(super) fn reduced_model_reduction(
         - 0.5 * hessian_quadratic
 }
 
+/// The undamped model reduction of a step from its damped one: adds back `½ λ δᵀ D δ`, over the
+/// camera coordinates with their damping `diagonal` and over the points through
+/// `point_damping_norm`.
+#[cfg(feature = "faer")]
 pub(super) fn undamped_model_reduction(
     damped_reduction: f64,
     diagonal: &[f64],
@@ -617,133 +235,55 @@ pub(super) fn undamped_model_reduction(
     damped_reduction + 0.5 * damping * (camera_damping_norm + point_damping_norm)
 }
 
-pub(super) fn scene_scale(poses: &[RelativePose], points: &[[f64; 3]], gauge: ScaleGauge) -> f64 {
-    if let ScaleGauge::FixedBaseline { camera } = gauge {
-        return norm(&poses[camera].translation);
-    }
-    let point_rms =
-        (points.iter().map(|point| squared_norm(point)).sum::<f64>() / points.len() as f64).sqrt();
-    point_rms.max(f64::MIN_POSITIVE)
-}
-
-/// Conditioning length from observations only; inactive inventory is not geometry.
-#[cfg(feature = "faer")]
-pub(super) fn observed_scene_scale(
-    poses: &[RelativePose],
-    points: &[[f64; 3]],
-    model: crate::kernel::multi_view::model::ObservationModel<'_>,
-    gauge: ScaleGauge,
-) -> f64 {
-    if let ScaleGauge::FixedBaseline { camera } = gauge {
-        return norm(&poses[camera].translation);
-    }
-    let mut scale = 0.0_f64;
-    let mut squared = 1.0_f64;
-    let mut count = 0usize;
-    for (point, track) in points.iter().zip(model.offsets().windows(2)) {
-        if track[0] == track[1] {
-            continue;
-        }
-        count += 1;
-        for &coordinate in point {
-            let magnitude = coordinate.abs();
-            if magnitude == 0.0 {
-                continue;
-            }
-            if scale < magnitude {
-                let ratio = scale / magnitude;
-                squared = 1.0 + squared * ratio * ratio;
-                scale = magnitude;
-            } else {
-                let ratio = magnitude / scale;
-                squared += ratio * ratio;
-            }
-        }
-    }
-    if scale == 0.0 || count == 0 {
-        return f64::MIN_POSITIVE;
-    }
-    let rms = scale * (squared / count as f64).sqrt();
-    // This is a coordinate-conditioning length, not a physical constraint.
-    // If the Euclidean RMS exceeds f64 range, the largest finite coordinate
-    // still gives a usable scaling without changing the requested objective.
-    if rms.is_finite() {
-        rms.max(f64::MIN_POSITIVE)
-    } else {
-        scale
-    }
-}
-
-pub(super) fn limit_camera_step(
-    step: &mut [f64],
-    offsets: &[usize],
-    dimensions: &[usize],
-    camera_count: usize,
-    maximum: f64,
-) {
-    let mut largest_block = 0.0f64;
-    for camera in 0..camera_count {
-        let offset = offsets[camera];
-        if dimensions[camera] == 0 {
-            continue;
-        }
-        let first_dimension = dimensions[camera].min(3);
-        largest_block = largest_block.max(norm(&step[offset..offset + first_dimension]));
-        largest_block = largest_block.max(norm(
-            &step[offset + first_dimension..offset + dimensions[camera]],
-        ));
-    }
-    if largest_block > maximum {
-        let scale = maximum / largest_block;
-        for value in step {
-            *value *= scale;
-        }
-    }
-}
-
-#[cfg(feature = "faer")]
-pub(super) fn limit_translation_step(
-    step: &mut [f64],
-    offsets: &[usize],
-    dimensions: &[usize],
-    camera_count: usize,
-    maximum: f64,
-) {
-    let mut largest_block = 0.0f64;
-    for camera in 0..camera_count {
-        let offset = offsets[camera];
-        let dimension = dimensions[camera];
-        if dimension == 0 {
-            continue;
-        }
-        largest_block = largest_block.max(norm(&step[offset..offset + dimension]));
-    }
-    if largest_block > maximum {
-        let scale = maximum / largest_block;
-        for value in step {
-            *value *= scale;
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "faer"))]
 mod tests {
     use super::*;
+    use crate::kernel::multi_view::ScaleGauge;
 
     #[test]
-    fn dense_prediction_evaluates_the_step_that_is_actually_applied() {
-        let hessian = [4.0, 1.0, 1.0, 3.0];
-        let gradient = [2.0, -1.0];
-        let step = [-0.2, 0.3];
-        let point_reduction = 0.7;
-        let quadratic = step[0] * (4.0 * step[0] + step[1]) + step[1] * (step[0] + 3.0 * step[1]);
-        let expected =
-            point_reduction - gradient[0] * step[0] - gradient[1] * step[1] - 0.5 * quadratic;
-        let predicted =
-            dense_damped_model_reduction(point_reduction, &gradient, &hessian, &step, 2);
-        assert!((predicted - expected).abs() < 1e-15);
+    fn the_camera_step_bound_shrinks_the_whole_step_to_the_camera_that_turns_most() {
+        let poses = [RelativePose::new(manifold::exp_so3(&[0.0; 3]), [0.0, 0.0, 2.0]); 3];
+        let free = GaugeState::new(ScaleGauge::Free, &poses);
+        let full = VariableLayout::calibrated(&[0, 6], &[6, 6]);
+        let depths = [10.0, 100.0];
+        // A rotation of 2 rad in the second camera: the whole step shrinks to a quarter.
+        let mut rotation_step = [0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            bound_camera_step(full, free, &depths, &mut rotation_step),
+            0.25
+        );
+        assert_eq!(
+            rotation_step,
+            [
+                0.025, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0
+            ]
+        );
+        // A translation of 8 at a depth of 10 turns the rays by about 0.8 rad, and a rotation of
+        // 0.4 rad stays within the bound: the translation sets the factor. The second camera's
+        // translation of 40 at its depth of 100 turns it by 0.4 rad only.
+        let mut translation_step = [0.4, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0];
+        assert_eq!(
+            bound_camera_step(full, free, &depths, &mut translation_step),
+            0.625
+        );
+        assert_eq!(translation_step[4], 5.0);
+        // A baseline camera turns by its two sphere coordinates, whatever its depth, and a
+        // camera without depth has no translation bound.
+        let baseline = GaugeState::new(ScaleGauge::FixedBaseline { camera: 1 }, &poses);
+        let mut sphere_step = [0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+        let with_sphere = VariableLayout::calibrated(&[0, 6], &[6, 5]);
+        assert_eq!(
+            bound_camera_step(with_sphere, baseline, &[0.0, 1.0e-3], &mut sphere_step),
+            0.25
+        );
+        assert_eq!(sphere_step[9], 0.5);
+        // A step within the bound is left as it is.
+        let mut short_step = [0.3, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+        let expected = short_step;
+        assert_eq!(bound_camera_step(full, free, &depths, &mut short_step), 1.0);
+        assert_eq!(short_step, expected);
     }
-    #[cfg(feature = "faer")]
+
     #[test]
     fn mixed_retraction_moves_camera_zero_and_preserves_held_pose_coordinates() {
         let rotation = manifold::exp_so3(&[0.12, -0.08, 0.03]);
@@ -760,14 +300,14 @@ mod tests {
         let step = [
             0.02, -0.03, 0.01, 0.04, 0.01, -0.02, 0.04, -0.03, 0.02, 0.03, 0.01, -0.02,
         ];
-        retract_poses_with_masks(
+        retract(
+            VariableLayout::calibrated(&offsets, &dimensions).with_pose_masks(&masks),
+            GaugeState::new(ScaleGauge::Free, &poses),
+            &step,
             &poses,
             &mut candidates,
-            GaugeState::new(ScaleGauge::Free, &poses, 1.0),
-            &offsets,
-            &dimensions,
-            &masks,
-            &step,
+            None,
+            (&[], &mut []),
         );
         assert_ne!(candidates[0].rotation, poses[0].rotation);
         assert_ne!(candidates[0].translation, poses[0].translation);
@@ -785,27 +325,50 @@ mod tests {
         }
         assert_ne!(candidates[2].rotation, poses[2].rotation);
         assert_eq!(candidates[3], poses[3]);
+    }
 
-        let mut camera_zero_step = [2.0, 0.0, 0.0];
-        limit_camera_step(&mut camera_zero_step, &[0], &[3], 1, 0.5);
-        assert_eq!(camera_zero_step, [0.5, 0.0, 0.0]);
-        let mut sphere_step = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0];
-        limit_camera_step(&mut sphere_step, &[0, 6], &[6, 2], 2, 0.5);
-        assert_eq!(&sphere_step[6..], &[0.5, 0.0]);
-
-        let observations = [crate::kernel::multi_view::AngularObservation::new(
-            0,
-            [0.0, 0.0, 1.0],
-        )];
-        let measurements = crate::kernel::multi_view::MultiViewMeasurements::Angular {
-            observations: &observations,
-            point_offsets: &[0, 1, 1],
-        };
-        let model = crate::kernel::multi_view::model::ObservationModel::from(measurements);
-        let inventory = [[3.0, 4.0, 0.0], [1.0e200, -1.0e200, 1.0e200]];
-        assert_eq!(
-            observed_scene_scale(&poses, &inventory, model, ScaleGauge::Free),
-            5.0
+    #[test]
+    fn lens_retraction_moves_only_the_free_prefix_of_free_groups() {
+        let cameras = [
+            RadialCamera::new(730.0, 0.08, -0.025),
+            RadialCamera::new(410.0, -0.03, 0.004),
+            RadialCamera::new(520.0, 0.01, 0.002),
+        ];
+        let mut candidates = [RadialCamera::new(1.0, 1.0, 1.0); 3];
+        let step = [9.0, 0.013, -0.004, 0.0007, -0.02];
+        retract(
+            VariableLayout {
+                offsets: &[],
+                pose_dimensions: &[],
+                intrinsic_offsets: &[0, 1, 4],
+                intrinsic_dimensions: &[0, 3, 1],
+                sensor_offsets: &[],
+                sensor_dimensions: &[],
+                pose_masks: &[],
+                #[cfg(feature = "faer")]
+                pose_variables: super::super::CameraPoseVariables::RotationAndTranslation,
+            },
+            GaugeState::new(ScaleGauge::Free, &[]),
+            &step,
+            &[],
+            &mut [],
+            Some((&cameras, &mut candidates)),
+            (&[], &mut []),
         );
+        let expected = RadialCamera::new(
+            cameras[1].focal * step[1].exp(),
+            cameras[1].k1 + step[2],
+            cameras[1].k2 + step[3],
+        );
+        assert_eq!(candidates[0], cameras[0]);
+        assert_eq!(candidates[1].focal.to_bits(), expected.focal.to_bits());
+        assert_eq!(candidates[1].k1.to_bits(), expected.k1.to_bits());
+        assert_eq!(candidates[1].k2.to_bits(), expected.k2.to_bits());
+        assert_eq!(
+            candidates[2].focal.to_bits(),
+            (cameras[2].focal * step[4].exp()).to_bits()
+        );
+        assert_eq!(candidates[2].k1.to_bits(), cameras[2].k1.to_bits());
+        assert_eq!(candidates[2].k2.to_bits(), cameras[2].k2.to_bits());
     }
 }

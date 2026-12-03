@@ -18,7 +18,9 @@ use openmvg_core::{CameraModel, PixelResidual, RunSeed};
 use openmvg_features::tracking::TrackSetError;
 
 use super::Reconstruction;
-use crate::model::{Landmark, Landmarks, ObservationSupport, PoseRecord, ViewRecord};
+use crate::model::{
+    IntrinsicPrior, Landmark, Landmarks, ObservationSupport, PoseRecord, ViewRecord,
+};
 use crate::workflow::run::SfmEngine;
 use crate::workspace::builder::SfmWorkspaceBuilder;
 use crate::{
@@ -42,6 +44,7 @@ pub struct ReconstructionParts {
     poses: Vec<(PoseId, WorldToCameraPose)>,
     points: Vec<PartPoint>,
     calibrated_intrinsics: bool,
+    intrinsic_priors: Option<Vec<IntrinsicPrior>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +70,7 @@ impl ReconstructionParts {
             poses: Vec::new(),
             points: Vec::new(),
             calibrated_intrinsics: false,
+            intrinsic_priors: None,
         }
     }
 
@@ -96,6 +100,16 @@ impl ReconstructionParts {
         self.calibrated_intrinsics = calibrated;
         self
     }
+
+    /// Set the focal-length prior each camera model started the run with, in camera-model
+    /// order. Every model is [`Trusted`](IntrinsicPrior::Trusted) without this call.
+    pub fn with_intrinsic_priors(
+        mut self,
+        priors: impl IntoIterator<Item = IntrinsicPrior>,
+    ) -> Self {
+        self.intrinsic_priors = Some(priors.into_iter().collect());
+        self
+    }
 }
 
 impl Reconstruction {
@@ -111,7 +125,8 @@ impl Reconstruction {
     ///
     /// Fails like [`crate::DatasetBuilder::build`] if the camera models or their assignment do
     /// not match the views. Otherwise fails with [`SfmError::InvalidInput`] if a view ID differs
-    /// from its position, a pose block is unknown or given twice, or, naming the point, if a
+    /// from its position, the intrinsic priors are not one per camera model, a pose block is
+    /// unknown or given twice, or, naming the point, if a
     /// point has fewer than two observations, observes a view twice, an unknown view, or an
     /// unregistered one, or has a non-finite position or pixel.
     pub fn try_from_parts(parts: ReconstructionParts) -> Result<Self> {
@@ -123,6 +138,7 @@ impl Reconstruction {
             poses,
             points,
             calibrated_intrinsics,
+            intrinsic_priors,
         } = parts;
         if let Some((index, view)) = views
             .iter()
@@ -172,14 +188,17 @@ impl Reconstruction {
             .map(FeatureSet::try_new)
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut workspace = SfmWorkspaceBuilder::new()
+        let mut builder = SfmWorkspaceBuilder::new()
             .root_seed(root_seed)
             .image_meta(views.iter().map(|view| view.meta.clone()))
             .camera_models(cameras)
             .view_intrinsics(views.iter().map(|view| view.intrinsic_id))
             .view_poses(views.iter().map(|view| view.pose_id))
-            .tracks(TrackSet::try_new(tracks)?, feature_sets)
-            .build()?;
+            .tracks(TrackSet::try_new(tracks)?, feature_sets);
+        if let Some(priors) = intrinsic_priors {
+            builder = builder.intrinsic_priors(priors);
+        }
+        let mut workspace = builder.build()?;
         for (pose, world_to_camera) in poses {
             let previous = workspace
                 .poses

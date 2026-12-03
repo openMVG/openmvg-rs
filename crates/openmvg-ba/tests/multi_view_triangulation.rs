@@ -8,12 +8,12 @@ use openmvg_ba::kernel::multi_view::{
     MultiViewObservationResidual, MultiViewTrackClassification, MultiViewTrackDiagnostics,
 };
 use openmvg_ba::kernel::{
-    PinholeCamera, RelativePose, multi_view::AngularObservation,
-    multi_view::CalibratedBundleAdjustmentProblem, multi_view::MultiViewBundleAdjustmentError,
-    multi_view::MultiViewMeasurements, multi_view::MultiViewTriangulationReport,
-    multi_view::PixelObservation, multi_view::ScaleGauge,
+    RelativePose, multi_view::AngularObservation, multi_view::CalibratedBundleAdjustmentProblem,
+    multi_view::MultiViewBundleAdjustmentError, multi_view::MultiViewMeasurements,
+    multi_view::MultiViewTriangulationReport, multi_view::PixelObservation, multi_view::ScaleGauge,
 };
 use openmvg_ba::numerics::refine::{Loss, NoiseModel, Options, RefinementStatus};
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
@@ -47,8 +47,8 @@ fn transform(pose: &RelativePose, point: &[f64; 3]) -> [f64; 3] {
 fn calibrated_pixel_and_angular_tracks_triangulate_without_map_mutation() {
     let poses = poses();
     let points = points();
-    let camera = PinholeCamera::new(700.0, 690.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(700.0, 690.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut pixels = Vec::new();
     let mut angular = Vec::new();
     let mut offsets = vec![0];
@@ -58,8 +58,8 @@ fn calibrated_pixel_and_angular_tracks_triangulate_without_map_mutation() {
             pixels.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * camera_point[0] / camera_point[2] + camera.cx,
-                    camera.fy * camera_point[1] / camera_point[2] + camera.cy,
+                    camera.focal_x() * camera_point[0] / camera_point[2] + camera.principal_x(),
+                    camera.focal_y() * camera_point[1] / camera_point[2] + camera.principal_y(),
                 ],
             ));
             angular.push(AngularObservation::new(camera_index, camera_point));
@@ -68,7 +68,7 @@ fn calibrated_pixel_and_angular_tracks_triangulate_without_map_mutation() {
     }
 
     for measurements in [
-        MultiViewMeasurements::Pixel {
+        MultiViewMeasurements::FixedPerspective {
             observations: &pixels,
             point_offsets: &offsets,
             cameras: &cameras,
@@ -159,8 +159,8 @@ fn triangulation_rejects_a_retained_subset_without_parallax() {
         RelativePose::new(IDENTITY, [0.8, 0.0, 0.0]),
     ];
     let points = points();
-    let camera = PinholeCamera::new(700.0, 700.0, 320.0, 240.0);
-    let cameras = [camera; 3];
+    let camera = PinholeCamera::try_new(700.0, 700.0, 320.0, 240.0).unwrap();
+    let cameras = vec![Camera::Pinhole(camera.clone()); 3];
     let mut observations = Vec::new();
     let mut offsets = vec![0];
     for point in &points {
@@ -169,14 +169,14 @@ fn triangulation_rejects_a_retained_subset_without_parallax() {
             observations.push(PixelObservation::new(
                 camera_index,
                 [
-                    camera.fx * value[0] / value[2] + camera.cx,
-                    camera.fy * value[1] / value[2] + camera.cy,
+                    camera.focal_x() * value[0] / value[2] + camera.principal_x(),
+                    camera.focal_y() * value[1] / value[2] + camera.principal_y(),
                 ],
             ));
         }
         offsets.push(observations.len());
     }
-    let measurements = MultiViewMeasurements::Pixel {
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,

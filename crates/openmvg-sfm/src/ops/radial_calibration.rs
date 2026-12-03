@@ -574,8 +574,7 @@ mod tests {
                     .pair_graph()
                     .pair_id(pair.first(), pair.second())
                     .unwrap();
-                workspace
-                    .matches
+                std::sync::Arc::make_mut(&mut workspace.matches)
                     .set(index.index(), PairMatches::try_new(pair, matches).unwrap())
                     .unwrap();
             }

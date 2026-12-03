@@ -5,15 +5,17 @@
 
 use super::*;
 use crate::PoseVariables;
-use crate::kernel::multi_view::sparse::api::RetainedCrossPrecision;
+use crate::kernel::RelativePose;
+use crate::kernel::multi_view::sparse::SparseTopology;
+use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, SparseCameraRankAssessment};
 use crate::kernel::multi_view::sparse::{
     IterativeSchurOptions, RetainedSchurMatvec, SparseWorkspaceOptions,
 };
 use crate::kernel::multi_view::{AngularObservation, PixelObservation};
-use crate::kernel::{PinholeCamera, RelativePose};
 #[cfg(feature = "unstable-internals")]
 use crate::numerics::refine::Loss;
 use nalgebra::{DMatrix, DVector, Matrix3, Rotation3, Vector3};
+use openmvg_core::camera::Camera;
 
 const CAMERA_DIMENSION: usize = 12;
 const FULL_DIMENSION: usize = 24;
@@ -38,12 +40,11 @@ fn pose(rotation_vector: Vector3<f64>, center: Vector3<f64>) -> RelativePose {
 
 // Independent projection and chart perturbation. Full uses Exp(w)R X+t+dt;
 // rotation-only uses Exp(w)R(X-C), with the initial C held. Free point columns
-// use the same documented dimensionless coordinate scale as the solver.
+// move in world units, as the solver's do.
 fn residuals(
     poses: &[RelativePose; 4],
     points: &[[f64; 3]; 8],
     observations: &[PixelObservation],
-    scale: f64,
     delta: &[f64; FULL_DIMENSION],
 ) -> DVector<f64> {
     DVector::from_fn(2 * observations.len(), |row, _| {
@@ -53,7 +54,7 @@ fn residuals(
         let mut x = Vector3::from(points[point_index]);
         if point_index >= FIXED_CONTROLS {
             let offset = CAMERA_DIMENSION + 3 * (point_index - FIXED_CONTROLS);
-            x += scale * Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
+            x += Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
         }
         let r = rotation(poses[camera]);
         let t = Vector3::from(poses[camera].translation);
@@ -61,9 +62,9 @@ fn residuals(
             0 => {
                 Rotation3::new(Vector3::new(delta[0], delta[1], delta[2])) * (r * x)
                     + t
-                    + scale * Vector3::new(delta[3], delta[4], delta[5])
+                    + Vector3::new(delta[3], delta[4], delta[5])
             }
-            1 => r * x + t + scale * Vector3::new(delta[6], delta[7], delta[8]),
+            1 => r * x + t + Vector3::new(delta[6], delta[7], delta[8]),
             2 => {
                 Rotation3::new(Vector3::new(delta[9], delta[10], delta[11]))
                     * (r * (x - center(poses[camera])))
@@ -83,7 +84,6 @@ fn normal_terms(
     poses: &[RelativePose; 4],
     points: &[[f64; 3]; 8],
     observations: &[PixelObservation],
-    scale: f64,
 ) -> (DMatrix<f64>, DVector<f64>) {
     let mut j = DMatrix::zeros(2 * observations.len(), FULL_DIMENSION);
     let h = 1.0e-6;
@@ -92,12 +92,12 @@ fn normal_terms(
         let mut minus = [0.0; FULL_DIMENSION];
         plus[column] = h;
         minus[column] = -h;
-        let derivative = (residuals(poses, points, observations, scale, &plus)
-            - residuals(poses, points, observations, scale, &minus))
+        let derivative = (residuals(poses, points, observations, &plus)
+            - residuals(poses, points, observations, &minus))
             / (2.0 * h);
         j.set_column(column, &derivative);
     }
-    let r = residuals(poses, points, observations, scale, &[0.0; FULL_DIMENSION]);
+    let r = residuals(poses, points, observations, &[0.0; FULL_DIMENSION]);
     (j.transpose() * &j, j.transpose() * r)
 }
 
@@ -154,8 +154,8 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         }
     }
     let offsets = [0, 4, 8, 12, 16, 20, 24, 28, 32];
-    let cameras = [PinholeCamera::new(430.0, 415.0, 13.0, -8.0); 4];
-    let measurements = MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::try_pinhole(430.0, 415.0, 13.0, -8.0).unwrap(); 4];
+    let measurements = MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -190,14 +190,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         x[1] += 0.018;
         x[2] -= 0.03;
     }
-    let scale = (initial_points
-        .iter()
-        .flat_map(|x| x.iter())
-        .map(|x| x * x)
-        .sum::<f64>()
-        / initial_points.len() as f64)
-        .sqrt();
-    let (h, g) = normal_terms(&initial_poses, &initial_points, &observations, scale);
+    let (h, g) = normal_terms(&initial_poses, &initial_points, &observations);
     let a = h
         .view((0, 0), (CAMERA_DIMENSION, CAMERA_DIMENSION))
         .into_owned();
@@ -244,16 +237,12 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         ),
     ];
     for (name, policy) in policies {
-        let mut workspace =
-            SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                4,
-                measurements,
-                ScaleGauge::Free,
-                fixed,
-                &masks,
-                policy,
-            )
-            .expect("mixed fixed-control/free-point topology");
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(4, measurements, ScaleGauge::Free, &masks)
+                .with_fixed_blocks(fixed),
+            policy,
+        )
+        .expect("mixed fixed-control/free-point topology");
         assert_eq!(workspace.camera_pose_masks(), &masks);
         let mut poses = initial_poses;
         let mut points = initial_points;
@@ -262,6 +251,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         let initial_report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -314,6 +304,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
             let result = refine_ba_multi_view_sparse_with_factors(
                 &mut poses,
                 &mut points,
+                &mut [],
                 wrong_family,
                 ScaleGauge::Free,
                 fixed,
@@ -334,11 +325,12 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
             };
             let masks_before = workspace.camera_pose_masks().to_vec();
             let information_before = workspace.core.values.clone();
-            // This valid truth state has camera zero at identity, so the old
-            // legacy validation would reach the partial-camera selection.
+            // Camera zero is at identity in this valid state, so the anchor check passes and
+            // only the partial pose masks can refuse the selection.
             let covariance = selected_marginal_covariances_ba_multi_view_sparse_with_factors(
                 &truth_poses,
                 &truth_points,
+                &[],
                 measurements,
                 ScaleGauge::Free,
                 fixed,
@@ -361,6 +353,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -412,8 +405,7 @@ fn mixed_masks_with_controls_and_free_points_match_dense_schur_and_recover_truth
                 "{name}: free point {point}"
             );
         }
-        let (final_h, final_g) =
-            normal_terms(&poses, &points, &observations, report.normalization_scale);
+        let (final_h, final_g) = normal_terms(&poses, &points, &observations);
         let expected_final_gradient = scaled_gradient(&final_h, &final_g);
         assert!(
             (report.gradient_inf_norm - expected_final_gradient).abs()

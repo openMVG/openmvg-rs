@@ -12,17 +12,17 @@
 //! pixels carry 0.5 px of noise (seed 5), 4 observations are wrong matches 40 px off, and the
 //! last three cameras and every point start a few centimeters off.
 //! Run: cargo run --release -p openmvg-ba --example robust_loss_and_gauge
-//! Expected: with the Cauchy loss exactly the 4 wrong matches stay beyond the loss scale and the
-//! cameras end within 5 cm of the truth, at least five times closer than with plain least
-//! squares.
+//! Expected: with the Cauchy loss exactly the 4 wrong matches stay beyond the 2 px loss scale
+//! (they sit 40 px off, and 0.5 px of noise keeps the good residuals within it), and the cameras
+//! end within 5 cm of the truth, at least five times closer than with plain least squares.
 //! Next: the "Accepting a result" section of the crate documentation; `openmvg-sfm` runs bundle
 //! adjustment inside every reconstruction.
 
 use nalgebra::{Point3, Rotation3, Vector2, Vector3};
 use openmvg_ba::{
     BundleAdjuster, BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem,
-    Gauge, IntrinsicVariables, NativeBundleAdjuster, Observability, PoseVariables, ResidualScale,
-    RobustLoss, Solution, SolveConfig, SolveStatus,
+    BundleView, Gauge, IntrinsicVariables, NativeBundleAdjuster, Observability, PoseVariables,
+    ResidualScale, RobustLoss, Solution, SolveConfig, SolveStatus,
 };
 use openmvg_core::camera::{Camera, CameraModel};
 use openmvg_core::model::{CameraIntrinsics, WorldToCameraPose};
@@ -55,9 +55,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Noisy pixels, and four wrong matches 40 px off.
     let mut rng = AlgorithmRng::new(RunSeed::from_u64(5));
     let mut observations = Vec::new();
-    for (pose, camera_pose) in truth.iter().enumerate() {
-        for (point, position) in points.iter().enumerate() {
-            let pixel = camera.project(&camera_pose.project_to_camera(position).coords)?;
+    for (view_index, pose) in truth.iter().enumerate() {
+        for (point_index, point) in points.iter().enumerate() {
+            let pixel = camera.project(&pose.project_to_camera(point).coords)?;
             let noise = Vector2::new(rng.standard_normal_f32(), rng.standard_normal_f32());
             let mut pixel = pixel + 0.5 * noise.cast::<f64>();
             // The epipolar lines run nearly horizontally here, so the wrong matches move
@@ -66,7 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if WRONG.contains(&observations.len()) {
                 pixel.y += 40.0;
             }
-            observations.push(BundleObservation::try_new(pose, 0, point, pixel)?);
+            // View `i` is taken from pose `i`.
+            observations.push(BundleObservation::try_new(view_index, point_index, pixel)?);
         }
     }
 
@@ -85,6 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| BundlePoint::try_new(p + Vector3::new(0.04, 0.03, -0.05)));
     let starts = starts.collect::<Result<Vec<_>, _>>()?;
     let lens = BundleIntrinsic::try_new(intrinsic, IntrinsicVariables::FIXED)?;
+    let views: Vec<_> = (0..poses.len())
+        .map(|pose| BundleView::new(pose, 0))
+        .collect();
     let distance = (truth[1].center() - truth[0].center()).norm();
     let gauge = Gauge::FixedBaseline {
         first: 0,
@@ -95,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let problem = BundleProblem::builder(
             poses.clone(),
             vec![lens.clone()],
+            views.clone(),
             starts.clone(),
             observations.clone(),
         );
@@ -128,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let residuals = robust.observation_residuals(&problem)?;
     let beyond: Vec<_> = (0..residuals.len())
-        .filter(|&index| residuals[index] > Some(scale))
+        .filter(|&index| residuals[index].is_some_and(|residual| residual > scale))
         .collect();
     assert_eq!(
         beyond, WRONG,

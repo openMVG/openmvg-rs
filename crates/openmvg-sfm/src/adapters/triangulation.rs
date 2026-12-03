@@ -1,20 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Track triangulation adapters: robust camera-model-aware consensus and a clean-data DLT path.
+//! Track triangulation adapter: camera-model-aware robust consensus, with a clean-data preset
+//! that fits every observation.
 
-use std::collections::BTreeMap;
-
-use nalgebra::Matrix3;
-use openmvg_core::{
-    AngularThreshold,
-    camera::{Camera, CameraModel, PinholeCamera},
-    model::{EstimationError, ViewId, WorldToCameraPose},
-};
+use openmvg_core::{AngularThreshold, model::EstimationError};
 use openmvg_geometry::triangulation::{
     ConsensusConfig, ConsensusThreshold, PairHypothesisBudget, ResolvedTrackObservation,
-    TrackTriangulationConfig, TrackTriangulationRejection, TrackTriangulator, TriangulationConfig,
-    TriangulationError, TriangulationMethod, TriangulationPolicy, triangulate as triangulate_point,
+    TrackTriangulationConfig, TrackTriangulationRejection, TrackTriangulator, TriangulationError,
+    TriangulationPolicy,
 };
 
 use crate::backends::{
@@ -22,130 +16,6 @@ use crate::backends::{
     Triangulator,
 };
 use crate::{Result, SfmError};
-
-/// DLT triangulation adapter that fits every supplied observation.
-///
-/// It cannot remove contaminated track members, so it suits clean data. Prefer
-/// [`TrackTriangulatorAdapter::default`] for camera-model-aware robust consensus.
-#[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-pub struct DltTriangulator {
-    config: TriangulationConfig,
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-impl DltTriangulator {
-    /// Creates a DLT triangulator with the given solver configuration.
-    pub fn new(config: TriangulationConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl Default for DltTriangulator {
-    fn default() -> Self {
-        Self::new(TriangulationConfig::default())
-    }
-}
-
-impl Triangulator for DltTriangulator {
-    fn triangulate(
-        &self,
-        observations: &[PosedPixelObservation<'_>],
-    ) -> Result<TriangulationVerdict> {
-        // DLT is a perspective-only compatibility path. Brown pixels are
-        // unprojected once and reprojected through their underlying pinhole model; fisheye
-        // and spherical tracks must use `TrackTriangulatorAdapter`.
-        let solver_observations: Vec<_> = observations
-            .iter()
-            .map(|observation| {
-                let (pinhole, distorted) = perspective_pinhole(observation.camera)?;
-                let xy =
-                    if distorted {
-                        let bearing = observation.camera.unproject(&observation.xy).map_err(
-                            |error| {
-                                SfmError::InvalidInput(format!(
-                                    "DLT triangulation could not unproject a Brown pixel: {error}"
-                                ))
-                            },
-                        )?;
-                        pinhole.project(&bearing).map_err(|error| {
-                            SfmError::InvalidInput(format!(
-                                "DLT triangulation could not form a virtual pinhole pixel: {error}"
-                            ))
-                        })?
-                    } else {
-                        observation.xy
-                    };
-                Ok((observation.view, xy))
-            })
-            .collect::<Result<_>>()?;
-        let poses: BTreeMap<ViewId, WorldToCameraPose> = observations
-            .iter()
-            .map(|observation| (observation.view, observation.pose.clone()))
-            .collect();
-        let intrinsics: BTreeMap<ViewId, Matrix3<f64>> = observations
-            .iter()
-            .map(|observation| {
-                perspective_pinhole(observation.camera)
-                    .map(|(pinhole, _)| {
-                        pinhole
-                            .intrinsic_matrix()
-                            .map(|matrix| (observation.view, matrix))
-                            .ok_or_else(|| {
-                                SfmError::InvalidInput(
-                                    "perspective camera did not expose an intrinsic matrix"
-                                        .to_owned(),
-                                )
-                            })
-                    })
-                    .and_then(|result| result)
-            })
-            .collect::<Result<_>>()?;
-
-        let result = match triangulate_point(
-            TriangulationMethod::Dlt,
-            &solver_observations,
-            &poses,
-            &intrinsics,
-            &self.config,
-        ) {
-            Ok(result) => result,
-            Err(error) => return map_operator_error(error),
-        };
-
-        let mut residual_sum = 0.0;
-        for observation in observations {
-            let camera_point = observation.pose.project_to_camera(&result.point);
-            let projected = match observation.camera.project(&camera_point.coords) {
-                Ok(projected) => projected,
-                Err(_) => {
-                    return Ok(TriangulationVerdict::Rejected(
-                        TriangulationRejectReason::ProjectionDomain,
-                    ));
-                }
-            };
-            residual_sum += crate::ops::reconstruction::camera_pixel_residual(
-                observation.camera,
-                projected,
-                observation.xy,
-            );
-        }
-
-        Ok(TriangulatedLandmark {
-            point: result.point,
-            reprojection_error: openmvg_core::PixelResidual::try_new(
-                residual_sum / observations.len() as f64,
-            )
-            .map_err(|_| {
-                SfmError::InvalidInput("triangulation produced an invalid pixel residual".into())
-            })?,
-            supporting_observation_indices: (0..solver_observations.len())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        }
-        .into())
-    }
-}
 
 /// Camera-model-aware track triangulation for pipeline tracks.
 #[derive(Debug, Clone)]
@@ -234,22 +104,6 @@ impl Triangulator for TrackTriangulatorAdapter {
             supporting_observation_indices: result.inlier_indices.into_boxed_slice(),
         }
         .into())
-    }
-}
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-fn perspective_pinhole(camera: &Camera) -> Result<(&PinholeCamera, bool)> {
-    match camera {
-        Camera::Pinhole(pinhole) => Ok((pinhole, false)),
-        Camera::BrownConrady(brown) => Ok((brown.pinhole(), true)),
-        Camera::Fisheye(_) => Err(SfmError::UnsupportedCameraModel {
-            context: "DLT triangulation",
-            camera_model: "fisheye",
-        }),
-        Camera::Spherical(_) => Err(SfmError::UnsupportedCameraModel {
-            context: "DLT triangulation",
-            camera_model: "spherical",
-        }),
     }
 }
 

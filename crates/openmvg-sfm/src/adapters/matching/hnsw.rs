@@ -3,19 +3,22 @@
 
 //! HNSW backend: approximate nearest-neighbor search over a per-image graph index.
 
-use openmvg_features::matching::{DistanceMetric, FilteredMatch};
+use openmvg_features::matching::{DistanceMetric, FilteredMatch, MatcherError};
 use openmvg_features::matching::{HnswConfig, HnswMatcher, MatchAcceptance};
 use openmvg_features::matching::{SquaredL2Distance, SquaredL2DistanceU8};
 
 use super::{
     descriptor_slices_f32, descriptor_slices_u8, filtered_matches_to_pipeline, prepare_pair_views,
-    prepared_view,
+    prepared_view, reject_binary_descriptors,
 };
 use crate::backends::PairContext;
 use crate::backends::{PairMatcherPreparation, PreparedPairMatcher};
 use crate::two_view::PairMatches;
 use crate::{Result, SfmError};
 use openmvg_features::model::ExtractedFeatures;
+
+/// Name of the adapter's HNSW backend in errors.
+const MATCHER_NAME: &str = "HNSW matching";
 
 const HNSW_INDEX_SEED_DOMAIN: &str = "pipeline/pair-matcher-preparation/v1";
 
@@ -27,14 +30,19 @@ pub(super) struct HnswOptions {
     pub(super) acceptance: MatchAcceptance,
 }
 
+/// One image's descriptors, rows of `dimension` values stored back to back in the feature store,
+/// and the index over them when a pair queries the image. The index borrows the descriptors, and
+/// each pair lists the rows it queries.
 enum PreparedHnswImage<'a> {
     U8 {
-        descriptors: Vec<&'a [u8]>,
-        index: Option<HnswMatcher<u8, SquaredL2DistanceU8>>,
+        descriptors: &'a [u8],
+        dimension: usize,
+        index: Option<HnswMatcher<'a, u8, SquaredL2DistanceU8>>,
     },
     F32 {
-        descriptors: Vec<&'a [f32]>,
-        index: Option<HnswMatcher<f32, SquaredL2Distance>>,
+        descriptors: &'a [f32],
+        dimension: usize,
+        index: Option<HnswMatcher<'a, f32, SquaredL2Distance>>,
     },
 }
 
@@ -43,27 +51,61 @@ pub(super) struct PreparedHnswMatcher<'a> {
     options: HnswOptions,
 }
 
+/// Views whose index a selected pair queries: image i queries image j's index, and only the
+/// reciprocal test queries i's.
+fn indexed_views(ctx: PairMatcherPreparation<'_>, acceptance: MatchAcceptance) -> Vec<bool> {
+    let mut indexed = vec![false; ctx.features().slot_count()];
+    for pair in ctx.pairs() {
+        indexed[pair.second().index()] = true;
+        if acceptance == MatchAcceptance::Reciprocal {
+            indexed[pair.first().index()] = true;
+        }
+    }
+    indexed
+}
+
+/// Upper estimate of the bytes a [`PreparedHnswMatcher`] holds for `ctx`: the links of every
+/// index. The descriptors stay in the feature store.
+pub(super) fn prepared_memory_bytes(
+    ctx: PairMatcherPreparation<'_>,
+    acceptance: MatchAcceptance,
+) -> usize {
+    let features = ctx.features();
+    let indexed = indexed_views(ctx, acceptance);
+    let mut bytes = indexed
+        .len()
+        .saturating_mul(size_of::<Option<PreparedHnswImage<'_>>>());
+    for (index, &is_indexed) in indexed.iter().enumerate() {
+        if !is_indexed {
+            continue;
+        }
+        let count = features
+            .get(crate::ViewId::new(index))
+            .map_or(0, |view_features| view_features.descriptors().len());
+        if count >= 2 {
+            // The links do not depend on the descriptor type.
+            bytes = bytes.saturating_add(
+                HnswMatcher::<u8, SquaredL2DistanceU8>::estimate_index_memory_bytes(count),
+            );
+        }
+    }
+    bytes
+}
+
 impl<'a> PreparedHnswMatcher<'a> {
     pub(super) fn new(ctx: PairMatcherPreparation<'a>, options: HnswOptions) -> Result<Self> {
         let root_seed = ctx.root_seed();
-        // Image i queries image j's index; only the reciprocal test queries i's.
-        let mut indexed = vec![false; ctx.features().slot_count()];
-        for pair in ctx.pairs() {
-            indexed[pair.second().index()] = true;
-            if options.acceptance == MatchAcceptance::Reciprocal {
-                indexed[pair.first().index()] = true;
-            }
-        }
-
+        let indexed = indexed_views(ctx, options.acceptance);
         let images = prepare_pair_views(ctx, |view, view_features| {
             let is_indexed = indexed[view.index()];
             let descriptors = view_features.descriptors();
             if let Some((data, dimension)) = descriptors.as_u8() {
-                let descriptors = descriptor_slices_u8(data, dimension)?;
+                let count = descriptor_slices_u8(data, dimension)?.len();
                 let index = is_indexed
                     .then(|| {
                         build_hnsw_index::<u8, SquaredL2DistanceU8>(
-                            &descriptors,
+                            count,
+                            |index| index.build_borrowed(data, dimension),
                             options.ef_construction,
                             options.ef_search,
                             view,
@@ -72,13 +114,18 @@ impl<'a> PreparedHnswMatcher<'a> {
                     })
                     .transpose()?
                     .flatten();
-                Ok(PreparedHnswImage::U8 { descriptors, index })
+                Ok(PreparedHnswImage::U8 {
+                    descriptors: data,
+                    dimension,
+                    index,
+                })
             } else if let Some((data, dimension)) = descriptors.as_f32() {
-                let descriptors = descriptor_slices_f32(data, dimension)?;
+                let count = descriptor_slices_f32(data, dimension)?.len();
                 let index = is_indexed
                     .then(|| {
                         build_hnsw_index::<f32, SquaredL2Distance>(
-                            &descriptors,
+                            count,
+                            |index| index.build_borrowed(data, dimension),
                             options.ef_construction,
                             options.ef_search,
                             view,
@@ -87,11 +134,15 @@ impl<'a> PreparedHnswMatcher<'a> {
                     })
                     .transpose()?
                     .flatten();
-                Ok(PreparedHnswImage::F32 { descriptors, index })
+                Ok(PreparedHnswImage::F32 {
+                    descriptors: data,
+                    dimension,
+                    index,
+                })
             } else {
-                Err(SfmError::InvalidInput(
-                    "HNSW requires matching u8 or f32 descriptor storage".to_owned(),
-                ))
+                Err(SfmError::UnsupportedBinaryDescriptors {
+                    matcher: MATCHER_NAME,
+                })
             }
         })?;
 
@@ -99,18 +150,20 @@ impl<'a> PreparedHnswMatcher<'a> {
     }
 }
 
-fn build_hnsw_index<T, Met>(
-    descriptors: &[&[T]],
+/// Index `count` descriptors with `build`, or `None` below two descriptors.
+fn build_hnsw_index<'a, T, Met>(
+    count: usize,
+    build: impl FnOnce(&mut HnswMatcher<'a, T, Met>) -> std::result::Result<(), MatcherError>,
     ef_construction: usize,
     ef_search: usize,
     view: crate::ViewId,
     root_seed: crate::RunSeed,
-) -> Result<Option<HnswMatcher<T, Met>>>
+) -> Result<Option<HnswMatcher<'a, T, Met>>>
 where
     T: Copy + Send + Sync + 'static,
     Met: DistanceMetric<T> + Default + Send + Sync,
 {
-    if descriptors.len() < 2 {
+    if count < 2 {
         return Ok(None);
     }
     let mut index = HnswMatcher::<T, Met>::with_config(hnsw_config(
@@ -119,7 +172,7 @@ where
         view,
         root_seed,
     ));
-    index.build(descriptors).map_err(|err| {
+    build(&mut index).map_err(|err| {
         SfmError::InvalidInput(format!(
             "HNSW build failed for view {}: {err}",
             view.index()
@@ -150,33 +203,37 @@ impl PreparedPairMatcher for PreparedHnswMatcher<'_> {
             (
                 PreparedHnswImage::U8 {
                     descriptors: descriptors_i,
+                    dimension: dimension_i,
                     index: index_i,
                 },
                 PreparedHnswImage::U8 {
                     descriptors: descriptors_j,
+                    dimension: dimension_j,
                     index: index_j,
                 },
             ) => match_hnsw_indexes(
                 index_i.as_ref(),
-                descriptors_i,
+                &descriptor_slices_u8(descriptors_i, *dimension_i)?,
                 index_j.as_ref(),
-                descriptors_j,
+                &descriptor_slices_u8(descriptors_j, *dimension_j)?,
                 self.options,
             )?,
             (
                 PreparedHnswImage::F32 {
                     descriptors: descriptors_i,
+                    dimension: dimension_i,
                     index: index_i,
                 },
                 PreparedHnswImage::F32 {
                     descriptors: descriptors_j,
+                    dimension: dimension_j,
                     index: index_j,
                 },
             ) => match_hnsw_indexes(
                 index_i.as_ref(),
-                descriptors_i,
+                &descriptor_slices_f32(descriptors_i, *dimension_i)?,
                 index_j.as_ref(),
-                descriptors_j,
+                &descriptor_slices_f32(descriptors_j, *dimension_j)?,
                 self.options,
             )?,
             _ => {
@@ -191,9 +248,9 @@ impl PreparedPairMatcher for PreparedHnswMatcher<'_> {
 
 /// Match image i against image j's index; the reciprocal test queries i's.
 fn match_hnsw_indexes<T, Met>(
-    index_i: Option<&HnswMatcher<T, Met>>,
+    index_i: Option<&HnswMatcher<'_, T, Met>>,
     slices_i: &[&[T]],
-    index_j: Option<&HnswMatcher<T, Met>>,
+    index_j: Option<&HnswMatcher<'_, T, Met>>,
     slices_j: &[&[T]],
     options: HnswOptions,
 ) -> Result<Vec<FilteredMatch>>
@@ -235,9 +292,10 @@ where
     if !options.acceptance.can_match(slices_i.len(), slices_j.len()) {
         return Ok(Vec::new());
     }
-    let index = |slices, view| {
+    let index = |slices: &[&[T]], view| {
         build_hnsw_index::<T, Met>(
-            slices,
+            slices.len(),
+            |index| index.build(slices),
             options.ef_construction,
             options.ef_search,
             view,
@@ -266,6 +324,8 @@ pub(super) fn match_hnsw_features(
     root_seed: crate::RunSeed,
     options: HnswOptions,
 ) -> Result<Vec<FilteredMatch>> {
+    reject_binary_descriptors(fi.descriptors(), MATCHER_NAME)?;
+    reject_binary_descriptors(fj.descriptors(), MATCHER_NAME)?;
     match (fi.descriptors().as_u8(), fj.descriptors().as_u8()) {
         (Some((data_i, dim_i)), Some((data_j, dim_j))) => query_hnsw::<u8, SquaredL2DistanceU8>(
             &descriptor_slices_u8(data_i, dim_i)?,

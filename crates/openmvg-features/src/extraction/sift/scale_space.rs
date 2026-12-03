@@ -216,14 +216,11 @@ pub(super) fn decimate_2x(img: &GrayImage) -> GrayImage {
 // ============================================================================
 
 pub(super) fn compute_dogs(octave: &GaussianOctave) -> DogOctave {
-    let n = octave.slices.len();
-    assert!(
-        n >= 2,
-        "need at least 2 Gaussian slices to compute DoG, got {n}"
-    );
-
-    let slices: Vec<GrayImage> = (0..n - 1)
-        .map(|s| &octave.slices[s + 1] - &octave.slices[s])
+    // An octave holds `num_scales + 3 >= 4` slices; `windows` needs no such bound.
+    let slices: Vec<GrayImage> = octave
+        .slices
+        .windows(2)
+        .map(|pair| &pair[1] - &pair[0])
         .collect();
 
     DogOctave {

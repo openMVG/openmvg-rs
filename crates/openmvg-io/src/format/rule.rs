@@ -98,6 +98,8 @@ rules! {
     CameraPrefix => "camera.prefix",
     /// A spherical camera's image size is not `width = 2 * height`.
     CameraSphericalSize => "camera.spherical_size",
+    /// A camera's `intrinsics_source` is not a known source, or a spherical camera has one.
+    CameraIntrinsicsSource => "camera.intrinsics_source",
     /// An image path is not a relative POSIX path below the image root.
     ViewsImagePath => "views.image_path",
     /// Two views name the same image.

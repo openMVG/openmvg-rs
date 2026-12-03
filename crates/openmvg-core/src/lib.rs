@@ -22,7 +22,7 @@
 //! ```toml
 //! [dependencies]
 //! nalgebra = "0.35"
-//! openmvg-core = "0.1"
+//! openmvg-core = "0.2"
 //! ```
 //!
 //! ## Example

@@ -1,0 +1,4 @@
+{
+  "rule": "hash.content",
+  "description": "a 0.1-draft dataset's content_hash was computed with 0.2 in manifest_core"
+}

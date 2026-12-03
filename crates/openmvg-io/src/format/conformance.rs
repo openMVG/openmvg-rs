@@ -5,13 +5,16 @@
 //!
 //! A valid vector must pass every rule and recompute the hashes in its manifest; an
 //! invalid vector must break exactly the one rule its `expected.json` names. The writer must
-//! publish every valid vector again with the same hashes.
+//! publish every valid vector again with the same hashes. A vector of an earlier version reads
+//! as the current version, with the `upgraded` hashes that its `expected.json` records (§3.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::json::Json;
+use super::manifest::TableEntry;
+use super::version::Version;
 use super::write::{ManifestFields, write};
 use super::*;
 use crate::Error;
@@ -49,9 +52,39 @@ fn name(vector: &Path) -> String {
     vector.file_name().unwrap().to_string_lossy().into_owned()
 }
 
+/// Table hashes by name, and the content hash, in hexadecimal.
+type Hashes = (BTreeMap<String, String>, String);
+
+fn hashes(manifest: &Manifest) -> Hashes {
+    let tables = manifest
+        .tables
+        .iter()
+        .map(|t| (t.name.clone(), hash::hex(&t.hash)))
+        .collect();
+    (tables, hash::hex(&manifest.content_hash))
+}
+
+/// The hashes of a valid vector as read: those of its manifest, or for a vector of an earlier
+/// version, the `upgraded` hashes of its `expected.json`.
+fn read_hashes(vector: &Path, manifest: &Manifest) -> Hashes {
+    let Some(upgraded) = expected(vector).get("upgraded").cloned() else {
+        return hashes(manifest);
+    };
+    let Some(Json::Object(tables)) = upgraded.get("tables") else {
+        panic!("valid/{}: upgraded has no tables", name(vector));
+    };
+    let tables = tables
+        .iter()
+        .map(|(table, hash)| (table.clone(), hash.as_str().unwrap().to_owned()))
+        .collect();
+    let content = upgraded.get("content_hash").and_then(Json::as_str).unwrap();
+    (tables, content.to_owned())
+}
+
 #[test]
 fn valid_vectors_conform_and_ignore_physical_encoding() {
     let mut manifests = BTreeMap::new();
+    let mut earlier = 0;
     for vector in vectors("valid") {
         let loaded = load(&vector);
         assert!(
@@ -60,9 +93,33 @@ fn valid_vectors_conform_and_ignore_physical_encoding() {
             name(&vector),
             loaded.violations
         );
-        manifests.insert(name(&vector), loaded.manifest.unwrap());
+        // The tables as read, in the current version, hash as expected.
+        let manifest = loaded.manifest.unwrap();
+        let mut current = Manifest {
+            version: Version::CURRENT,
+            tables: loaded
+                .tables
+                .iter()
+                .map(|(table, values)| TableEntry {
+                    name: table.clone(),
+                    rows: values.rows as u64,
+                    hash: hash::table_hash(values),
+                })
+                .collect(),
+            ..manifest.clone()
+        };
+        current.content_hash = current.recomputed_content_hash();
+        assert_eq!(
+            hashes(&current),
+            read_hashes(&vector, &manifest),
+            "valid/{}",
+            name(&vector)
+        );
+        earlier += usize::from(manifest.version != Version::CURRENT);
+        manifests.insert(name(&vector), manifest);
     }
     if !manifests.is_empty() {
+        assert!(earlier > 0, "no valid vector of an earlier version");
         assert_eq!(
             manifests["reconstruction"],
             manifests["reconstruction_plain"]
@@ -107,13 +164,13 @@ fn writer_republishes_every_valid_vector_with_the_same_hashes() {
         let source = loaded.manifest.clone().unwrap();
         let target = scratch.path().join(format!("{i}.omvg"));
         let written = write(&target, loaded.tables, &options(&source)).unwrap();
+        assert_eq!(written.version, Version::CURRENT);
         assert_eq!(
-            written.content_hash,
-            source.content_hash,
+            hashes(&written),
+            read_hashes(&vector, &source),
             "valid/{}",
             name(&vector)
         );
-        assert_eq!(written.tables, source.tables, "valid/{}", name(&vector));
         let found = check(&target);
         assert!(
             found.is_empty(),

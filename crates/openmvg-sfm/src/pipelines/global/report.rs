@@ -209,13 +209,6 @@ pub enum GlobalNoReconstructionReason {
         /// Backend failure with kind `ResourceExhausted`.
         failure: BaBackendFailure,
     },
-    /// The common fixed-rotation BA backend deferred every global route before execution.
-    FixedRotationPreflight {
-        /// Candidate whose preflight was deferred on the workspace limit.
-        candidate: GlobalCandidate,
-        /// Preflight decision and problem measurements.
-        report: Box<BaPreflightReport>,
-    },
     /// Preliminary rotations fitted the conditioned graph but conflicted with the complete
     /// verified relative-rotation evidence, so translation/triangulation were not attempted. The
     /// full typed evidence lives once in [`GlobalSfmReport::rotation_preflight`].

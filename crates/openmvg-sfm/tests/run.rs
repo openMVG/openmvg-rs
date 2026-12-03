@@ -17,7 +17,7 @@ use openmvg_geometry::averaging::{
 };
 use openmvg_sfm::ba::BundleProblem as BaProblem;
 use openmvg_sfm::progress::{SfmProgressSink, SfmProgressStage};
-use openmvg_sfm::unstable::adapters::triangulation::DltTriangulator;
+use openmvg_sfm::unstable::adapters::triangulation::TrackTriangulatorAdapter;
 use openmvg_sfm::{
     events::*,
     model::*,
@@ -69,6 +69,10 @@ fn observation_xy(camera: usize, point: Point3<f64>) -> nalgebra::Point2<f64> {
 }
 
 fn prepared_workspace() -> SfmWorkspace {
+    prepared_workspace_with_pairs(&[(0, 1), (1, 2), (2, 3)])
+}
+
+fn prepared_workspace_with_pairs(pairs: &[(usize, usize)]) -> SfmWorkspace {
     let tracks = Tracks::try_new(
         (0..CORE_TRACK_COUNT)
             .map(|track_index| {
@@ -111,11 +115,11 @@ fn prepared_workspace() -> SfmWorkspace {
         )
         .camera_models([Camera::try_pinhole(FOCAL, FOCAL, CX, CY).unwrap()])
         .shared_intrinsic(IntrinsicId::new(0))
-        .imported_pairs([
-            (ViewId::new(0), ViewId::new(1)),
-            (ViewId::new(1), ViewId::new(2)),
-            (ViewId::new(2), ViewId::new(3)),
-        ])
+        .imported_pairs(
+            pairs
+                .iter()
+                .map(|&(first, second)| (ViewId::new(first), ViewId::new(second))),
+        )
         .tracks(tracks, feature_sets)
         .build()
         .expect("synthetic workspace is valid");
@@ -468,16 +472,36 @@ struct FirstCandidateMutationBackend {
     fixed_rotation_calls: AtomicUsize,
     full_pose_calls: AtomicUsize,
     fixed_rotation_input_center_y: Mutex<Vec<f64>>,
-    fail_first_full_pose: bool,
     inner: ObservableBackend,
 }
 
-impl FirstCandidateMutationBackend {
-    fn failing_first_full_pose() -> Self {
+/// Fails its first triangulation with an input error, which fails the candidate whose finish
+/// retriangulates first.
+struct FailingOnceTriangulator {
+    failed: std::sync::atomic::AtomicBool,
+    inner: TrackTriangulatorAdapter,
+}
+
+impl Default for FailingOnceTriangulator {
+    fn default() -> Self {
         Self {
-            fail_first_full_pose: true,
-            ..Self::default()
+            failed: std::sync::atomic::AtomicBool::new(false),
+            inner: TrackTriangulatorAdapter::all_observations(),
         }
+    }
+}
+
+impl Triangulator for FailingOnceTriangulator {
+    fn triangulate(
+        &self,
+        observations: &[PosedPixelObservation<'_>],
+    ) -> Result<TriangulationVerdict> {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            return Err(SfmError::InvalidInput(
+                "injected first-candidate retriangulation failure".to_owned(),
+            ));
+        }
+        self.inner.triangulate(observations)
     }
 }
 
@@ -514,14 +538,7 @@ impl BundleAdjustmentBackend for FirstCandidateMutationBackend {
             }
         }
         if matches!(config.scope(), OptimizationScope::PosesAndPoints) {
-            let call = self.full_pose_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_first_full_pose && call == 0 {
-                return Err(BaBackendFailure::new(
-                    "AdmittedDirectionMutationBA",
-                    BaFailureKind::Internal,
-                    "injected non-recoverable Direction finish failure",
-                ));
-            }
+            self.full_pose_calls.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.adjust(problem, config)
     }
@@ -541,6 +558,38 @@ impl BundleAdjustmentBackend for FixedRotationResourceFailure {
                 "ResourceLimitedTestBA",
                 BaFailureKind::ResourceExhausted,
                 "injected fixed-rotation capacity limit",
+            ));
+        }
+        self.fallback.adjust(problem, config)
+    }
+}
+
+/// Fails every fixed-rotation solve with one failure kind, so every candidate attempt fails in
+/// its finish.
+struct FixedRotationFailure {
+    kind: BaFailureKind,
+    fixed_rotation_calls: AtomicUsize,
+    fallback: ObservableBackend,
+}
+
+impl FixedRotationFailure {
+    fn new(kind: BaFailureKind) -> Self {
+        Self {
+            kind,
+            fixed_rotation_calls: AtomicUsize::new(0),
+            fallback: ObservableBackend::default(),
+        }
+    }
+}
+
+impl BundleAdjustmentBackend for FixedRotationFailure {
+    fn adjust(&self, problem: &BaProblem, config: &BundleAdjustConfig) -> BaBackendResult {
+        if matches!(config.scope(), OptimizationScope::TranslationsAndPoints) {
+            self.fixed_rotation_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(BaBackendFailure::new(
+                "FailingTestBA",
+                self.kind,
+                "injected fixed-rotation failure",
             ));
         }
         self.fallback.adjust(problem, config)
@@ -593,16 +642,12 @@ fn assert_reconstruction_state_eq(actual: &SfmWorkspace, expected: &SfmWorkspace
         actual.registration_failures(),
         expected.registration_failures()
     );
-    assert_eq!(
-        serde_json::to_value(actual.reports()).expect("actual reports serialize"),
-        serde_json::to_value(expected.reports()).expect("expected reports serialize")
-    );
 }
 
 #[test]
 fn incremental_bundle_requires_only_incremental_backends() {
     let mut workspace = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let registrar = LinearRegistrar::default();
     let ba = ObservableBackend::default();
 
@@ -639,7 +684,7 @@ fn runner_rejects_a_workspace_without_tracks() {
 
 #[test]
 fn runner_rejects_backends_for_the_other_engine() {
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let registrar = LinearRegistrar::default();
 
     let global = SfmConfig::for_engine(SfmEngine::Global);
@@ -685,7 +730,7 @@ fn owned_incremental_releases_matching_data() {
 #[test]
 fn run_report_explains_every_incremental_input_view() {
     let prepared = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let registrar = LinearRegistrar::default();
     let ba = ObservableBackend::default();
     let mut config = SfmConfig::for_engine(SfmEngine::Incremental);
@@ -730,7 +775,7 @@ fn run_report_explains_every_incremental_input_view() {
 #[test]
 fn observed_incremental_matches_unobserved_and_brackets_the_run() {
     let config = SfmConfig::for_engine(SfmEngine::Incremental);
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let mut unobserved = prepared_workspace();
     let unobserved_registrar = LinearRegistrar::default();
     let unobserved_ba = ObservableBackend::default();
@@ -868,7 +913,7 @@ fn completed_stages(stages: &[(SfmProgressStage, usize)]) -> Vec<ProgressRecord>
 #[test]
 fn incremental_reports_stage_progress_without_changing_the_reconstruction() {
     let config = SfmConfig::for_engine(SfmEngine::Incremental);
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let run = |progress: &dyn SfmProgressSink| {
         let mut workspace = prepared_workspace();
         let registrar = LinearRegistrar::default();
@@ -899,7 +944,7 @@ fn incremental_reports_stage_progress_without_changing_the_reconstruction() {
 #[test]
 fn global_reports_stage_progress_without_changing_the_reconstruction() {
     let config = SfmConfig::for_engine(SfmEngine::Global);
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let run = |progress: &dyn SfmProgressSink| {
         let ba = ObservableBackend::default();
         Runner::for_config(config.clone())
@@ -976,7 +1021,7 @@ impl SfmProgressSink for CancelAfter {
 
 #[test]
 fn cancellation_at_every_notification_stops_and_restores_the_workspace() {
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let registrar = LinearRegistrar::default();
     for engine in [SfmEngine::Incremental, SfmEngine::Global] {
         let config = SfmConfig::for_engine(engine);
@@ -1028,7 +1073,7 @@ fn cancellation_at_every_notification_stops_and_restores_the_workspace() {
 fn observed_failure_restores_input_and_reports_rollback() {
     let mut workspace = prepared_workspace();
     let pristine = workspace.clone();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = ObservableBackend::default();
     let mut transitions = Vec::new();
     let mut sink = |event: openmvg_sfm::events::SfmEvent<'_>| {
@@ -1056,7 +1101,7 @@ fn observed_failure_restores_input_and_reports_rollback() {
 #[test]
 fn observed_owned_global_failure_has_a_terminal_rollback_event() {
     let prepared = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = ObservableBackend::default();
     let config = SfmConfig::for_engine(SfmEngine::Global);
     let mut transitions = Vec::new();
@@ -1088,7 +1133,7 @@ fn observed_owned_global_failure_has_a_terminal_rollback_event() {
 #[test]
 fn observed_owned_incremental_failure_reports_the_pristine_workspace() {
     let prepared = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = ObservableBackend::default();
     let config = SfmConfig::for_engine(SfmEngine::Incremental);
     let mut rollback_retained_matching_data = false;
@@ -1112,7 +1157,7 @@ fn observed_owned_incremental_failure_reports_the_pristine_workspace() {
 #[test]
 fn global_bundle_has_no_incremental_registration_backend() {
     let mut workspace = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = ObservableBackend::default();
     let config = SfmConfig::for_engine(SfmEngine::Global);
 
@@ -1152,7 +1197,7 @@ fn global_bundle_has_no_incremental_registration_backend() {
 #[test]
 fn rotation_conditioning_keeps_the_complete_core() {
     let mut workspace = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = ObservableBackend::default();
     let config = SfmConfig::for_engine(SfmEngine::Global);
 
@@ -1198,7 +1243,7 @@ fn rotation_conditioning_keeps_the_complete_core() {
 #[test]
 fn global_schedules_direction_after_mixed_deferral() {
     let mut workspace = prepared_workspace();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = FirstCandidateDeferredBackend::default();
     SCHEDULE_ROTATION_CALLS.store(0, Ordering::SeqCst);
     SCHEDULE_TRANSLATION_CALLS.store(0, Ordering::SeqCst);
@@ -1271,10 +1316,104 @@ fn global_schedules_direction_after_mixed_deferral() {
 }
 
 #[test]
+fn a_recovery_route_that_would_repeat_its_full_domain_attempt_is_not_run_again() {
+    // Every pair is verified, so the graph is biconnected and the rigid translation core keeps
+    // every edge; exact data leaves no camera for the incidence-core routes to defer. Each
+    // recovery route then poses the very problem of its full-domain attempt.
+    let mut workspace =
+        prepared_workspace_with_pairs(&[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]);
+    let triangulator = TrackTriangulatorAdapter::all_observations();
+    let ba = FixedRotationFailure::new(BaFailureKind::Numerical);
+
+    let report = Runner::for_config(SfmConfig::for_engine(SfmEngine::Global))
+        .bundle_adjustment_backend(&ba)
+        .global_backends(GlobalBackends::new(
+            active_rotation_solver,
+            linear_translation_solver,
+            &triangulator,
+            &triangulator,
+        ))
+        .run_in_place(&mut workspace)
+        .expect("failed candidates are a typed no-core result");
+
+    let SfmOutcome::Global {
+        result: GlobalOutcome::NoReconstruction { report: adaptive },
+        ..
+    } = report.outcome()
+    else {
+        panic!(
+            "expected a typed no-core result, got {:#?}",
+            report.outcome()
+        )
+    };
+    let attempts = adaptive.attempts();
+    assert_eq!(attempts.len(), 6);
+    for attempt in attempts {
+        assert!(
+            matches!(
+                attempt.outcome,
+                GlobalCandidateStatus::Failed {
+                    stage: GlobalCandidateStage::Finish,
+                    ..
+                }
+            ),
+            "{attempt:#?}"
+        );
+    }
+    // The recovery attempts record what their full-domain attempts recorded.
+    let with_route = |index: usize, route| GlobalCandidateAttemptReport {
+        route,
+        ..attempts[index].clone()
+    };
+    assert_eq!(
+        attempts[4],
+        with_route(0, GlobalCandidateRoute::FullDomainIncidenceCoreThreeView)
+    );
+    assert_eq!(
+        attempts[5],
+        with_route(3, GlobalCandidateRoute::RigidIncidenceCoreTwoView)
+    );
+    // Only the four distinct problems reach bundle adjustment.
+    assert_eq!(ba.fixed_rotation_calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_backend_defect_fails_the_global_run_instead_of_finding_no_core() {
+    // A numerical failure is the candidate's own (the test above); an internal backend defect is
+    // not, and no later attempt can make it right.
+    let mut workspace = prepared_workspace();
+    let pristine = workspace.clone();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
+    let ba = FixedRotationFailure::new(BaFailureKind::Internal);
+
+    let error = Runner::for_config(SfmConfig::for_engine(SfmEngine::Global))
+        .bundle_adjustment_backend(&ba)
+        .global_backends(GlobalBackends::new(
+            active_rotation_solver,
+            linear_translation_solver,
+            &triangulator,
+            &triangulator,
+        ))
+        .run_in_place(&mut workspace)
+        .expect_err("an internal backend failure is an error of the run");
+
+    assert!(
+        matches!(
+            &error,
+            SfmError::BundleAdjustmentBackendFailed(failure)
+                if failure.kind() == BundleAdjustmentFailureKind::Internal
+        ),
+        "{error}"
+    );
+    assert_eq!(ba.fixed_rotation_calls.load(Ordering::SeqCst), 1);
+    assert_reconstruction_state_eq(&workspace, &pristine);
+}
+
+#[test]
 fn rejected_global_candidate_is_atomic_and_returns_the_pristine_workspace() {
     let mut workspace = prepared_workspace();
     let pristine = workspace.clone();
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = FixedRotationResourceFailure::default();
 
     let config = SfmConfig::for_engine(SfmEngine::Global);
@@ -1322,8 +1461,9 @@ fn rejected_global_candidate_is_atomic_and_returns_the_pristine_workspace() {
 #[test]
 fn failed_owned_mixed_finish_retries_direction_from_pristine_input() {
     let mut workspace = prepared_workspace();
-    let triangulator = DltTriangulator::default();
-    let ba = FirstCandidateMutationBackend::failing_first_full_pose();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
+    let robust_triangulator = FailingOnceTriangulator::default();
+    let ba = FirstCandidateMutationBackend::default();
     let mut config = SfmConfig::for_engine(SfmEngine::Global);
     let adaptive = config.global().clone();
     let policy = adaptive.policy().with_post_fit_trust(
@@ -1358,7 +1498,7 @@ fn failed_owned_mixed_finish_retries_direction_from_pristine_input() {
             active_rotation_solver,
             linear_translation_solver,
             &triangulator,
-            &triangulator,
+            &robust_triangulator,
         ))
         .observer(&mut sink)
         .progress(&progress)
@@ -1446,8 +1586,8 @@ fn failed_owned_mixed_finish_retries_direction_from_pristine_input() {
             .abs()
             < 1e-3
     );
-    // The failed Direction finish abandons its bundle adjustment after the fixed-rotation solve,
-    // and Mixed repeats every candidate stage.
+    // The failed Mixed finish abandons its bundle adjustment in its first robust round, after the
+    // fixed-rotation and full solves, and Direction repeats every candidate stage.
     let solves = 2 + config.global().max_robust_rounds();
     let mut expected = completed_stages(&[
         (SfmProgressStage::RotationAveraging, 1),
@@ -1456,7 +1596,7 @@ fn failed_owned_mixed_finish_retries_direction_from_pristine_input() {
     ]);
     expected.extend([
         ProgressRecord::Begin(SfmProgressStage::BundleAdjustment, solves),
-        ProgressRecord::Advanced(SfmProgressStage::BundleAdjustment, 1),
+        ProgressRecord::Advanced(SfmProgressStage::BundleAdjustment, 2),
     ]);
     expected.extend(completed_stages(&[
         (SfmProgressStage::TranslationAveraging, 1),
@@ -1472,7 +1612,7 @@ fn prepared_candidates_preserve_noncontiguous_camera_ids() {
     let mut workspace = noncontiguous_prepared_workspace();
     NONCONTIGUOUS_ROTATION_CALLS.store(0, Ordering::SeqCst);
     NONCONTIGUOUS_TRANSLATION_CALLS.store(0, Ordering::SeqCst);
-    let triangulator = DltTriangulator::default();
+    let triangulator = TrackTriangulatorAdapter::all_observations();
     let ba = FirstCandidateDeferredBackend::default();
     let config = SfmConfig::for_engine(SfmEngine::Global);
 

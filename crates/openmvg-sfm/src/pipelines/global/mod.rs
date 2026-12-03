@@ -17,7 +17,7 @@
 //! disagree with the rotations; bridges stay) → prepare_global_rotation_solution
 //! (rotation averaging, solved once) → peel the cameras that disagree with those
 //! rotations when they are a tail the Step 2 check would reject (at most 2 rounds,
-//! at most 25% of the cameras).
+//! at most 25% of the cameras in total).
 //!   │
 //!   ▼
 //! ┌────────────────────────────────────────────────────────────────────────────┐
@@ -37,6 +37,9 @@
 //!   4. (TranslationAveraging, FullDomainTwoView)
 //!   5. (GlobalPositioning,    FullDomainIncidenceCoreThreeView)
 //!   6. (TranslationAveraging, RigidIncidenceCoreTwoView)
+//! A recovery attempt (5 or 6) that would pose exactly the problem of its candidate's
+//! full-domain attempt (no camera to defer, every translation edge kept) records that
+//! attempt's outcome instead of running again.
 //! Each attempt (run_candidate):
 //!   solve_direction_translation or solve_mixed_translation → triangulate tracks →
 //!   prepare_fixed_rotation_structure → BA preflight → finish_global_ba_retriangulate_*
@@ -88,13 +91,16 @@
 //!
 //! No admitted core is not an error: the run returns the prepared workspace and a
 //! [`GlobalCompletionReport::NoReconstruction`] whose reason is one of
-//! `RotationConsensusRejected`, `NoCandidateAdmitted`, `ResourceCapacity`,
-//! `FixedRotationPreflight` or `IndependentTrackValidation`. Per-attempt failures (a stage error,
-//! a deferred BA preflight, a rejected admission) are recorded in the report and the cascade moves
-//! on. A resource-capacity failure, or a BA preflight that is not applicable or exceeds the
-//! workspace limit, ends the cascade. The run returns an error for
+//! `RotationConsensusRejected`, `NoCandidateAdmitted`, `ResourceCapacity` or
+//! `IndependentTrackValidation`. Per-attempt failures (a stage error
+//! on the attempt's data, a deferred BA preflight, a rejected admission) are recorded in the
+//! report and the cascade moves on; a stage error on the data is invalid input, a missing
+//! prerequisite such as multi-view tracks, or a bundle adjustment failure the finish could roll
+//! back. A resource-capacity failure ends the cascade. The run returns an error for
 //! missing tracks or verified models, an invalid configuration, a workspace that already has poses
-//! or landmarks, or two views that share one `PoseId`. Views outside the core stay unregistered.
+//! or landmarks, two views that share one `PoseId`, a cancellation, and any other stage error,
+//! such as an internal backend failure, which no later attempt can correct. Views outside the
+//! core stay unregistered.
 //!
 //! # Alternatives
 //!

@@ -16,54 +16,6 @@ use super::covariance::InformationDiagnostics;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefinementError {
-    /// A correspondence model declared no scalar residual components.
-    EmptyResidualBlock,
-    /// Correspondence arrays have different lengths.
-    PointCountMismatch {
-        /// First-array length.
-        points1: usize,
-        /// Second-array length.
-        points2: usize,
-    },
-    /// A homogeneous point coordinate is NaN or infinite.
-    NonFinitePoint {
-        /// One-based point-set identifier.
-        set: usize,
-        /// Observation index.
-        index: usize,
-        /// Coordinate index.
-        coordinate: usize,
-    },
-    /// A bearing has zero or numerically unusable Euclidean norm.
-    ZeroNormBearing {
-        /// One-based bearing-set identifier.
-        set: usize,
-        /// Observation index.
-        index: usize,
-    },
-    /// A homogeneous point cannot be converted to finite image coordinates.
-    PointAtInfinity {
-        /// One-based point-set identifier.
-        set: usize,
-        /// Observation index.
-        index: usize,
-    },
-    /// A division-model distortion denominator is numerically zero.
-    UndefinedDistortionProjection {
-        /// One-based point-set identifier.
-        set: usize,
-        /// Observation index.
-        index: usize,
-    },
-    /// The initial model contains NaN or infinity.
-    NonFiniteInitialModel,
-    /// The initial model does not define the requested geometric manifold.
-    DegenerateInitialModel,
-    /// A Sampson denominator is numerically zero.
-    UndefinedSampsonResidual {
-        /// Correspondence index.
-        index: usize,
-    },
     /// Per-observation noise does not match the observation count.
     NoiseCountMismatch {
         /// Required number of standard deviations.
@@ -78,13 +30,6 @@ pub enum RefinementError {
         /// Number of supplied standard deviations.
         count: usize,
     },
-    /// An outlier mask does not match the observation count.
-    MaskCountMismatch {
-        /// Required mask length.
-        expected: usize,
-        /// Supplied mask length.
-        actual: usize,
-    },
     /// A noise standard deviation is non-positive, non-finite, or has no finite reciprocal.
     InvalidNoiseStandardDeviation {
         /// Invalid scale index, or zero for a shared scale.
@@ -96,55 +41,11 @@ pub enum RefinementError {
     InvalidConvergenceCriteria,
     /// An error threshold is negative or non-finite.
     InvalidThreshold,
-    /// Too few observations were supplied for the model dimension.
-    InsufficientObservations {
-        /// Minimum required observation count.
-        required: usize,
-        /// Supplied observation count.
-        actual: usize,
-    },
 }
 
 impl fmt::Display for RefinementError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyResidualBlock => {
-                formatter.write_str("a correspondence residual block must not be empty")
-            }
-            Self::PointCountMismatch { points1, points2 } => write!(
-                formatter,
-                "point arrays have different lengths: {points1} and {points2}"
-            ),
-            Self::NonFinitePoint {
-                set,
-                index,
-                coordinate,
-            } => write!(
-                formatter,
-                "point set {set}, observation {index}, coordinate {coordinate} is not finite"
-            ),
-            Self::ZeroNormBearing { set, index } => write!(
-                formatter,
-                "bearing set {set}, observation {index} has zero or unusable norm"
-            ),
-            Self::PointAtInfinity { set, index } => write!(
-                formatter,
-                "point set {set}, observation {index} cannot be normalized to finite image coordinates"
-            ),
-            Self::UndefinedDistortionProjection { set, index } => write!(
-                formatter,
-                "point set {set}, observation {index} lies on the division-model distortion pole"
-            ),
-            Self::NonFiniteInitialModel => {
-                formatter.write_str("initial model matrix must contain only finite values")
-            }
-            Self::DegenerateInitialModel => {
-                formatter.write_str("initial model is degenerate for the requested manifold")
-            }
-            Self::UndefinedSampsonResidual { index } => write!(
-                formatter,
-                "Sampson residual {index} has an undefined or numerically singular denominator"
-            ),
             Self::NoiseCountMismatch { expected, actual } => write!(
                 formatter,
                 "expected {expected} noise standard deviations, received {actual}"
@@ -152,10 +53,6 @@ impl fmt::Display for RefinementError {
             Self::NoiseIndexOutOfBounds { index, count } => write!(
                 formatter,
                 "noise index {index} is outside {count} supplied standard deviations"
-            ),
-            Self::MaskCountMismatch { expected, actual } => write!(
-                formatter,
-                "expected an outlier mask of length {expected}, received {actual}"
             ),
             Self::InvalidNoiseStandardDeviation { index } => write!(
                 formatter,
@@ -167,10 +64,6 @@ impl fmt::Display for RefinementError {
             Self::InvalidThreshold => {
                 formatter.write_str("the error threshold must be non-negative and finite")
             }
-            Self::InsufficientObservations { required, actual } => write!(
-                formatter,
-                "at least {required} correspondences are required, received {actual}"
-            ),
         }
     }
 }
@@ -178,56 +71,6 @@ impl fmt::Display for RefinementError {
 impl Error for RefinementError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         None
-    }
-}
-
-/// Validate paired finite homogeneous observations for a refinement kernel.
-#[doc(hidden)]
-pub fn validate_points(points1: &[[f64; 3]], points2: &[[f64; 3]]) -> Result<(), RefinementError> {
-    if points1.len() != points2.len() {
-        return Err(RefinementError::PointCountMismatch {
-            points1: points1.len(),
-            points2: points2.len(),
-        });
-    }
-    for (set, points) in [points1, points2].into_iter().enumerate() {
-        for (index, point) in points.iter().enumerate() {
-            if let Some(coordinate) = point.iter().position(|value| !value.is_finite()) {
-                return Err(RefinementError::NonFinitePoint {
-                    set: set + 1,
-                    index,
-                    coordinate,
-                });
-            }
-            let scale = point.iter().map(|value| value.abs()).fold(0.0, f64::max);
-            if point[2].abs() <= 64.0 * f64::EPSILON * scale {
-                return Err(RefinementError::PointAtInfinity {
-                    set: set + 1,
-                    index,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Validate that every coefficient of a model matrix is finite.
-#[doc(hidden)]
-pub fn validate_matrix(matrix: &[[f64; 3]; 3]) -> Result<(), RefinementError> {
-    if matrix.iter().flatten().all(|value| value.is_finite()) {
-        Ok(())
-    } else {
-        Err(RefinementError::NonFiniteInitialModel)
-    }
-}
-
-/// Validate a model's minimum correspondence count.
-#[doc(hidden)]
-pub fn validate_observation_count(actual: usize, required: usize) -> Result<(), RefinementError> {
-    if actual < required {
-        Err(RefinementError::InsufficientObservations { required, actual })
-    } else {
-        Ok(())
     }
 }
 
@@ -488,7 +331,7 @@ pub enum ConvergenceCriterion {
     Cost,
 }
 
-/// Explicit quality/status of the returned estimate.
+/// Quality status of the returned estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefinementStatus {
     /// A declared stopping tolerance was satisfied.
@@ -529,7 +372,7 @@ pub struct RefinementReport<State> {
     pub state: State,
     /// Loss used for refinement.
     pub loss: Loss,
-    /// Explicit solution-quality status.
+    /// Solution-quality status.
     pub status: RefinementStatus,
     /// Completed LM iterations.
     pub iteration_count: usize,
@@ -592,10 +435,8 @@ impl<State> RefinementReport<State> {
     /// Whether solver status and objective evidence permit using this result.
     ///
     /// This checks a finite non-increasing objective, rejects degeneracy, and requires
-    /// accepted progress when the solve stalls or exhausts its budget. It does
-    /// not impose application-specific physical or pipeline commit policy;
-    /// those checks remain the caller's responsibility. Built-in OpenMVG BA
-    /// retractions preserve their declared model manifold.
+    /// accepted progress when the solve stalls or exhausts its budget. Physical checks on the
+    /// model, such as cheirality, stay with the caller.
     #[inline]
     pub fn is_numerically_usable(&self) -> bool {
         is_numerically_usable(

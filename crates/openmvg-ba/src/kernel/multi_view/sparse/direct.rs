@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Exact sparse-direct Schur factorization and rank checks.
+//! Exact sparse-direct Schur factorization and the camera-rank certificate.
 
 use crate::kernel::RelativePose;
 use crate::kernel::multi_view::CameraPoseVariables;
-use crate::numerics::sparse::SymmetricPattern;
+use crate::numerics::sparse::{SparseCholesky, SymmetricPattern};
+use openmvg_core::{AlgorithmRng, RunSeed};
 
 use super::super::schur::{
     HessianAccumulator, add_block_scalar, add_gram_scalar, add_scaled_pair, parameter_run_end,
 };
 use super::api::SparseCameraRankAssessment;
-use super::direct_assembly::DirectSchurAssemblyWorkspace;
-use super::workspace::{SparseScatter, SparseWorkspaceCore, dense_rank_diagnostic_len};
+use super::workspace::{SparseScatter, SparseWorkspaceCore, rank_certificate_len};
 
 pub(super) struct SparseHessian<'a> {
     pub(super) scatter: &'a SparseScatter,
@@ -230,7 +230,7 @@ impl SparseHessian<'_> {
     }
 }
 
-/// `step' S step` for the assembled reduced system `S`; not finite before the direct pattern
+/// Return `stepᵀ S step` for the assembled reduced system `S`, or NaN before the direct pattern
 /// is built.
 pub(super) fn hessian_quadratic_form(workspace: &SparseWorkspaceCore, step: &[f64]) -> f64 {
     let Some(cholesky) = workspace.cholesky.as_ref() else {
@@ -270,10 +270,10 @@ pub(super) fn solve_factored_camera_system(workspace: &mut SparseWorkspaceCore) 
     solve_factored_right_hand_side(workspace)
 }
 
-/// Solve the already-factorized camera system for `workspace.step` in place.
+/// Solve the factored camera system for `workspace.step` in place.
 ///
-/// This is shared by the ordinary Newton right-hand side and opt-in selected
-/// covariance queries. It performs no symbolic analysis or allocation.
+/// The Newton step and the covariance queries share it; it does no symbolic analysis and no
+/// allocation.
 pub(super) fn solve_factored_right_hand_side(workspace: &mut SparseWorkspaceCore) -> bool {
     workspace
         .cholesky
@@ -281,555 +281,427 @@ pub(super) fn solve_factored_right_hand_side(workspace: &mut SparseWorkspaceCore
         .is_some_and(|cholesky| cholesky.solve_in_place(&mut workspace.step))
 }
 
-/// Classify the reduced camera system against its expected gauge nullity.
+/// The certificate floors each diagonal at `RANK_TOLERANCE_FACTOR * eps` times the unreduced
+/// curvature of its coordinate before scaling, and counts an eigenvalue of the Jacobi-scaled
+/// system as zero at or below `RANK_TOLERANCE_FACTOR * eps * D * lambda_max`, with `lambda_max`
+/// the estimate of [`scaled_largest_eigenvalue`].
+const RANK_TOLERANCE_FACTOR: f64 = 64.0;
+
+/// Certify the rank of the assembled reduced camera system against its expected gauge nullity.
 ///
-/// `executor` lends its worker pool to the dense spectral certificate, whose
-/// result does not depend on the pool.
-pub(super) fn assess_camera_rank_with_expected_nullity(
+/// It runs on the final undamped assembly `A` of a direct or retained solve, and on the
+/// assembly of a covariance query. The certificate is an inertia test on the Jacobi-scaled
+/// system `S A S`, whose diagonal is one: it estimates the largest eigenvalue λmax by a Lanczos
+/// iteration ([`scaled_largest_eigenvalue`]) and asks whether `S A S − τ I`, with
+/// τ = 64·ε·D·max(λmax, 1), is positive definite. By Sylvester's law of inertia, that holds
+/// exactly when every eigenvalue of `S A S` exceeds τ, the cutoff below which the dense spectral
+/// rank counts an eigenvalue as zero. The estimate approaches λmax from below, within 13% as
+/// [`LANCZOS_STEPS`] states, so the certificate can pass an eigenvalue up to 13% below the exact
+/// cutoff, and never one below 0.87 times it. A bare LLT has no margin: on a system with an exact
+/// null direction its last pivot is rounding of either sign, so it can report full rank.
+///
+/// Each coordinate is scaled by its own diagonal, floored at 64·ε times the coordinate's
+/// unreduced curvature: the workspace's damping diagonal, the curvature before point elimination,
+/// floored within its block of one unit. Elimination subtracts from that curvature, so a
+/// remainder below its rounding gives no scale of its own. Floor and diagonal share the
+/// coordinate's units, so `S A S`, and with it the verdict, does not depend on the units of the
+/// scene. An expected scale null is lifted first, by adding the unreduced curvature of the camera
+/// translation coordinate of largest magnitude to that coordinate.
+///
+/// The certificate works on the values in place and restores their diagonal bit for bit; it runs
+/// on one thread, in the scratch reserved at construction. A failed certificate then searches for
+/// its near-null direction ([`near_null_cameras`]) in the same scratch and factor, with the
+/// certificate's scaling and estimate; it allocates at most the lists of cameras and free sensors,
+/// and leaves the factor discarded, as the failed factorization left it. A certificate that
+/// passes leaves the factor of its shifted system, which [`sensor_marginals`] reads.
+pub(super) fn certify_camera_rank(
     workspace: &mut SparseWorkspaceCore,
-    executor: Option<&DirectSchurAssemblyWorkspace>,
     poses: &[RelativePose],
     expected_gauge_nullity: usize,
 ) -> SparseCameraRankAssessment {
-    match dense_rank_assessment(workspace, executor, expected_gauge_nullity) {
-        DenseRankOutcome::Assessed(assessment) => return assessment,
-        DenseRankOutcome::Invalid => return SparseCameraRankAssessment::RankDeficientOrIndefinite,
-        DenseRankOutcome::Unavailable => {}
-    }
-    if expected_gauge_nullity == 0 {
-        return if factor_camera_system(workspace) {
-            SparseCameraRankAssessment::FullRank
-        } else {
-            SparseCameraRankAssessment::RankDeficientOrIndefinite
-        };
-    }
-    if expected_gauge_nullity != 1 {
-        return SparseCameraRankAssessment::RankDeficientOrIndefinite;
-    }
-    let Some(anchor) = scale_anchor(workspace, poses) else {
-        return SparseCameraRankAssessment::RankDeficientOrIndefinite;
-    };
-    let scale = workspace
-        .diagonal
-        .iter()
-        .copied()
-        .fold(0.0, f64::max)
-        .max(f64::MIN_POSITIVE);
-    let Some(slot) = workspace
-        .cholesky
-        .as_ref()
-        .and_then(|cholesky| sparse_position(cholesky.pattern(), anchor, anchor))
-    else {
-        return SparseCameraRankAssessment::RankDeficientOrIndefinite;
-    };
-    let original = workspace.values[slot];
-    workspace.values[slot] = original + scale;
-    let valid = factor_camera_system(workspace);
-    workspace.values[slot] = original;
-    if valid {
-        SparseCameraRankAssessment::OnlyExpectedScaleGauge
-    } else {
-        SparseCameraRankAssessment::RankDeficientOrIndefinite
-    }
-}
-
-enum DenseRankOutcome {
-    Assessed(SparseCameraRankAssessment),
-    Unavailable,
-    Invalid,
-}
-
-fn dense_rank_assessment(
-    workspace: &mut SparseWorkspaceCore,
-    executor: Option<&DirectSchurAssemblyWorkspace>,
-    expected_gauge_nullity: usize,
-) -> DenseRankOutcome {
+    use SparseCameraRankAssessment::{FullRank, OnlyExpectedScaleGauge, RankDeficientOrIndefinite};
+    workspace.rank_deficient_cameras.clear();
+    workspace.rank_deficient_sensors.clear();
     let dimension = workspace.layout.dimension();
     if dimension == 0 {
-        return DenseRankOutcome::Assessed(SparseCameraRankAssessment::FullRank);
+        return FullRank;
     }
-    if workspace.dense_rank_diagnostic.len() != dense_rank_diagnostic_len(dimension) {
-        return DenseRankOutcome::Unavailable;
-    }
-    let Some(cholesky) = workspace.cholesky.as_ref() else {
-        return DenseRankOutcome::Invalid;
+    let anchor = match expected_gauge_nullity {
+        0 => None,
+        1 => match scale_anchor(workspace, poses) {
+            Some(anchor) => Some(anchor),
+            None => return RankDeficientOrIndefinite,
+        },
+        _ => return RankDeficientOrIndefinite,
     };
-    let (column_pointers, row_indices) = (
-        cholesky.pattern().column_pointers(),
-        cholesky.pattern().row_indices(),
-    );
-    let (matrix, products) = workspace
-        .dense_rank_diagnostic
-        .split_at_mut(dimension * dimension);
-    matrix.fill(0.0);
-    for column in 0..dimension {
-        let range = column_pointers[column]..column_pointers[column + 1];
-        for index in range {
-            let row = row_indices[index];
-            let value = workspace.values[index];
-            matrix[row * dimension + column] = value;
-            matrix[column * dimension + row] = value;
-        }
-    }
-    let scale = &mut workspace.step;
-    #[cfg(feature = "parallel")]
-    let rank = match executor {
-        Some(executor) if dimension > PARALLEL_ROW_PASS_MINIMUM_ROWS => {
-            executor.install_parallel(|| spectral_rank(matrix, scale, products, dimension, true))
-        }
-        _ => spectral_rank(matrix, scale, products, dimension, false),
+    let SparseWorkspaceCore {
+        cholesky,
+        values,
+        rank_certificate,
+        diagonal,
+        layout,
+        rank_deficient_cameras,
+        rank_deficient_sensors,
+        ..
+    } = workspace;
+    let Some(cholesky) = cholesky.as_mut() else {
+        return RankDeficientOrIndefinite;
     };
-    #[cfg(not(feature = "parallel"))]
-    let rank = {
-        let _ = executor;
-        spectral_rank(matrix, scale, products, dimension, false)
-    };
-    let Ok(rank) = rank else {
-        return DenseRankOutcome::Invalid;
-    };
-    if rank + expected_gauge_nullity != dimension {
-        return DenseRankOutcome::Assessed(SparseCameraRankAssessment::RankDeficientOrIndefinite);
-    }
-    DenseRankOutcome::Assessed(if expected_gauge_nullity == 0 {
-        SparseCameraRankAssessment::FullRank
-    } else if expected_gauge_nullity == 1 {
-        SparseCameraRankAssessment::OnlyExpectedScaleGauge
-    } else {
-        SparseCameraRankAssessment::RankDeficientOrIndefinite
-    })
-}
-
-/// Rank of a symmetric PSD matrix after diagonal equilibration.
-///
-/// Tiny negative eigenvalues inside the scale-aware roundoff tolerance are
-/// treated as zero; materially negative curvature fails closed. The eigenvalue
-/// solve is deterministic and uses only the supplied storage: `scale` holds
-/// `dimension` values and `products` holds `2 * dimension`. With `parallel`,
-/// large Householder passes run on the current rayon pool; the rank does not
-/// depend on the pool.
-fn spectral_rank(
-    matrix: &mut [f64],
-    scale: &mut [f64],
-    products: &mut [f64],
-    dimension: usize,
-    parallel: bool,
-) -> Result<usize, ()> {
-    let diagonal_scale = (0..dimension)
-        .map(|index| matrix[index * dimension + index].abs())
-        .fold(0.0, f64::max);
-    if !(diagonal_scale.is_finite() && diagonal_scale > 0.0) {
-        return Err(());
-    }
-    let diagonal_floor = 64.0 * f64::EPSILON * diagonal_scale;
-    for index in 0..dimension {
-        let diagonal = matrix[index * dimension + index];
-        if !diagonal.is_finite() {
-            return Err(());
+    match rank_cutoff(cholesky, values, diagonal, rank_certificate, anchor) {
+        RankCutoff::Exceeded if anchor.is_some() => OnlyExpectedScaleGauge,
+        RankCutoff::Exceeded => FullRank,
+        RankCutoff::NotExceeded(cutoff) => {
+            near_null_cameras(
+                cholesky,
+                values,
+                rank_certificate,
+                NearNullSystem {
+                    anchor,
+                    curvature: diagonal,
+                    cutoff,
+                    camera_offsets: layout.camera_offsets(),
+                    camera_dimensions: layout.camera_dimensions(),
+                    sensor_offsets: layout.sensor_offsets(),
+                    sensor_dimensions: layout.sensor_dimensions(),
+                },
+                rank_deficient_cameras,
+                rank_deficient_sensors,
+            );
+            RankDeficientOrIndefinite
         }
-        scale[index] = diagonal.max(diagonal_floor).sqrt().recip();
-    }
-    for row in 0..dimension {
-        for column in 0..dimension {
-            let value = matrix[row * dimension + column] * scale[row] * scale[column];
-            if !value.is_finite() {
-                return Err(());
-            }
-            matrix[row * dimension + column] = value;
-        }
-    }
-    symmetric_eigenvalues_in_place(matrix, scale, products, dimension, parallel)?;
-    let eigenvalues = &matrix[..dimension];
-    let largest = eigenvalues
-        .iter()
-        .map(|value| value.abs())
-        .fold(0.0, f64::max);
-    if !(largest.is_finite() && largest > 0.0) {
-        return Err(());
-    }
-    let tolerance = 64.0 * f64::EPSILON * dimension as f64 * largest;
-    let mut rank = 0;
-    for &value in eigenvalues {
-        if !value.is_finite() || value < -tolerance {
-            return Err(());
-        }
-        rank += usize::from(value > tolerance);
-    }
-    Ok(rank)
-}
-
-/// Eigenvalues of the symmetric row-major `matrix`, written unsorted to `matrix[..dimension]`.
-///
-/// Householder reflections reduce the lower triangle to tridiagonal form, then implicit QL
-/// iterations with Wilkinson shifts diagonalize it (the eigenvalue-only `tred2`/`tqli` pair).
-/// The upper triangle is first overwritten with the lower one, after which each reflection
-/// makes a single [`RowPass`] over the leading rows. `off_diagonal` holds `dimension` values
-/// and `products` holds `2 * dimension`. With `parallel`, passes over at least
-/// `PARALLEL_ROW_PASS_MINIMUM_ROWS` rows are split across the current rayon pool; the
-/// eigenvalues are bitwise the same on every pool.
-fn symmetric_eigenvalues_in_place(
-    matrix: &mut [f64],
-    off_diagonal: &mut [f64],
-    products: &mut [f64],
-    dimension: usize,
-    parallel: bool,
-) -> Result<(), ()> {
-    let n = dimension;
-    mirror_lower_triangle(matrix, n);
-    // `off_diagonal[i]` couples rows i and i - 1. Each reflection's update
-    // A <- A - u q^T - q u^T waits for the next pass, with q in `pending_q`.
-    let (mut pending_q, mut next_q) = products.split_at_mut(n);
-    let mut pending = false;
-    for i in (1..n).rev() {
-        let last = i - 1;
-        let (block, tail) = matrix.split_at_mut(i * n);
-        let (reflector_row, below) = tail.split_at_mut(n);
-        // The pending u is row i + 1; row i takes its update before being read.
-        let pending_u = if pending { &below[..=i] } else { &below[..0] };
-        if pending {
-            let (u_i, q_i) = (pending_u[i], pending_q[i]);
-            for ((value, &q), &u) in reflector_row[..=i]
-                .iter_mut()
-                .zip(&pending_q[..=i])
-                .zip(pending_u)
-            {
-                *value -= u_i * q + q_i * u;
-            }
-        }
-        let reflector = &mut reflector_row[..i];
-        let scale: f64 = reflector.iter().map(|value| value.abs()).sum();
-        let trivial = last == 0 || scale == 0.0;
-        let mut h = 0.0;
-        if trivial {
-            off_diagonal[i] = reflector[last];
-        } else {
-            let mut norm_squared = 0.0;
-            for value in reflector.iter_mut() {
-                *value /= scale;
-                norm_squared += *value * *value;
-            }
-            let f = reflector[last];
-            let g = if f >= 0.0 {
-                -norm_squared.sqrt()
-            } else {
-                norm_squared.sqrt()
-            };
-            off_diagonal[i] = scale * g;
-            h = norm_squared - f * g;
-            reflector[last] = f - g;
-        }
-        let reflector: &[f64] = reflector;
-        let pass = RowPass {
-            stride: n,
-            size: i,
-            update: pending.then(|| (pending_u, &pending_q[..=i])),
-            product: (!trivial).then_some(reflector),
-        };
-        if pass.update.is_some() || pass.product.is_some() {
-            pass.run(block, &mut next_q[..i], parallel);
-        }
-        if trivial {
-            pending = false;
-            continue;
-        }
-        // p = A u / h, then q = p - (u^T p / 2h) u.
-        let mut coupling = 0.0;
-        for (q, &u) in next_q[..i].iter_mut().zip(reflector) {
-            *q /= h;
-            coupling += *q * u;
-        }
-        let half_coupling = coupling / (h + h);
-        for (q, &u) in next_q[..i].iter_mut().zip(reflector) {
-            *q -= half_coupling * u;
-        }
-        std::mem::swap(&mut pending_q, &mut next_q);
-        pending = true;
-    }
-    tridiagonal_eigenvalues(matrix, off_diagonal, n)
-}
-
-/// Overwrite the strict upper triangle of the row-major `matrix` with its lower
-/// triangle, in square tiles so the transposed reads stay in cache.
-fn mirror_lower_triangle(matrix: &mut [f64], dimension: usize) {
-    const TILE: usize = 64;
-    for row_tile in (0..dimension).step_by(TILE) {
-        for column_tile in (row_tile..dimension).step_by(TILE) {
-            for row in row_tile..(row_tile + TILE).min(dimension) {
-                for column in column_tile.max(row + 1)..(column_tile + TILE).min(dimension) {
-                    matrix[row * dimension + column] = matrix[column * dimension + row];
-                }
-            }
-        }
+        RankCutoff::Refused => RankDeficientOrIndefinite,
     }
 }
 
-/// Householder passes over at least this many rows are split across the rayon
-/// pool; a smaller pass costs less than the fork-join.
-#[cfg(feature = "parallel")]
-const PARALLEL_ROW_PASS_MINIMUM_ROWS: usize = 128;
+/// What the inertia test of [`rank_cutoff`] found.
+enum RankCutoff {
+    /// Every eigenvalue of the scaled system exceeds the cutoff.
+    Exceeded,
+    /// Some eigenvalue does not. The scratch holds the saved diagonal, then the Jacobi scaling.
+    NotExceeded(Cutoff),
+    /// The test could not run: the storage does not match the pattern, a diagonal entry is
+    /// missing, a value or the estimate is not finite, or an unreduced curvature is not positive
+    /// and finite.
+    Refused,
+}
 
-/// Upper bound on the row blocks of a parallel pass, so that their claim cells
-/// fit in a stack array.
-#[cfg(feature = "parallel")]
-const MAX_CLAIMED_ROW_BLOCKS: usize = 64;
-
-/// One Householder pass over the leading `size x size` block of a row-major
-/// matrix with row stride `stride` whose two triangles are bitwise equal.
-///
-/// Row `r` first takes the previous reflection's rank-2 `update` on its whole
-/// row, which keeps the triangles bitwise equal because `+` and `*` commute.
-/// It then forms `(A u)[r]` for the `product` reflector in the summation order
-/// of the classic lower-triangle loop: `A[r][r] u[r]`, the terms `k < r`, then
-/// `0.0 +` that partial sum followed by the terms `k > r`. Rows are
-/// independent, so the result does not depend on how rows are split across
-/// threads.
+/// The numbers a failed inertia test used, which the near-null search reuses.
 #[derive(Clone, Copy)]
-struct RowPass<'a> {
-    stride: usize,
-    size: usize,
-    /// `(u, q)` of the pending update `A <- A - u q^T - q u^T`.
-    update: Option<(&'a [f64], &'a [f64])>,
-    /// Reflector `u` of the product `A u`.
-    product: Option<&'a [f64]>,
+struct Cutoff {
+    /// max(λmax, 1), with λmax the estimate of the largest eigenvalue of `S A S`.
+    largest_eigenvalue: f64,
+    /// τ = 64·ε·D·max(λmax, 1).
+    shift: f64,
 }
 
-impl RowPass<'_> {
-    /// Run the pass over `block`, the leading `size` rows, writing `A u` to `products`.
-    fn run(self, block: &mut [f64], products: &mut [f64], parallel: bool) {
-        #[cfg(feature = "parallel")]
-        if parallel && self.size >= PARALLEL_ROW_PASS_MINIMUM_ROWS {
-            self.run_claimed(block, products);
-            return;
-        }
-        #[cfg(not(feature = "parallel"))]
-        let _ = parallel;
-        self.run_rows(block, 0, products);
-    }
-
-    /// Run the pass as one contiguous row block per worker of the current pool.
-    ///
-    /// Each of the `count` tasks claims the block of its own worker index if
-    /// still free, else the next free one, so workers tend to keep their rows,
-    /// and cache, from pass to pass. Blocks are never refilled and a task
-    /// claims at most one, so every task claims exactly one and every row is
-    /// processed once. The claim cells live on the stack: the pass does not
-    /// allocate.
-    #[cfg(feature = "parallel")]
-    fn run_claimed(self, block: &mut [f64], products: &mut [f64]) {
-        use crossbeam_utils::atomic::AtomicCell;
-        use rayon::prelude::*;
-
-        let workers = rayon::current_num_threads().clamp(1, MAX_CLAIMED_ROW_BLOCKS);
-        // Whole four-row groups leave the single-row kernel to the last block.
-        let block_rows = self.size.div_ceil(workers).next_multiple_of(4);
-        let chunks = block
-            .chunks_mut(block_rows * self.stride)
-            .zip(products.chunks_mut(block_rows));
-        // At most `workers` blocks, since `block_rows * workers >= size`.
-        let count = chunks.len();
-        let cells: [_; MAX_CLAIMED_ROW_BLOCKS] = std::array::from_fn(|_| AtomicCell::new(None));
-        for (index, (cell, (rows, products))) in cells.iter().zip(chunks).enumerate() {
-            cell.store(Some((index * block_rows, rows, products)));
-        }
-        let cells = &cells[..count];
-        (0..count).into_par_iter().with_max_len(1).for_each(|_| {
-            let own = rayon::current_thread_index().unwrap_or(0) % count;
-            for offset in 0..count {
-                if let Some((start, rows, products)) = cells[(own + offset) % count].take() {
-                    self.run_rows(rows, start, products);
-                    break;
-                }
-            }
-        });
-    }
-
-    /// Run rows `start..start + products.len()` of the pass, stored in `rows`.
-    /// Each four-row group is updated, then its four product sums are formed
-    /// together as independent chains.
-    fn run_rows(self, rows: &mut [f64], start: usize, products: &mut [f64]) {
-        let (n, size) = (self.stride, self.size);
-        for (group, (rows, products)) in rows
-            .chunks_mut(4 * n)
-            .zip(products.chunks_mut(4))
-            .enumerate()
-        {
-            let first = start + 4 * group;
-            if let Some((u, q)) = self.update {
-                for (row, (&u_r, &q_r)) in
-                    rows.chunks_mut(n).zip(u[first..].iter().zip(&q[first..]))
-                {
-                    for ((value, &q_c), &u_c) in
-                        row[..size].iter_mut().zip(&q[..size]).zip(&u[..size])
-                    {
-                        *value -= u_r * q_c + q_r * u_c;
-                    }
-                }
-            }
-            if let Some(u) = self.product {
-                let u = &u[..size];
-                let rows: &[f64] = rows;
-                if let [p0, p1, p2, p3] = products {
-                    [*p0, *p1, *p2, *p3] = row_products4(
-                        [
-                            &rows[..size],
-                            &rows[n..n + size],
-                            &rows[2 * n..2 * n + size],
-                            &rows[3 * n..3 * n + size],
-                        ],
-                        first,
-                        u,
-                    );
-                } else {
-                    for ((row, product), r) in rows.chunks(n).zip(products.iter_mut()).zip(first..)
-                    {
-                        *product = row_product(&row[..size], r, u);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// `(A u)[r]` from row `r` alone, in [`RowPass`] summation order.
-fn row_product(row: &[f64], r: usize, u: &[f64]) -> f64 {
-    let mut dot = row[r] * u[r];
-    for (&value, &u_k) in row[..r].iter().zip(&u[..r]) {
-        dot += value * u_k;
-    }
-    // Like the classic accumulator started at +0.0, this maps -0.0 to +0.0.
-    let mut sum = 0.0 + dot;
-    for (&value, &u_k) in row[r + 1..].iter().zip(&u[r + 1..]) {
-        sum += value * u_k;
-    }
-    sum
-}
-
-/// [`row_product`] for rows `r0..r0 + 4`, each with its own accumulator.
-fn row_products4(rows: [&[f64]; 4], r0: usize, u: &[f64]) -> [f64; 4] {
-    let [a0, a1, a2, a3] = rows;
-    let (r1, r2, r3) = (r0 + 1, r0 + 2, r0 + 3);
-    let mut d0 = a0[r0] * u[r0];
-    let mut d1 = a1[r1] * u[r1];
-    let mut d2 = a2[r2] * u[r2];
-    let mut d3 = a3[r3] * u[r3];
-    for ((((&x0, &x1), &x2), &x3), &u_k) in a0[..r0]
-        .iter()
-        .zip(&a1[..r0])
-        .zip(&a2[..r0])
-        .zip(&a3[..r0])
-        .zip(&u[..r0])
+/// Test whether every eigenvalue of the Jacobi-scaled symmetric matrix `values`, after the
+/// unreduced curvature `curvature[anchor]` is added to the diagonal entry `anchor`, exceeds
+/// 64·ε·D·max(λmax, 1), `D` being the dimension of `cholesky`'s pattern.
+///
+/// `curvature` holds the unreduced curvature of each coordinate, against which
+/// [`shifted_factorization`] floors its diagonal. The diagonal of `values` changes during the
+/// test and is restored bit for bit from `scratch`, which holds [`rank_certificate_len`] values:
+/// the saved diagonal, then the 3·D values of [`shifted_factorization`]. Like the factorization,
+/// the test reads only the entries on and below the diagonal. A missing diagonal entry refuses
+/// the test.
+fn rank_cutoff(
+    cholesky: &mut SparseCholesky,
+    values: &mut [f64],
+    curvature: &[f64],
+    scratch: &mut [f64],
+    anchor: Option<usize>,
+) -> RankCutoff {
+    let dimension = cholesky.pattern().dimension();
+    if values.len() != cholesky.pattern().value_count()
+        || curvature.len() != dimension
+        || scratch.len() != rank_certificate_len(dimension)
     {
-        d0 += x0 * u_k;
-        d1 += x1 * u_k;
-        d2 += x2 * u_k;
-        d3 += x3 * u_k;
+        return RankCutoff::Refused;
     }
-    // The 4 x 4 diagonal tile splits each row between its two sums.
-    let mut s0 = 0.0 + d0;
-    s0 += a0[r1] * u[r1];
-    s0 += a0[r2] * u[r2];
-    s0 += a0[r3] * u[r3];
-    d1 += a1[r0] * u[r0];
-    let mut s1 = 0.0 + d1;
-    s1 += a1[r2] * u[r2];
-    s1 += a1[r3] * u[r3];
-    d2 += a2[r0] * u[r0];
-    d2 += a2[r1] * u[r1];
-    let mut s2 = 0.0 + d2;
-    s2 += a2[r3] * u[r3];
-    d3 += a3[r0] * u[r0];
-    d3 += a3[r1] * u[r1];
-    d3 += a3[r2] * u[r2];
-    let mut s3 = 0.0 + d3;
-    let tail = r0 + 4;
-    for ((((&x0, &x1), &x2), &x3), &u_k) in a0[tail..]
-        .iter()
-        .zip(&a1[tail..])
-        .zip(&a2[tail..])
-        .zip(&a3[tail..])
-        .zip(&u[tail..])
+    let (saved, vectors) = scratch.split_at_mut(dimension);
+    for (column, saved) in saved.iter_mut().enumerate() {
+        let Some(slot) = sparse_position(cholesky.pattern(), column, column) else {
+            return RankCutoff::Refused;
+        };
+        *saved = values[slot];
+    }
+    if let Some(anchor) = anchor
+        && let Some(slot) = sparse_position(cholesky.pattern(), anchor, anchor)
     {
-        s0 += x0 * u_k;
-        s1 += x1 * u_k;
-        s2 += x2 * u_k;
-        s3 += x3 * u_k;
+        values[slot] += curvature[anchor];
     }
-    [s0, s1, s2, s3]
-}
-
-/// Eigenvalues of the tridiagonal matrix with diagonal `matrix[i * dimension + i]`
-/// and `off_diagonal[i]` coupling rows `i` and `i - 1`, written unsorted to
-/// `matrix[..dimension]`.
-fn tridiagonal_eigenvalues(
-    matrix: &mut [f64],
-    off_diagonal: &mut [f64],
-    dimension: usize,
-) -> Result<(), ()> {
-    const MAX_QL_ITERATIONS_PER_EIGENVALUE: usize = 64;
-    let n = dimension;
-    let off_diagonal = &mut off_diagonal[..n];
-    for i in 1..n {
-        matrix[i] = matrix[i * n + i];
-    }
-    let diagonal = &mut matrix[..n];
-    for i in 1..n {
-        off_diagonal[i - 1] = off_diagonal[i];
-    }
-    if let Some(last) = off_diagonal.last_mut() {
-        *last = 0.0;
-    }
-    for start in 0..n {
-        let mut iterations = 0;
-        loop {
-            let mut end = start;
-            while end + 1 < n {
-                let magnitude = diagonal[end].abs() + diagonal[end + 1].abs();
-                if off_diagonal[end].abs() <= f64::EPSILON * magnitude {
-                    break;
-                }
-                end += 1;
-            }
-            if end == start {
-                break;
-            }
-            if iterations == MAX_QL_ITERATIONS_PER_EIGENVALUE {
-                return Err(());
-            }
-            iterations += 1;
-            let shift = (diagonal[start + 1] - diagonal[start]) / (2.0 * off_diagonal[start]);
-            let radius = shift.hypot(1.0);
-            let signed_radius = if shift >= 0.0 { radius } else { -radius };
-            let mut g =
-                diagonal[end] - diagonal[start] + off_diagonal[start] / (shift + signed_radius);
-            let (mut sine, mut cosine, mut correction) = (1.0, 1.0, 0.0);
-            let mut deflated = false;
-            for row in (start..end).rev() {
-                let f = sine * off_diagonal[row];
-                let b = cosine * off_diagonal[row];
-                let r = f.hypot(g);
-                off_diagonal[row + 1] = r;
-                if r == 0.0 {
-                    diagonal[row + 1] -= correction;
-                    off_diagonal[end] = 0.0;
-                    deflated = true;
-                    break;
-                }
-                sine = f / r;
-                cosine = g / r;
-                g = diagonal[row + 1] - correction;
-                let rotated = (diagonal[row] - g) * sine + 2.0 * cosine * b;
-                correction = sine * rotated;
-                diagonal[row + 1] = g + correction;
-                g = cosine * rotated - b;
-            }
-            if deflated {
-                continue;
-            }
-            diagonal[start] -= correction;
-            off_diagonal[start] = g;
-            off_diagonal[end] = 0.0;
+    let cutoff = shifted_factorization(cholesky, values, curvature, vectors);
+    for (column, &saved) in saved.iter().enumerate() {
+        if let Some(slot) = sparse_position(cholesky.pattern(), column, column) {
+            values[slot] = saved;
         }
     }
-    Ok(())
+    cutoff
+}
+
+/// Test whether `S A S − τ I` is positive definite, for the matrix `A` of `values` on
+/// `cholesky`'s pattern, its Jacobi scaling `S` and τ = 64·ε·D·max(λmax, 1).
+///
+/// `S` scales coordinate i by `1 / sqrt(max(a_ii, 64·ε·curvature[i]))`, and λmax comes from
+/// [`scaled_largest_eigenvalue`] on `S A S`, applied without forming it. The factorization takes
+/// the congruent `A − τ S⁻²` instead: congruence by the positive diagonal `S` keeps the inertia,
+/// so only the diagonal of `values` changes. `vectors` holds `3 * D` values of scratch: it keeps
+/// the diagonal of `S` in its first `D`, and the Lanczos iteration uses the other `2 * D`.
+fn shifted_factorization(
+    cholesky: &mut SparseCholesky,
+    values: &mut [f64],
+    curvature: &[f64],
+    vectors: &mut [f64],
+) -> RankCutoff {
+    let pattern = cholesky.pattern();
+    let dimension = pattern.dimension();
+    let (column_pointers, row_indices) = (pattern.column_pointers(), pattern.row_indices());
+    let (scale, vectors) = vectors.split_at_mut(dimension);
+    let (x, product) = vectors.split_at_mut(dimension);
+
+    for ((column, scale), &curvature) in scale.iter_mut().enumerate().zip(curvature) {
+        let Some(slot) = sparse_position(pattern, column, column) else {
+            return RankCutoff::Refused;
+        };
+        let diagonal = values[slot];
+        if !(diagonal.is_finite() && curvature.is_finite() && curvature > 0.0) {
+            return RankCutoff::Refused;
+        }
+        *scale = scaled_diagonal_floor(diagonal, curvature).sqrt().recip();
+        if !scale.is_finite() {
+            return RankCutoff::Refused;
+        }
+    }
+
+    let estimate =
+        scaled_largest_eigenvalue(column_pointers, row_indices, values, scale, x, product);
+    if !estimate.is_finite() {
+        return RankCutoff::Refused;
+    }
+    let largest_eigenvalue = estimate.max(1.0);
+    let shift = RANK_TOLERANCE_FACTOR * f64::EPSILON * dimension as f64 * largest_eigenvalue;
+    for (column, &curvature) in curvature.iter().enumerate() {
+        if let Some(slot) = sparse_position(pattern, column, column) {
+            values[slot] -= shift * scaled_diagonal_floor(values[slot], curvature);
+        }
+    }
+    if cholesky.factor(values) {
+        RankCutoff::Exceeded
+    } else {
+        RankCutoff::NotExceeded(Cutoff {
+            largest_eigenvalue,
+            shift,
+        })
+    }
+}
+
+/// Lanczos steps of the largest-eigenvalue estimate, the number that reaches its accuracy target.
+///
+/// The target is a relative accuracy of 13%. For a positive semidefinite matrix of `D` coordinates
+/// and a start drawn uniformly from the sphere, the largest Ritz value after k steps lies more
+/// than a fraction ε below λmax with probability at most 1.648·√D·exp(−√ε·(2k − 1)), whatever the
+/// spectrum (Kuczyński and Woźniakowski, 1992). For k = 30 and ε = 13%, that is
+/// 1.648·10³·exp(−59·0.3606) < 10⁻⁶ up to 10⁶ coordinates. A stop on the change of the estimate
+/// has no such guarantee: an iteration whose start barely touches the top eigenvector rests on a
+/// lower eigenvalue first, and changes too little to tell. 13% is ample: an estimate that low
+/// lowers the cutoff by 13%, small beside the factor 64 that puts the cutoff above rounding, and a
+/// system whose smallest eigenvalue lies 23% below the cutoff, such as one that a start vector
+/// orthogonal to the top eigenvector would pass, is still rejected.
+const LANCZOS_STEPS: usize = 30;
+
+/// Seed of the start vector of the largest-eigenvalue estimate.
+const LARGEST_EIGENVALUE_SEED: u64 = 0x6c6d_6178_7374_6172;
+
+/// λmax(S A S) for the symmetric `A` whose lower triangle `values` lies on the compressed columns
+/// `column_pointers` and `row_indices`, and the diagonal `scale` of `S`, by the Lanczos iteration.
+///
+/// The start vector draws each coordinate from a standard normal distribution with
+/// [`AlgorithmRng`] and a fixed seed, so its direction is uniform on the sphere and no structured
+/// direction, such as two alike cameras moving apart, is orthogonal to it. Each step applies
+/// `S A S` without forming it and extends the tridiagonal matrix `T` whose eigenvalues, the Ritz
+/// values, approximate those of `S A S` from within its spectrum; the estimate is the largest
+/// eigenvalue of `T` after [`LANCZOS_STEPS`] steps, `D` steps, or the step whose Krylov space is
+/// invariant, at which `T` holds exact eigenvalues. The largest Ritz value approaches λmax from
+/// below and lies within 13% of it as [`LANCZOS_STEPS`] states. The iteration keeps two vectors
+/// and does not reorthogonalize: rounding then repeats converged Ritz values as copies, which
+/// leaves the largest one in place.
+///
+/// Every product and sum runs serially in a fixed order, so the bits depend on the matrix alone.
+/// `x` and `product` hold `D` values of scratch, and `T` lives on the stack. A value that is not
+/// finite returns NaN.
+fn scaled_largest_eigenvalue(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    scale: &[f64],
+    x: &mut [f64],
+    product: &mut [f64],
+) -> f64 {
+    let norm = |vector: &[f64]| vector.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let mut random = AlgorithmRng::new(RunSeed::from_u64(LARGEST_EIGENVALUE_SEED));
+    for value in x.iter_mut() {
+        *value = f64::from(random.standard_normal_f32());
+    }
+    let start = norm(x);
+    if !(start.is_finite() && start > 0.0) {
+        return 0.0;
+    }
+    for value in x.iter_mut() {
+        *value /= start;
+    }
+    product.fill(0.0);
+    let (mut alphas, mut betas) = ([0.0; LANCZOS_STEPS], [0.0; LANCZOS_STEPS]);
+    let (mut steps, mut beta, mut size) = (0, 0.0, 0.0_f64);
+    while steps < LANCZOS_STEPS.min(x.len()) {
+        // `product` holds the previous Lanczos vector: it becomes S A S x − β · previous.
+        for value in product.iter_mut() {
+            *value *= -beta;
+        }
+        scaled_symmetric_product_add(column_pointers, row_indices, values, scale, x, product);
+        let alpha = x
+            .iter()
+            .zip(product.iter())
+            .map(|(x, p)| x * p)
+            .sum::<f64>();
+        for (value, &x) in product.iter_mut().zip(x.iter()) {
+            *value -= alpha * x;
+        }
+        let next = norm(product);
+        if !(alpha.is_finite() && next.is_finite()) {
+            return f64::NAN;
+        }
+        (alphas[steps], betas[steps]) = (alpha, next);
+        steps += 1;
+        size = size.max(alpha.abs() + beta + next);
+        if next <= f64::EPSILON * size {
+            break;
+        }
+        for (x, product) in x.iter_mut().zip(product.iter_mut()) {
+            (*x, *product) = (*product / next, *x);
+        }
+        beta = next;
+    }
+    largest_tridiagonal_eigenvalue(&alphas[..steps], &betas[..steps.saturating_sub(1)])
+}
+
+/// Add `S A S x` to `y`, for the symmetric `A` whose lower triangle `values` lies on the
+/// compressed columns `column_pointers` and `row_indices` and the diagonal `scale` of `S`;
+/// entries above the diagonal are ignored.
+fn scaled_symmetric_product_add(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    scale: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
+    for column in 0..x.len() {
+        let z_column = scale[column] * x[column];
+        let mut sum = 0.0;
+        for index in column_pointers[column]..column_pointers[column + 1] {
+            let row = row_indices[index];
+            if row > column {
+                y[row] += scale[row] * values[index] * z_column;
+                sum += values[index] * scale[row] * x[row];
+            } else if row == column {
+                sum += values[index] * z_column;
+            }
+        }
+        y[column] += scale[column] * sum;
+    }
+}
+
+/// The largest eigenvalue of the symmetric tridiagonal matrix with diagonal `alphas` and
+/// off-diagonal `betas`, one shorter, or 0 when it is empty.
+///
+/// Bisection on the Sturm count, the number of negative pivots of `T − x I`, which counts the
+/// eigenvalues below `x`, between the largest diagonal entry, which the largest eigenvalue is at
+/// least, and the largest Gershgorin row bound, which it is at most. It returns the lower end of
+/// the final interval, two adjacent floating-point numbers apart.
+fn largest_tridiagonal_eigenvalue(alphas: &[f64], betas: &[f64]) -> f64 {
+    if alphas.is_empty() {
+        return 0.0;
+    }
+    let off_diagonal = |index: usize| {
+        let before = index
+            .checked_sub(1)
+            .map_or(0.0, |before| betas[before].abs());
+        before + betas.get(index).map_or(0.0, |beta| beta.abs())
+    };
+    let (mut lower, mut upper) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (index, &alpha) in alphas.iter().enumerate() {
+        lower = lower.max(alpha);
+        upper = upper.max(alpha + off_diagonal(index));
+    }
+    let below = |x: f64| {
+        let mut pivot = 1.0;
+        let mut count = 0;
+        for (index, &alpha) in alphas.iter().enumerate() {
+            let coupling = index.checked_sub(1).map_or(0.0, |before| betas[before]);
+            pivot = alpha - x - coupling * coupling / pivot;
+            if pivot == 0.0 {
+                pivot = f64::MIN_POSITIVE;
+            }
+            count += usize::from(pivot < 0.0);
+        }
+        count
+    };
+    loop {
+        let middle = 0.5 * (lower + upper);
+        if !(middle > lower && middle < upper) {
+            return lower;
+        }
+        if below(middle) == alphas.len() {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
+    }
+}
+
+/// The entry of `S⁻²` for a diagonal entry and the unreduced curvature of its coordinate:
+/// `max(diagonal, 64·ε·curvature)`.
+fn scaled_diagonal_floor(diagonal: f64, curvature: f64) -> f64 {
+    diagonal.max(RANK_TOLERANCE_FACTOR * f64::EPSILON * curvature)
+}
+
+/// The fixed start of the inverse iteration, 1 + (i mod 7)·10⁻³ at coordinate `i`.
+///
+/// Fixed, it makes the bits depend on the matrix alone. A constant start would be orthogonal to
+/// every direction that moves two alike cameras by opposite amounts; the small ramp, of period 7,
+/// breaks that symmetry for any two cameras whose first coordinates are not a multiple of 7
+/// apart.
+fn fill_start_vector(x: &mut [f64]) {
+    for (index, value) in x.iter_mut().enumerate() {
+        *value = 1.0 + (index % 7) as f64 * 1e-3;
+    }
+}
+
+/// Compute `y = A x` for the symmetric `A` whose lower triangle `values` lies on the compressed
+/// columns `column_pointers` and `row_indices`; entries above the diagonal are ignored. It is the
+/// inner loop of the marginal refinement, so it is always inlined.
+#[inline(always)]
+fn symmetric_lower_product(
+    column_pointers: &[usize],
+    row_indices: &[usize],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
+    y.fill(0.0);
+    for (column, &x_column) in x.iter().enumerate() {
+        let mut sum = 0.0;
+        for index in column_pointers[column]..column_pointers[column + 1] {
+            let row = row_indices[index];
+            if row > column {
+                y[row] += values[index] * x_column;
+                sum += values[index] * x[row];
+            } else if row == column {
+                sum += values[index] * x_column;
+            }
+        }
+        y[column] += sum;
+    }
 }
 
 fn scale_anchor(workspace: &SparseWorkspaceCore, poses: &[RelativePose]) -> Option<usize> {
@@ -880,283 +752,688 @@ pub(super) fn add_sparse_symmetric(
     true
 }
 
+/// Inverse iterations of the near-null search.
+///
+/// With the shift μ that factored, one step shrinks the part of the iterate along an eigenvalue
+/// λ of `S A S`, relative to the part along the smallest, λ₁, by (λ₁ + μ) / (λ + μ). The
+/// certificate failed, so λ₁ ≤ τ ≤ μ, and the factor is at most 1/2 wherever λ ≥ 3μ: 40 steps
+/// take those parts below 2⁻⁴⁰ ≈ 10⁻¹² in amplitude, 10⁻²⁴ in energy, far below any share that
+/// counts. The eigenvalues under 3μ stay mixed in, and the list names their cameras as well:
+/// when μ is τ or 10τ, they are near-null too.
+const NEAR_NULL_ITERATIONS: usize = 40;
+
+/// The system a failed certificate tested, for [`near_null_cameras`].
+struct NearNullSystem<'a> {
+    /// The diagonal entry the certificate lifted by its unreduced curvature, for an expected
+    /// scale null.
+    anchor: Option<usize>,
+    /// The unreduced curvature of each coordinate, the reference of the certificate's floor.
+    curvature: &'a [f64],
+    /// The certificate's estimate and shift.
+    cutoff: Cutoff,
+    camera_offsets: &'a [usize],
+    camera_dimensions: &'a [usize],
+    /// The free sensors' blocks, which follow the cameras in the participation ratio.
+    sensor_offsets: &'a [usize],
+    sensor_dimensions: &'a [usize],
+}
+
+/// Where a failed certificate's near-null direction lies: the cameras and the free sensors the
+/// direction moves, written to `cameras` and `sensors` in ascending order.
+///
+/// The direction is the eigenvector of the smallest eigenvalue of `S A S`, the certificate's
+/// Jacobi-scaled system with its lift added. Inverse iteration finds it on `S A S + μ I`, with
+/// `μ = 10^k τ` for the first `k ≥ 0` that factors, through the congruent `A + μ S⁻²`:
+/// `(S A S + μ I)⁻¹ v = S⁻¹ (A + μ S⁻²)⁻¹ S⁻¹ v`. The search gives up after the first μ above
+/// the certificate's estimate `max(λmax, 1)` of the spectral radius: `S A S + μ I` is then
+/// positive definite even where `S A S` is indefinite, and a larger shift would no longer single
+/// out the smallest eigenvalue. [`locate_near_null_direction`] says which cameras it
+/// reports.
+///
+/// The search starts from what the failed certificate left in `scratch`, the saved diagonal and
+/// the diagonal of `S`, and reuses τ and the estimate; the rest of `scratch` holds the iterate and
+/// the camera energies. The diagonal of `values` is restored bit for bit, and the factor is
+/// discarded, as the failed certificate left it. Both lists stay empty when no shift factors.
+fn near_null_cameras(
+    cholesky: &mut SparseCholesky,
+    values: &mut [f64],
+    scratch: &mut [f64],
+    system: NearNullSystem<'_>,
+    cameras: &mut Vec<usize>,
+    sensors: &mut Vec<usize>,
+) {
+    cameras.clear();
+    sensors.clear();
+    let dimension = cholesky.pattern().dimension();
+    if scratch.len() != rank_certificate_len(dimension) {
+        return;
+    }
+    let (saved, rest) = scratch.split_at_mut(dimension);
+    let (scale, rest) = rest.split_at_mut(dimension);
+    let (vector, energy) = rest.split_at_mut(dimension);
+    let lifted = |column: usize| match system.anchor {
+        Some(anchor) if anchor == column => saved[column] + system.curvature[column],
+        _ => saved[column],
+    };
+    let Cutoff {
+        largest_eigenvalue,
+        shift,
+    } = system.cutoff;
+    let mut power = 0;
+    let factored = loop {
+        let mu = shift * 10f64.powi(power);
+        for column in 0..dimension {
+            if let Some(slot) = sparse_position(cholesky.pattern(), column, column) {
+                let value = lifted(column);
+                values[slot] = value + mu * scaled_diagonal_floor(value, system.curvature[column]);
+            }
+        }
+        if cholesky.factor(values) {
+            break true;
+        }
+        if mu > largest_eigenvalue {
+            break false;
+        }
+        power += 1;
+    };
+    for (column, &saved) in saved.iter().enumerate() {
+        if let Some(slot) = sparse_position(cholesky.pattern(), column, column) {
+            values[slot] = saved;
+        }
+    }
+    if factored {
+        locate_near_null_direction(cholesky, scale, vector, energy, &system, cameras);
+        // The blocks after the cameras are the free sensors.
+        let camera_count = system.camera_offsets.len();
+        let first_sensor = cameras.partition_point(|&block| block < camera_count);
+        sensors.extend(
+            cameras
+                .drain(first_sensor..)
+                .map(|block| block - camera_count),
+        );
+    }
+    cholesky.discard_factor();
+}
+
+/// Inverse iteration on the factor of `A + μ S⁻²` from [`fill_start_vector`] in `vector`, then
+/// the blocks that the iterate moves: as many as its participation ratio, largest first.
+///
+/// The blocks are the cameras, then the free sensors, numbered after the cameras. With eᵢ the
+/// share of the iterate's energy on block i, the participation ratio 1 / Σ eᵢ² is the effective
+/// number of blocks the direction moves: 1 when one block holds all of it, k when k blocks hold
+/// equal shares, 1.6 for shares of 0.76 and 0.23. The list holds the blocks of largest share, as
+/// many as the ratio rounded to the nearest integer, and no block without energy. Rounding up
+/// would add a camera for any tail, however small, such as a share of 10⁻¹⁴ left by rounding.
+/// Each block's share is kept in `energy` at its first coordinate. `blocks` stays empty when a
+/// solve fails.
+fn locate_near_null_direction(
+    cholesky: &mut SparseCholesky,
+    scale: &[f64],
+    vector: &mut [f64],
+    energy: &mut [f64],
+    system: &NearNullSystem<'_>,
+    blocks: &mut Vec<usize>,
+) {
+    fill_start_vector(vector);
+    for _ in 0..NEAR_NULL_ITERATIONS {
+        let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if !(norm.is_finite() && norm > 0.0) {
+            return;
+        }
+        for (value, &scale) in vector.iter_mut().zip(scale) {
+            *value = *value / norm / scale;
+        }
+        if !cholesky.solve_in_place(vector) {
+            return;
+        }
+        for (value, &scale) in vector.iter_mut().zip(scale) {
+            *value /= scale;
+        }
+    }
+    let total = vector.iter().map(|value| value * value).sum::<f64>();
+    if !(total.is_finite() && total > 0.0) {
+        return;
+    }
+    let offsets = || {
+        system
+            .camera_offsets
+            .iter()
+            .chain(system.sensor_offsets)
+            .zip(
+                system
+                    .camera_dimensions
+                    .iter()
+                    .chain(system.sensor_dimensions),
+            )
+    };
+    for (block, (&offset, &size)) in offsets().enumerate() {
+        if size == 0 {
+            continue;
+        }
+        energy[offset] = vector[offset..offset + size]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            / total;
+        blocks.push(block);
+    }
+    let camera_count = system.camera_offsets.len();
+    let share_of = |block: usize| {
+        energy[match block.checked_sub(camera_count) {
+            None => system.camera_offsets[block],
+            Some(sensor) => system.sensor_offsets[sensor],
+        }]
+    };
+    let shares = blocks.iter().map(|&block| share_of(block)).sum::<f64>();
+    let squares = blocks
+        .iter()
+        .map(|&block| share_of(block) * share_of(block))
+        .sum::<f64>();
+    if !(shares.is_finite() && squares > 0.0) {
+        blocks.clear();
+        return;
+    }
+    let count = (shares * shares / squares).round() as usize;
+    blocks.sort_by(|&left, &right| {
+        share_of(right)
+            .total_cmp(&share_of(left))
+            .then(left.cmp(&right))
+    });
+    let moved = blocks
+        .iter()
+        .take_while(|&&block| share_of(block) > 0.0)
+        .count();
+    blocks.truncate(count.min(moved));
+    blocks.sort_unstable();
+}
+
+/// Write the marginal covariance of each free sensor's six coordinates, rotation then
+/// translation, to the workspace in sensor order, row-major.
+///
+/// The covariance is the sensor's diagonal block of `A⁻¹`, for the reduced camera system `A` in
+/// `values` that a certificate passed with no expected null; the driver calls it only then.
+///
+/// The certificate leaves the factor of the shifted `M = A − τ S⁻²`. Each column `x = A⁻¹ eₖ`
+/// starts at `M⁻¹ eₖ` and takes the iterative refinement `x ← x + M⁻¹ (eₖ − A x)`: as
+/// `A = M + τ S⁻²`, a step multiplies the error by `τ M⁻¹ S⁻²`, whose spectral radius
+/// ρ = τ / (λmin − τ) for the smallest eigenvalue λmin of `S A S` is small unless λmin lies near
+/// the certificate's cutoff τ. The first correction is the shift's own effect on the column,
+/// `−τ M⁻¹ S⁻² x₀`, which is `−ρ x₀` along the weakest direction: a column that it moves by more
+/// than half its length has ρ > 1/2, so λmin < 3τ, where the refinement need not converge, and
+/// then no covariance is reported. Otherwise the refinement stops at the first
+/// correction that does not shrink, the rounding level, and after at most 53 steps, the bits of
+/// an `f64`. The block is then symmetrized, `(C + Cᵀ) / 2`, and reported only when it is
+/// positive definite, which its Cholesky factorization tests: a covariance is never indefinite.
+///
+/// No factorization of the camera system runs: the solves reuse the certificate's factor, and
+/// the products read `values` on its pattern, in the certificate's scratch, on one thread. A
+/// failed first solve, a column too near the cutoff or a block that is not positive definite
+/// leaves no covariance at all; a correction solve that fails stops that column's refinement.
+pub(super) fn sensor_marginals(workspace: &mut SparseWorkspaceCore) {
+    let SparseWorkspaceCore {
+        cholesky,
+        values,
+        rank_certificate,
+        layout,
+        sensor_covariances,
+        ..
+    } = workspace;
+    sensor_covariances.clear();
+    let dimension = layout.dimension();
+    let Some(cholesky) = cholesky.as_mut() else {
+        return;
+    };
+    if rank_certificate.len() != rank_certificate_len(dimension)
+        || values.len() != cholesky.pattern().value_count()
+    {
+        return;
+    }
+    let (column, rest) = rank_certificate.split_at_mut(dimension);
+    let correction = &mut rest[..dimension];
+    for (&offset, &size) in layout
+        .sensor_offsets()
+        .iter()
+        .zip(layout.sensor_dimensions())
+    {
+        if size != 6 {
+            continue;
+        }
+        let mut block = [0.0; 36];
+        for coordinate in 0..6 {
+            let target = offset + coordinate;
+            column.fill(0.0);
+            column[target] = 1.0;
+            if !cholesky.solve_in_place(column) {
+                sensor_covariances.clear();
+                return;
+            }
+            // The first correction may be at most half the start, in length.
+            let mut previous = 0.25 * column.iter().map(|value| value * value).sum::<f64>();
+            for step in 0..f64::MANTISSA_DIGITS {
+                let pattern = cholesky.pattern();
+                symmetric_lower_product(
+                    pattern.column_pointers(),
+                    pattern.row_indices(),
+                    values,
+                    column,
+                    correction,
+                );
+                for value in correction.iter_mut() {
+                    *value = -*value;
+                }
+                correction[target] += 1.0;
+                if !cholesky.solve_in_place(correction) {
+                    break;
+                }
+                let size = correction.iter().map(|value| value * value).sum::<f64>();
+                // The solve checked that the correction is finite.
+                if size >= previous {
+                    if step == 0 {
+                        sensor_covariances.clear();
+                        return;
+                    }
+                    break;
+                }
+                previous = size;
+                for (value, &step) in column.iter_mut().zip(correction.iter()) {
+                    *value += step;
+                }
+            }
+            for row in 0..6 {
+                block[6 * row + coordinate] = column[offset + row];
+            }
+        }
+        for row in 0..6 {
+            for other in 0..row {
+                let mean = 0.5 * (block[6 * row + other] + block[6 * other + row]);
+                block[6 * row + other] = mean;
+                block[6 * other + row] = mean;
+            }
+        }
+        if !positive_definite(&block) {
+            sensor_covariances.clear();
+            return;
+        }
+        sensor_covariances.push(block);
+    }
+}
+
+/// Whether the symmetric row-major 6 × 6 `block` is positive definite: its Cholesky factorization
+/// meets only positive pivots.
+fn positive_definite(block: &[f64; 36]) -> bool {
+    let mut factor = [0.0; 36];
+    for row in 0..6 {
+        for column in 0..=row {
+            let sum = (0..column).fold(block[6 * row + column], |sum, k| {
+                sum - factor[6 * row + k] * factor[6 * column + k]
+            });
+            if row == column {
+                // A NaN pivot fails as a non-positive one.
+                if sum.is_nan() || sum <= 0.0 {
+                    return false;
+                }
+                factor[6 * row + row] = sum.sqrt();
+            } else {
+                factor[6 * row + column] = sum / factor[6 * column + column];
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{spectral_rank, symmetric_eigenvalues_in_place, tridiagonal_eigenvalues};
+    use super::{
+        RANK_TOLERANCE_FACTOR, RankCutoff, positive_definite, rank_cutoff,
+        scaled_largest_eigenvalue,
+    };
+    use crate::numerics::sparse::{SparseCholesky, SymmetricPattern};
+    use nalgebra::{DMatrix, DVector};
 
-    /// Symmetric matrix `F S F^T` with `F` random `dimension x rank` and `S` a sign pattern.
+    /// The unreduced curvature the tests pair with `matrix`: its diagonal as one block of one
+    /// unit, floored as the damping diagonal is, at 64·ε times the largest, or 1 when no entry is
+    /// positive.
+    fn curvature(matrix: &DMatrix<f64>) -> Vec<f64> {
+        let largest = matrix.diagonal().iter().copied().fold(0.0, f64::max);
+        let floor = if largest > 0.0 {
+            RANK_TOLERANCE_FACTOR * f64::EPSILON * largest
+        } else {
+            1.0
+        };
+        matrix
+            .diagonal()
+            .iter()
+            .map(|value| value.max(floor))
+            .collect()
+    }
+
+    /// The relative accuracy that `LANCZOS_STEPS` targets for the estimate.
+    const ESTIMATE_ACCURACY: f64 = 0.13;
+
+    /// Whether `estimate` lies within [`ESTIMATE_ACCURACY`] below `largest`, and above it by
+    /// rounding at most.
+    fn within_accuracy(estimate: f64, largest: f64) -> bool {
+        (largest * (1.0 - ESTIMATE_ACCURACY)..=largest * (1.0 + 1e-12)).contains(&estimate)
+    }
+
+    /// The diagonal of the certificate's Jacobi scaling `S` of `matrix`.
+    fn certificate_scale(matrix: &DMatrix<f64>) -> DVector<f64> {
+        let curvature = curvature(matrix);
+        DVector::from_fn(matrix.nrows(), |index, _| {
+            let floor = RANK_TOLERANCE_FACTOR * f64::EPSILON * curvature[index];
+            matrix[(index, index)].max(floor).sqrt().recip()
+        })
+    }
+
+    /// The eigenvalues of the matrix the certificate tests, `matrix` scaled as it scales it.
+    fn scaled_spectrum(matrix: &DMatrix<f64>) -> DVector<f64> {
+        let scale = certificate_scale(matrix);
+        DMatrix::from_fn(matrix.nrows(), matrix.ncols(), |row, column| {
+            matrix[(row, column)] * scale[row] * scale[column]
+        })
+        .symmetric_eigenvalues()
+    }
+
+    /// The lower triangle of `matrix` on a dense pattern: column pointers, row indices, values.
+    fn lower_triangle(matrix: &DMatrix<f64>) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let dimension = matrix.nrows();
+        let (mut column_pointers, mut row_indices, mut values) = (vec![0], Vec::new(), Vec::new());
+        for column in 0..dimension {
+            for row in column..dimension {
+                row_indices.push(row);
+                values.push(matrix[(row, column)]);
+            }
+            column_pointers.push(row_indices.len());
+        }
+        (column_pointers, row_indices, values)
+    }
+
+    /// The certificate's estimate of the largest eigenvalue of the scaled `matrix`.
+    fn largest_eigenvalue_estimate(matrix: &DMatrix<f64>) -> f64 {
+        let (column_pointers, row_indices, values) = lower_triangle(matrix);
+        let scale: Vec<f64> = certificate_scale(matrix).iter().copied().collect();
+        let (mut x, mut product) = (vec![0.0; scale.len()], vec![0.0; scale.len()]);
+        scaled_largest_eigenvalue(
+            &column_pointers,
+            &row_indices,
+            &values,
+            &scale,
+            &mut x,
+            &mut product,
+        )
+    }
+
+    /// The dense spectral rank whose cutoff the certificate keeps, as its oracle: the rank of the
+    /// certificate's scaled matrix, counting the eigenvalues above 64·ε·D·λmax, or `None` when
+    /// one lies below minus that cutoff.
+    fn spectral_rank(matrix: &DMatrix<f64>) -> Option<usize> {
+        let eigenvalues = scaled_spectrum(matrix);
+        let cutoff =
+            RANK_TOLERANCE_FACTOR * f64::EPSILON * matrix.nrows() as f64 * eigenvalues.amax();
+        if eigenvalues.iter().any(|&value| value < -cutoff) {
+            return None;
+        }
+        Some(eigenvalues.iter().filter(|&&value| value > cutoff).count())
+    }
+
+    /// The certificate of `matrix` with [`curvature`], its lower triangle stored on a dense
+    /// pattern, which it must leave unchanged.
+    fn certifies_full_rank(matrix: &DMatrix<f64>) -> bool {
+        let dimension = matrix.nrows();
+        let (column_pointers, row_indices, mut values) = lower_triangle(matrix);
+        let pattern = SymmetricPattern::new(dimension, column_pointers, row_indices).unwrap();
+        let mut cholesky = SparseCholesky::analyze(pattern).unwrap();
+        assert!(cholesky.reserve(1));
+        let before: Vec<u64> = values.iter().map(|value| value.to_bits()).collect();
+        let mut scratch = vec![0.0; 4 * dimension];
+        let full_rank = matches!(
+            rank_cutoff(
+                &mut cholesky,
+                &mut values,
+                &curvature(matrix),
+                &mut scratch,
+                None
+            ),
+            RankCutoff::Exceeded
+        );
+        let after: Vec<u64> = values.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(after, before);
+        full_rank
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        /// Uniform in [-0.5, 0.5).
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        }
+    }
+
+    /// Symmetric `F S Fᵀ` with `F` random `dimension × rank` and `S` a sign pattern.
     fn random_symmetric(
         dimension: usize,
         rank: usize,
         indefinite: bool,
-        state: &mut u64,
-    ) -> nalgebra::DMatrix<f64> {
-        let mut next = || {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            (*state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
-        };
-        let factor = nalgebra::DMatrix::from_fn(dimension, rank, |_, _| next());
-        let signs = nalgebra::DVector::from_fn(rank, |index, _| {
+        random: &mut Random,
+    ) -> DMatrix<f64> {
+        let factor = DMatrix::from_fn(dimension, rank, |_, _| random.next());
+        let signs = DVector::from_fn(rank, |index, _| {
             if indefinite && index % 3 == 2 {
                 -1.0
             } else {
                 1.0
             }
         });
-        &factor * nalgebra::DMatrix::from_diagonal(&signs) * factor.transpose()
+        &factor * DMatrix::from_diagonal(&signs) * factor.transpose()
     }
 
-    /// Eigenvalue bits from the solver under test.
-    fn eigenvalue_bits(matrix: &[f64], dimension: usize, parallel: bool) -> Result<Vec<u64>, ()> {
-        let mut storage = matrix.to_vec();
-        let mut off_diagonal = vec![0.0; dimension];
-        let mut products = vec![0.0; 2 * dimension];
-        symmetric_eigenvalues_in_place(
-            &mut storage,
-            &mut off_diagonal,
-            &mut products,
-            dimension,
-            parallel,
-        )?;
-        Ok(storage[..dimension]
-            .iter()
-            .map(|value| value.to_bits())
-            .collect())
-    }
-
-    /// Eigenvalue bits from the classic lower-triangle `tred2` loop that the
-    /// row passes replace, kept as their bitwise oracle.
-    fn lower_triangle_eigenvalue_bits(matrix: &[f64], n: usize) -> Result<Vec<u64>, ()> {
-        let mut matrix = matrix.to_vec();
-        let mut off_diagonal = vec![0.0; n];
-        for i in (1..n).rev() {
-            let last = i - 1;
-            let (block, reflector_row) = matrix.split_at_mut(i * n);
-            let reflector = &mut reflector_row[..i];
-            let scale: f64 = reflector.iter().map(|value| value.abs()).sum();
-            if last == 0 || scale == 0.0 {
-                off_diagonal[i] = reflector[last];
-                continue;
-            }
-            let mut norm_squared = 0.0;
-            for value in reflector.iter_mut() {
-                *value /= scale;
-                norm_squared += *value * *value;
-            }
-            let f = reflector[last];
-            let g = if f >= 0.0 {
-                -norm_squared.sqrt()
-            } else {
-                norm_squared.sqrt()
-            };
-            off_diagonal[i] = scale * g;
-            let h = norm_squared - f * g;
-            reflector[last] = f - g;
-            off_diagonal[..i].fill(0.0);
-            for row in 0..i {
-                let entries = &block[row * n..row * n + row + 1];
-                let mut dot = entries[row] * reflector[row];
-                for column in 0..row {
-                    dot += entries[column] * reflector[column];
-                    off_diagonal[column] += entries[column] * reflector[row];
-                }
-                off_diagonal[row] += dot;
-            }
-            let mut coupling = 0.0;
-            for row in 0..i {
-                off_diagonal[row] /= h;
-                coupling += off_diagonal[row] * reflector[row];
-            }
-            let half_coupling = coupling / (h + h);
-            for row in 0..i {
-                off_diagonal[row] -= half_coupling * reflector[row];
-            }
-            for row in 0..i {
-                let (u_row, q_row) = (reflector[row], off_diagonal[row]);
-                let entries = &mut block[row * n..row * n + row + 1];
-                for column in 0..=row {
-                    entries[column] -= u_row * off_diagonal[column] + q_row * reflector[column];
-                }
-            }
+    #[test]
+    fn certificate_reports_null_directions_and_indefiniteness() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        for (dimension, rank, indefinite, full) in [
+            (40, 40, false, true),
+            (40, 33, false, false),
+            (40, 39, false, false),
+            (40, 40, true, false),
+        ] {
+            let matrix = random_symmetric(dimension, rank, indefinite, &mut random);
+            let oracle = spectral_rank(&matrix);
+            assert_eq!(oracle == Some(dimension), full, "rank {rank}, {oracle:?}");
+            assert_eq!(certifies_full_rank(&matrix), full, "rank {rank}");
         }
-        tridiagonal_eigenvalues(&mut matrix, &mut off_diagonal, n)?;
-        Ok(matrix[..n].iter().map(|value| value.to_bits()).collect())
-    }
-
-    /// Row-major matrices that reach every reflection path: dense indefinite,
-    /// rank deficient, block diagonal and with a zero row and column (exactly
-    /// zero reflectors between nontrivial ones), diagonal (no pass at all),
-    /// sparse with signed zeros, and a `-0.0` product sum. Only the lower
-    /// triangle is meaningful; the strict upper triangle is NaN, which no
-    /// solver may read.
-    fn oracle_matrices(n: usize, state: &mut u64) -> Vec<Vec<f64>> {
-        let dense = random_symmetric(n, n, true, state);
-        let deficient = random_symmetric(n, n.div_ceil(2), false, state);
-        let (half, hole) = (n / 2, n / 3);
-        let block = nalgebra::DMatrix::from_fn(n, n, |r, c| {
-            if (r < half) == (c < half) {
-                dense[(r, c)]
-            } else {
-                0.0
-            }
-        });
-        let holed = nalgebra::DMatrix::from_fn(n, n, |r, c| {
-            if r == hole || c == hole {
-                0.0
-            } else {
-                dense[(r, c)]
-            }
-        });
-        let diagonal = nalgebra::DMatrix::from_diagonal(&dense.diagonal());
-        let sparse = nalgebra::DMatrix::from_fn(n, n, |r, c| match (r + c) % 5 {
-            _ if r == c => dense[(r, c)],
-            0 => dense[(r, c)],
-            1 | 3 => -0.0,
-            _ => 0.0,
-        });
-        // A zero row 0 whose first product sums only -0.0 terms: the classic
-        // accumulator, started at +0.0, returns +0.0.
-        let negative_zero_sum = nalgebra::DMatrix::from_fn(n, n, |r, c| match (r, c) {
-            (0, 0) => -0.0,
-            (0, k) | (k, 0) if k + 1 == n => 0.0,
-            (0, k) | (k, 0) => 0.0_f64.copysign(-dense[(n - 1, k)]),
-            _ => dense[(r, c)],
-        });
-        [
-            dense,
+        let from_rows =
+            |rows: [[f64; 3]; 3]| DMatrix::from_fn(3, 3, |row, column| rows[row][column]);
+        let full = from_rows([[1.0, 0.0, 0.0], [0.0, 1e-6, 0.0], [0.0, 0.0, 2.0]]);
+        assert!(certifies_full_rank(&full));
+        // A null direction inside rounding, one along a coordinate axis, and one along none.
+        let roundoff = from_rows([
+            [1.0, 1.0, 0.0],
+            [1.0, 1.0 - f64::EPSILON, 0.0],
+            [0.0, 0.0, 0.5],
+        ]);
+        let deficient = from_rows([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]);
+        // 105 I - v v^T with v = [1, 2, 10].
+        let rotated_null = from_rows([
+            [104.0, -2.0, -10.0],
+            [-2.0, 101.0, -20.0],
+            [-10.0, -20.0, 5.0],
+        ]);
+        let indefinite = from_rows([[1.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, -1e-3]]);
+        let zero = DMatrix::zeros(3, 3);
+        let mut not_finite = full.clone();
+        not_finite[(1, 1)] = f64::NAN;
+        for matrix in [
+            roundoff,
             deficient,
-            block,
-            holed,
-            diagonal,
-            sparse,
-            negative_zero_sum,
-        ]
-        .iter()
-        .map(|matrix| {
-            let mut storage: Vec<f64> = matrix.transpose().iter().copied().collect();
-            for row in 0..n {
-                storage[row * n + row + 1..(row + 1) * n].fill(f64::NAN);
-            }
-            storage
-        })
-        .collect()
-    }
-
-    #[test]
-    fn row_passes_reproduce_the_lower_triangle_oracle_bitwise() {
-        let mut state = 0x3c6e_f372_fe94_f82b;
-        for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 31, 64, 65, 130] {
-            for (kind, matrix) in oracle_matrices(n, &mut state).iter().enumerate() {
-                let expected = lower_triangle_eigenvalue_bits(matrix, n);
-                assert!(expected.is_ok(), "dimension {n}, matrix {kind}");
-                assert_eq!(
-                    eigenvalue_bits(matrix, n, false),
-                    expected,
-                    "dimension {n}, matrix {kind}"
-                );
-            }
+            rotated_null,
+            indefinite,
+            zero,
+            not_finite,
+        ] {
+            assert!(!certifies_full_rank(&matrix), "{matrix}");
         }
     }
 
-    #[cfg(feature = "parallel")]
     #[test]
-    fn parallel_row_passes_are_bitwise_identical_on_every_pool() {
-        // 65 workers exceed the block cap; 257 rows fill all 64 blocks.
-        let pools: Vec<_> = [1, 2, 3, 7, 65]
-            .into_iter()
-            .map(|threads| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap()
-            })
-            .collect();
-        let mut state = 0xa54f_f53a_5f1d_36f1;
-        for n in [129, 257] {
-            let matrices = oracle_matrices(n, &mut state);
-            // Dense, and block diagonal for a nontrivial pass after a trivial one.
-            for (kind, matrix) in [(0, &matrices[0]), (2, &matrices[2])] {
-                let expected = lower_triangle_eigenvalue_bits(matrix, n);
-                assert!(expected.is_ok(), "dimension {n}, matrix {kind}");
-                for pool in &pools {
-                    let threads = pool.current_num_threads();
-                    let actual = pool.install(|| eigenvalue_bits(matrix, n, true));
-                    assert_eq!(
-                        actual, expected,
-                        "dimension {n}, matrix {kind}, {threads} threads"
-                    );
+    fn certificate_refuses_a_pattern_without_a_diagonal_entry() {
+        // [[2, 1], [1, 0]] with the zero diagonal entry not stored.
+        let pattern = SymmetricPattern::new(2, vec![0, 2, 2], vec![0, 1]).unwrap();
+        let mut cholesky = SparseCholesky::analyze(pattern).unwrap();
+        assert!(cholesky.reserve(1));
+        assert!(matches!(
+            rank_cutoff(
+                &mut cholesky,
+                &mut [2.0, 1.0],
+                &[2.0, 1.0],
+                &mut [0.0; 8],
+                None
+            ),
+            RankCutoff::Refused
+        ));
+    }
+
+    /// A zero diagonal entry against a positive curvature is a null coordinate, which the test
+    /// rejects; a curvature that is zero, negative or not finite gives no floor, and the test
+    /// refuses to run.
+    #[test]
+    fn certificate_floors_against_a_positive_finite_curvature_only() {
+        // [[1, 0], [0, 0]], both diagonal entries stored.
+        let pattern = SymmetricPattern::new(2, vec![0, 2, 3], vec![0, 1, 1]).unwrap();
+        let mut cholesky = SparseCholesky::analyze(pattern).unwrap();
+        assert!(cholesky.reserve(1));
+        let mut values = [1.0, 0.0, 0.0];
+        let mut scratch = [0.0; 8];
+        assert!(matches!(
+            rank_cutoff(&mut cholesky, &mut values, &[1.0, 1.0], &mut scratch, None),
+            RankCutoff::NotExceeded(_)
+        ));
+        for curvature in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                rank_cutoff(
+                    &mut cholesky,
+                    &mut values,
+                    &[1.0, curvature],
+                    &mut scratch,
+                    None
+                ),
+                RankCutoff::Refused
+            ));
+        }
+        assert_eq!(values, [1.0, 0.0, 0.0]);
+    }
+
+    /// A unit-diagonal 16 × 16 matrix whose smallest eigenvalue, 7e-13, lies below the cutoff
+    /// 64·ε·D·λmax = 9.1e-13, with λmax = 4 along a direction that a start vector of period 7 is
+    /// orthogonal to: the first 14 coordinates are correlated by ±3/13, the same sign within each
+    /// half of seven, and the last two by 1 − 7e-13. The pseudo-random start converges to λmax = 4,
+    /// and the certificate gives the oracle's verdict.
+    #[test]
+    fn certificate_estimates_a_largest_eigenvalue_that_a_periodic_start_misses() {
+        let dimension = 16;
+        let mut matrix = DMatrix::identity(dimension, dimension);
+        for row in 0..14 {
+            for column in 0..14 {
+                if row != column {
+                    let sign = if (row < 7) == (column < 7) { 1.0 } else { -1.0 };
+                    matrix[(row, column)] = sign * 3.0 / 13.0;
+                }
+            }
+        }
+        matrix[(14, 15)] = 1.0 - 7e-13;
+        matrix[(15, 14)] = 1.0 - 7e-13;
+        assert!((scaled_spectrum(&matrix).max() - 4.0).abs() < 1e-12);
+        let estimate = largest_eigenvalue_estimate(&matrix);
+        assert!(within_accuracy(estimate, 4.0), "{estimate}");
+        assert_eq!(spectral_rank(&matrix), Some(dimension - 1));
+        assert!(!certifies_full_rank(&matrix));
+    }
+
+    /// One eigenvalue at `epsilon` times the largest, under a random rotation and optionally a
+    /// diagonal scaling over six orders of magnitude: the oracle's cutoff 64·ε·D·λmax is 1.5e-12
+    /// for 60 coordinates and 6.0e-12 to 6.3e-12 for 240. The estimate of λmax lies within
+    /// [`ESTIMATE_ACCURACY`] below λmax, so the certificate's cutoff lies at most that fraction
+    /// below the oracle's, and the certificate gives the oracle's verdict outside that band.
+    /// Inside it, where the 240-coordinate cases of epsilon 3e-12 lie, 12% below the cutoff, the
+    /// certificate gives the verdict of its own cutoff 64·ε·D·max(estimate, 1) away from it.
+    #[test]
+    fn certificate_matches_the_spectral_oracle_across_the_cutoff() {
+        let epsilons = [
+            1e-6, 1e-8, 1e-10, 1e-11, 3e-12, 1e-12, 3e-13, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 0.0,
+            -1e-15, -1e-13,
+        ];
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for dimension in [60, 240] {
+            for trial in 0..2 {
+                let rotation = DMatrix::from_fn(dimension, dimension, |_, _| random.next())
+                    .qr()
+                    .q();
+                let mut spectrum = DVector::from_fn(dimension, |_, _| 0.55 + 0.9 * random.next());
+                spectrum[1] = 1.0;
+                let scaling = DVector::from_fn(dimension, |_, _| 10f64.powf(6.0 * random.next()));
+                for &epsilon in &epsilons {
+                    spectrum[0] = epsilon;
+                    let matrix =
+                        &rotation * DMatrix::from_diagonal(&spectrum) * rotation.transpose();
+                    let scaled = DMatrix::from_fn(dimension, dimension, |row, column| {
+                        matrix[(row, column)] * scaling[row] * scaling[column]
+                    });
+                    for (matrix, scaled) in [(&matrix, false), (&scaled, true)] {
+                        let case = format!(
+                            "dimension {dimension}, trial {trial}, epsilon {epsilon:e}, scaled {scaled}"
+                        );
+                        let eigenvalues = scaled_spectrum(matrix);
+                        let estimate = largest_eigenvalue_estimate(matrix);
+                        let largest = eigenvalues.max();
+                        assert!(
+                            within_accuracy(estimate, largest),
+                            "{case}: estimate {estimate}, largest {largest}"
+                        );
+                        let cutoff =
+                            RANK_TOLERANCE_FACTOR * f64::EPSILON * dimension as f64 * largest;
+                        let smallest = eigenvalues.min();
+                        let oracle = spectral_rank(matrix) == Some(dimension);
+                        let certificate = certifies_full_rank(matrix);
+                        if smallest > cutoff || smallest <= (1.0 - ESTIMATE_ACCURACY) * cutoff {
+                            assert_eq!(certificate, oracle, "{case}");
+                        }
+                        let own = RANK_TOLERANCE_FACTOR
+                            * f64::EPSILON
+                            * dimension as f64
+                            * estimate.max(1.0);
+                        if smallest > 1.1 * own || smallest < 0.9 * own {
+                            assert_eq!(certificate, smallest > own, "{case}");
+                        }
+                        if epsilon >= 1e-10 || epsilon <= 1e-14 {
+                            assert_eq!(oracle, epsilon >= 1e-10, "{case}");
+                        }
+                    }
                 }
             }
         }
     }
 
+    /// A sensor covariance is reported only when positive definite: a block with a negative
+    /// eigenvalue, which a refinement too near the certificate's cutoff could leave, or a NaN,
+    /// fails the test.
     #[test]
-    fn in_place_eigenvalues_match_a_reference_decomposition() {
-        let mut state = 0x9e37_79b9_7f4a_7c15;
-        for (dimension, rank) in [(1, 1), (2, 1), (3, 3), (8, 5), (40, 33), (65, 65)] {
-            for indefinite in [false, true] {
-                let matrix = random_symmetric(dimension, rank, indefinite, &mut state);
-                let mut expected: Vec<f64> =
-                    matrix.symmetric_eigenvalues().iter().copied().collect();
-                let mut storage: Vec<f64> = matrix.iter().copied().collect();
-                let mut off_diagonal = vec![0.0; dimension];
-                let mut products = vec![0.0; 2 * dimension];
-                symmetric_eigenvalues_in_place(
-                    &mut storage,
-                    &mut off_diagonal,
-                    &mut products,
-                    dimension,
-                    false,
-                )
-                .unwrap();
-                let mut actual = storage[..dimension].to_vec();
-                expected.sort_by(f64::total_cmp);
-                actual.sort_by(f64::total_cmp);
-                let magnitude = expected
-                    .iter()
-                    .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-                for (actual, expected) in actual.iter().zip(&expected) {
-                    assert!(
-                        (actual - expected).abs() <= 1e-12 * magnitude,
-                        "dimension {dimension}: {actual} != {expected}"
-                    );
-                }
-            }
+    fn only_a_positive_definite_sensor_block_counts_as_a_covariance() {
+        let mut block = [0.0; 36];
+        for index in 0..6 {
+            block[7 * index] = 1.0 + index as f64;
         }
-    }
-
-    #[test]
-    fn dense_rank_diagnostic_recovers_rank_of_a_generic_semidefinite_matrix() {
-        let mut state = 0x2545_f491_4f6c_dd1d;
-        let matrix = random_symmetric(40, 33, false, &mut state);
-        let mut storage: Vec<f64> = matrix.iter().copied().collect();
-        let (mut scale, mut products) = (vec![0.0; 40], vec![0.0; 80]);
-        assert_eq!(
-            spectral_rank(&mut storage, &mut scale, &mut products, 40, false),
-            Ok(33)
-        );
-    }
-
-    #[test]
-    fn dense_rank_diagnostic_tolerates_roundoff_but_rejects_real_indefiniteness() {
-        let (mut scale, mut products) = (vec![0.0; 3], vec![0.0; 6]);
-        let mut rank =
-            |mut matrix: Vec<f64>| spectral_rank(&mut matrix, &mut scale, &mut products, 3, false);
-        let roundoff = vec![1.0, 1.0, 0.0, 1.0, 1.0 - f64::EPSILON, 0.0, 0.0, 0.0, 0.5];
-        assert_eq!(rank(roundoff), Ok(2));
-
-        let deficient = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        assert_eq!(rank(deficient), Ok(1));
-
-        let indefinite = vec![1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, -1e-3];
-        assert!(rank(indefinite).is_err());
-
-        // 105 I - v v^T has the known null vector v = [1, 2, 10].
-        // This checks that the eigen solver recovers rank even when the null is
-        // not aligned with a coordinate axis.
-        let rotated_null = vec![104.0, -2.0, -10.0, -2.0, 101.0, -20.0, -10.0, -20.0, 5.0];
-        assert_eq!(rank(rotated_null), Ok(2));
+        block[1] = 0.5;
+        block[6] = 0.5;
+        assert!(positive_definite(&block));
+        // Coordinates 0 and 1 correlated beyond their variances: eigenvalue 1.5 - sqrt(4.25) < 0.
+        let mut indefinite = block;
+        (indefinite[1], indefinite[6]) = (2.0, 2.0);
+        assert!(!positive_definite(&indefinite));
+        let mut not_a_number = block;
+        not_a_number[35] = f64::NAN;
+        assert!(!positive_definite(&not_a_number));
     }
 }

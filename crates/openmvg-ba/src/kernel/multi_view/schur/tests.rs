@@ -1,28 +1,127 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use nalgebra::{DMatrix, DVector};
-
-use super::assembly::{DenseHessian, ReducedBuffers, prepare_damping_diagonal};
-use super::point::{
-    linearize_point_with_hessian, multiply_2x3_3x3, multiply_pose, pose_motion, scale_2x3,
+use super::assembly::{
+    Assembly, DenseHessian, ReducedBuffers, SchurAssemblyMut, assemble_with_hessian_problem,
+    prepare_damping_diagonal,
 };
+use super::point::{linearize_point_with_hessian, multiply_2x3_3x3, multiply_pose, pose_motion};
 use super::priors::{pose_prior_jacobian, pose_prior_residual};
 use super::*;
+use crate::kernel::RelativePose;
 #[cfg(feature = "faer")]
 use crate::kernel::multi_view::CameraPoseVariables;
-use crate::kernel::multi_view::dense::{self, DenseBundleAdjustmentWorkspace};
+#[cfg(feature = "faer")]
+use crate::kernel::multi_view::PosePrior;
 use crate::kernel::multi_view::model::{ObservationModel, rotate, transform};
 use crate::kernel::multi_view::{
     AngularObservation, BundleAdjustmentPriors, FixedVariableBlocks, MultiViewMeasurements,
-    PixelObservation, PosePrior, ScaleGauge,
+    PixelObservation, ScaleGauge,
 };
-use crate::kernel::{PinholeCamera, RelativePose};
 use crate::numerics::jet::Jet;
 use crate::numerics::manifold;
 use crate::numerics::refine::{Loss, NoiseModel};
+use openmvg_core::camera::{Camera, PinholeCamera};
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The dense reduced camera system of calibrated cameras that these tests assemble: camera 0 has
+/// no coordinate, the fixed-baseline camera five and every other camera six.
+struct DenseSystem {
+    dimension: usize,
+    camera_offsets: Vec<usize>,
+    camera_pose_dimensions: Vec<usize>,
+    intrinsic_offsets: Vec<usize>,
+    intrinsic_dimensions: Vec<usize>,
+    hessian: Vec<f64>,
+    gradient: Vec<f64>,
+    full_gradient: Vec<f64>,
+    diagonal: Vec<f64>,
+    cross: Vec<f64>,
+    active_parameters: Vec<usize>,
+    parameter_marks: Vec<bool>,
+}
+
+impl DenseSystem {
+    fn new(camera_count: usize, gauge: ScaleGauge) -> Self {
+        let camera_pose_dimensions: Vec<usize> = (0..camera_count)
+            .map(|camera| match gauge {
+                _ if camera == 0 => 0,
+                ScaleGauge::FixedBaseline { camera: baseline } if baseline == camera => 5,
+                _ => 6,
+            })
+            .collect();
+        let camera_offsets: Vec<usize> = camera_pose_dimensions
+            .iter()
+            .scan(0, |offset, dimension| {
+                let start = *offset;
+                *offset += dimension;
+                Some(start)
+            })
+            .collect();
+        let intrinsic_offsets = camera_offsets
+            .iter()
+            .zip(&camera_pose_dimensions)
+            .map(|(offset, dimension)| offset + dimension)
+            .collect();
+        let dimension = camera_pose_dimensions.iter().sum();
+        Self {
+            dimension,
+            camera_offsets,
+            camera_pose_dimensions,
+            intrinsic_offsets,
+            intrinsic_dimensions: vec![0; camera_count],
+            hessian: vec![0.0; dimension * dimension],
+            gradient: vec![0.0; dimension],
+            full_gradient: vec![0.0; dimension],
+            diagonal: vec![0.0; dimension],
+            cross: vec![0.0; dimension * 3],
+            active_parameters: vec![0; dimension],
+            parameter_marks: vec![false; dimension],
+        }
+    }
+
+    /// Assemble `problem` under `policy`, the reduced system materialized in `hessian`.
+    fn assemble(
+        &mut self,
+        problem: BaProblemView<'_>,
+        policy: LinearizationPolicy<'_>,
+    ) -> Assembly {
+        let layout = VariableLayout {
+            offsets: &self.camera_offsets,
+            pose_dimensions: &self.camera_pose_dimensions,
+            intrinsic_offsets: &self.intrinsic_offsets,
+            intrinsic_dimensions: &self.intrinsic_dimensions,
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
+            pose_masks: &[],
+            #[cfg(feature = "faer")]
+            pose_variables: CameraPoseVariables::RotationAndTranslation,
+        };
+        let mut hessian = DenseHessian {
+            values: &mut self.hessian,
+            dimension: self.dimension,
+        };
+        assemble_with_hessian_problem(
+            problem,
+            policy,
+            SchurAssemblyMut {
+                dimension: self.dimension,
+                layout,
+                materialize_schur: true,
+                finalize: true,
+                hessian: &mut hessian,
+                gradient: &mut self.gradient,
+                full_gradient: &mut self.full_gradient,
+                diagonal: &mut self.diagonal,
+                cross: &mut self.cross,
+                active_parameters: &mut self.active_parameters,
+                parameter_marks: &mut self.parameter_marks,
+                point_cache: None,
+            },
+        )
+    }
+}
 
 #[test]
 fn block_local_damping_floor_does_not_cross_contaminate_parameter_blocks() {
@@ -34,6 +133,27 @@ fn block_local_damping_floor_does_not_cross_contaminate_parameter_blocks() {
     let first_block_floor = 64.0 * f64::EPSILON * 1.0e24;
     assert_eq!(clamped, 1);
     assert_eq!(diagonal, [1.0e24, first_block_floor, 4.0, 1.0]);
+}
+
+#[cfg(feature = "faer")]
+#[test]
+fn the_damping_floor_keeps_rotation_and_translation_apart() {
+    // A free pose whose translation curvature is 1e-20 of its rotation curvature, as world
+    // units of 1e10 make it, and a translation-only camera: neither floor binds.
+    let mut diagonal = [
+        1.0e4, 2.0e4, 3.0e4, 1.0e-16, 2.0e-16, 3.0e-16, 5.0, 1.0e-30, 1.0,
+    ];
+    let masks = [
+        crate::PoseVariables::FREE,
+        crate::PoseVariables::FIXED.with_translation(true),
+    ];
+    let layout = VariableLayout::calibrated(&[0, 6], &[6, 3]).with_pose_masks(&masks);
+    let unclamped = diagonal;
+
+    assert_eq!(prepare_damping_diagonal(&mut diagonal, layout), 1);
+    // Only the translation-only camera's coordinate below 64 eps of its block rises.
+    assert_eq!(diagonal[..7], unclamped[..7]);
+    assert_eq!(diagonal[7], 64.0 * f64::EPSILON * 5.0);
 }
 
 #[test]
@@ -49,56 +169,17 @@ fn block_without_curvature_keeps_a_damping_floor_that_survives_small_lambda() {
     assert!(1.0e-12 * diagonal[0] > 0.0);
 }
 
-#[test]
-fn disabled_dense_rank_diagnostics_are_reported_as_unassessed() {
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(2, 1)
-        .expect("small workspace")
-        .with_exact_camera_rank_diagnostics(false);
-    let assembly = Assembly {
-        valid: true,
-        weak_point_count: 0,
-        minimum_point_rcond: 1.0,
-        scaled_gradient_inf_norm: 0.0,
-        point_model_reduction: 0.0,
-        cost: 0.0,
-        squared_residual: 0.0,
-        minimum_reduced_diagonal: 0.0,
-        maximum_reduced_diagonal: 0.0,
-        damping_floor_clamp_count: 0,
-    };
-
-    let diagnostics = diagnostics_with_expected_nullity(&mut workspace, 6, 1, &assembly);
-
-    assert!(!diagnostics.pose_rank_assessed);
-    assert_eq!(diagnostics.pose_rank, 0);
-    assert_eq!(
-        diagnostics.observable_camera_hessian_reciprocal_condition_number,
-        0.0
-    );
-    assert!(diagnostics.point_rank_assessed);
-    assert!(diagnostics.is_well_constrained());
-}
-
-#[test]
-fn skipped_final_diagnostics_are_explicitly_unassessed() {
-    let diagnostics = unassessed_diagnostics(12, 1);
-
-    assert!(!diagnostics.pose_rank_assessed);
-    assert!(!diagnostics.point_rank_assessed);
-    assert_eq!(diagnostics.weak_point_count, 0);
-    assert!(diagnostics.is_well_constrained());
-}
-
+#[cfg(feature = "faer")]
 #[test]
 fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
-    let camera = PinholeCamera::new(430.0, 415.0, 0.0, 0.0);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 0.0, 0.0).unwrap();
     let observations = [
         PixelObservation::new(0, [10.0, 5.0]),
         PixelObservation::new(1, [-10.0, 5.0]),
     ];
     let offsets = [0, 2];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -112,6 +193,7 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
     let previous = [0.5, 0.0, 5.0];
     let candidate = |candidate_poses: &[RelativePose], stepped: [f64; 3]| {
         candidate_point(
+            None,
             model,
             &poses,
             candidate_poses,
@@ -121,6 +203,7 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
             Loss::L2,
             NoiseModel::Unit,
             5.0,
+            None,
         )
     };
 
@@ -139,13 +222,94 @@ fn candidate_point_holds_a_point_its_own_step_makes_degenerate() {
     assert!(candidate(&collapsed, [0.0, 0.0, 1.0e6]).is_none());
 }
 
+/// A point seen by a camera 5 units away and by a telephoto camera 10^5 times farther with a
+/// focal 10^5 times longer, along rays 30 degrees apart, is as well determined as with two
+/// equal cameras: its block, not the distance ratio of its cameras, decides whether it moves.
+#[cfg(feature = "faer")]
+#[test]
+fn candidate_point_moves_a_determined_point_whose_cameras_lie_at_very_different_distances() {
+    let point = [0.5, 0.0, 5.0];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |v: [f64; 3]| v.map(|value| value / norm(&v));
+    // The camera at `center` looking at the point, with its y axis in the world's x-z plane.
+    let look_at = |center: [f64; 3]| {
+        let axis = unit(std::array::from_fn(|index| point[index] - center[index]));
+        let side = unit(cross([0.0, 1.0, 0.0], axis));
+        let up = cross(axis, side);
+        let rotation = [side, up, axis];
+        RelativePose {
+            rotation,
+            translation: rotation
+                .map(|row| -(row[0] * center[0] + row[1] * center[1] + row[2] * center[2])),
+        }
+    };
+    let distance = 5.0e5;
+    let angle = 30.0_f64.to_radians();
+    let poses = [
+        look_at([0.0; 3]),
+        look_at([
+            point[0] + distance * angle.sin(),
+            0.0,
+            point[2] - distance * angle.cos(),
+        ]),
+    ];
+    let cameras = vec![
+        Camera::Pinhole(PinholeCamera::try_new(430.0, 430.0, 0.0, 0.0).unwrap()),
+        Camera::Pinhole(PinholeCamera::try_new(430.0e5, 430.0e5, 0.0, 0.0).unwrap()),
+    ];
+    let observations: Vec<_> = (0..2)
+        .map(|camera| {
+            let camera_point = transform(&poses[camera], &point);
+            let Camera::Pinhole(pinhole) = &cameras[camera] else {
+                unreachable!()
+            };
+            PixelObservation::new(
+                camera,
+                [
+                    pinhole.focal_x() * camera_point[0] / camera_point[2],
+                    pinhole.focal_y() * camera_point[1] / camera_point[2],
+                ],
+            )
+        })
+        .collect();
+    let offsets = [0, 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
+        observations: &observations,
+        point_offsets: &offsets,
+        cameras: &cameras,
+    });
+    let stepped = [0.51, 0.0, 5.0];
+    let candidate = candidate_point(
+        None,
+        model,
+        &poses,
+        &poses,
+        &point,
+        stepped,
+        0,
+        Loss::L2,
+        NoiseModel::Unit,
+        5.0,
+        None,
+    )
+    .expect("an admissible step");
+    assert!(candidate.moved, "the stepped point is held");
+    assert_eq!(candidate.position, stepped);
+}
+
 #[test]
 fn fixed_baseline_pixel_jacobian_matches_the_retraction() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observation = [PixelObservation::new(1, [91.3, -37.1])];
     let offsets = [0, 1];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observation,
         point_offsets: &offsets,
         cameras: &cameras,
@@ -165,59 +329,24 @@ fn free_scale_angular_jacobian_matches_the_retraction() {
 }
 
 #[test]
-fn fixed_translation_component_jacobian_matches_the_retraction() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0);
-    let observation = [PixelObservation::new(1, [91.3, -37.1])];
-    let offsets = [0, 1];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
-        observations: &observation,
-        point_offsets: &offsets,
-        cameras: &cameras,
-    });
-    check_retraction_jacobian(
-        model,
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: super::super::TranslationComponent::X,
-        },
-    );
-}
-
-#[test]
 fn local_pose_and_point_charts_match_dual_oracle() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observation = [PixelObservation::new(1, [91.3, -37.1])];
     let offsets = [0, 1];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observation,
         point_offsets: &offsets,
         cameras: &cameras,
     });
-    for gauge in [
-        ScaleGauge::Free,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: super::super::TranslationComponent::X,
-        },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: super::super::TranslationComponent::Y,
-        },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: super::super::TranslationComponent::Z,
-        },
-    ] {
-        check_dual_retraction_jacobian(model, camera, observation[0].point, gauge);
+    for gauge in [ScaleGauge::Free, ScaleGauge::FixedBaseline { camera: 1 }] {
+        check_dual_retraction_jacobian(model, &camera, observation[0].point, gauge);
     }
 }
 
 #[test]
 fn tiny_global_normal_equations_match_dual_oracle() {
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0).with_skew(0.7);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
@@ -226,16 +355,16 @@ fn tiny_global_normal_equations_match_dual_oracle() {
         PixelObservation::new(1, [91.3, -37.1]),
     ];
     let point_offsets = [0, 2];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
     });
     let gauge_kind = ScaleGauge::FixedBaseline { camera: 1 };
-    let gauge = GaugeState::new(gauge_kind, &poses, 0.83);
-    let mut workspace = DenseBundleAdjustmentWorkspace::try_new(2, 1).unwrap();
-    let camera_dimension = configure_layout(&mut workspace, 2, gauge_kind, 0);
+    let gauge = GaugeState::new(gauge_kind, &poses);
+    let workspace = DenseSystem::new(2, gauge_kind);
+    let camera_dimension = workspace.dimension;
     assert_eq!(camera_dimension, 5);
     let mut camera_hessian = vec![0.0; camera_dimension * camera_dimension];
     let mut camera_gradient = vec![0.0; camera_dimension];
@@ -259,6 +388,8 @@ fn tiny_global_normal_equations_match_dual_oracle() {
             pose_dimensions: &workspace.camera_pose_dimensions,
             intrinsic_offsets: &workspace.intrinsic_offsets,
             intrinsic_dimensions: &workspace.intrinsic_dimensions,
+            sensor_offsets: &[],
+            sensor_dimensions: &[],
             pose_masks: &[],
             #[cfg(feature = "faer")]
             pose_variables: CameraPoseVariables::RotationAndTranslation,
@@ -273,12 +404,11 @@ fn tiny_global_normal_equations_match_dual_oracle() {
     )
     .unwrap();
 
-    let fixed_camera_point =
-        oracle_fixed_camera_point(poses[0], point, camera_dimension, gauge.scene_scale);
+    let fixed_camera_point = oracle_fixed_camera_point(poses[0], point, camera_dimension);
     let moving_camera_point = oracle_camera_point(pose, point, gauge, camera_dimension);
     let dual_residuals = [
-        oracle_pixel_residual(camera, observations[0].point, &fixed_camera_point),
-        oracle_pixel_residual(camera, observations[1].point, &moving_camera_point),
+        oracle_pixel_residual(&camera, observations[0].point, &fixed_camera_point),
+        oracle_pixel_residual(&camera, observations[1].point, &moving_camera_point),
     ];
     let mut dual_gradient = [0.0; 8];
     let mut dual_hessian = [[0.0; 8]; 8];
@@ -329,6 +459,7 @@ fn tiny_global_normal_equations_match_dual_oracle() {
     }
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn expected_scale_nullity_respects_partial_prior_information() {
     let poses = [
@@ -421,18 +552,11 @@ fn pose_prior_jacobian_matches_each_translation_chart() {
     let pose = RelativePose::new(manifold::exp_so3(&[0.2, -0.1, 0.05]), [0.7, -0.2, 0.1]);
     let mean = RelativePose::new(manifold::exp_so3(&[-0.08, 0.04, 0.03]), [0.6, -0.1, 0.15]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
-    for gauge_kind in [
-        ScaleGauge::Free,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        ScaleGauge::FixedTranslationComponent {
-            camera: 1,
-            component: super::super::TranslationComponent::X,
-        },
-    ] {
-        let gauge = GaugeState::new(gauge_kind, &poses, 0.9);
+    for gauge_kind in [ScaleGauge::Free, ScaleGauge::FixedBaseline { camera: 1 }] {
+        let gauge = GaugeState::new(gauge_kind, &poses);
         let dimension = if gauge.fixed_camera.is_some() { 5 } else { 6 };
         let residual = pose_prior_residual(&pose, &mean);
-        let analytic = pose_prior_jacobian(&residual, 1, gauge, dimension);
+        let analytic = pose_prior_jacobian(&residual, gauge, dimension);
         let epsilon = 2e-7;
         for parameter in 0..dimension {
             let mut positive = [0.0; 6];
@@ -452,192 +576,25 @@ fn pose_prior_jacobian_matches_each_translation_chart() {
 }
 
 #[test]
-fn dense_normal_equations_and_schur_give_the_same_step() {
-    let (poses, points, observations, point_offsets, cameras) = pixel_fixture(8, true);
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
-        observations: &observations,
-        point_offsets: &point_offsets,
-        cameras: &cameras,
-    });
-    let gauge_kind = ScaleGauge::FixedBaseline { camera: 1 };
-    let gauge = GaugeState::new(gauge_kind, &poses, 1.0);
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(
-        &mut workspace,
-        poses.len(),
-        gauge_kind,
-        model.intrinsic_dimension(),
-    );
-    let damping = 1e-3;
-    let full_dimension = dimension + 3 * points.len();
-    let mut full_hessian = DMatrix::zeros(full_dimension, full_dimension);
-    let mut full_gradient = DVector::zeros(full_dimension);
-    let mut camera_hessian = vec![0.0; dimension * dimension];
-    let mut camera_gradient = vec![0.0; dimension];
-    let mut camera_diagonal = vec![0.0; dimension];
-    let mut ignored_gradient = vec![0.0; dimension];
-    let mut cross = vec![0.0; dimension * 3];
-
-    for (point_index, point) in points.iter().enumerate() {
-        cross.fill(0.0);
-        let mut reduced_hessian = DenseHessian {
-            values: &mut camera_hessian,
-            dimension,
-        };
-        let local = linearize_point_with_hessian::<true, false, _>(
-            model,
-            &poses,
-            point,
-            point_index,
-            gauge,
-            Loss::L2,
-            NoiseModel::Unit,
-            VariableLayout {
-                offsets: &workspace.camera_offsets,
-                pose_dimensions: &workspace.camera_pose_dimensions,
-                intrinsic_offsets: &workspace.intrinsic_offsets,
-                intrinsic_dimensions: &workspace.intrinsic_dimensions,
-                pose_masks: &[],
-                #[cfg(feature = "faer")]
-                pose_variables: CameraPoseVariables::RotationAndTranslation,
-            },
-            &mut cross,
-            Some(ReducedBuffers {
-                hessian: &mut reduced_hessian,
-                gradient: &mut camera_gradient,
-                full_gradient: &mut ignored_gradient,
-                diagonal: &mut camera_diagonal,
-            }),
-        )
-        .expect("fixture is projectable");
-        let point_offset = dimension + 3 * point_index;
-        for row in 0..3 {
-            full_gradient[point_offset + row] = local.gradient[row];
-            for column in 0..3 {
-                full_hessian[(point_offset + row, point_offset + column)] =
-                    local.hessian[row][column];
-            }
-        }
-        for camera_parameter in 0..dimension {
-            for coordinate in 0..3 {
-                let value = cross[camera_parameter * 3 + coordinate];
-                full_hessian[(camera_parameter, point_offset + coordinate)] = value;
-                full_hessian[(point_offset + coordinate, camera_parameter)] = value;
-            }
-        }
-        let point_scale = (0..3)
-            .map(|index| local.hessian[index][index])
-            .fold(0.0, f64::max);
-        let point_floor = 64.0 * f64::EPSILON * point_scale.max(f64::MIN_POSITIVE);
-        for coordinate in 0..3 {
-            full_hessian[(point_offset + coordinate, point_offset + coordinate)] +=
-                damping * local.hessian[coordinate][coordinate].max(point_floor);
-        }
-    }
-    for row in 0..dimension {
-        full_gradient[row] = camera_gradient[row];
-        for column in 0..dimension {
-            full_hessian[(row, column)] = camera_hessian[row * dimension + column];
-        }
-    }
-    let camera_scale = camera_diagonal.iter().copied().fold(0.0, f64::max);
-    let camera_floor = 64.0 * f64::EPSILON * camera_scale.max(f64::MIN_POSITIVE);
-    for parameter in 0..dimension {
-        full_hessian[(parameter, parameter)] +=
-            damping * camera_diagonal[parameter].max(camera_floor);
-    }
-    let full_step = full_hessian
-        .lu()
-        .solve(&(-full_gradient))
-        .expect("damped full system is nonsingular");
-
-    let assembly = assemble_problem(
-        BaProblemView {
-            model,
-            poses: &poses,
-            points: &points,
-            fixed: FixedVariableBlocks::NONE,
-            priors: BundleAdjustmentPriors::NONE,
-        },
-        LinearizationPolicy {
-            gauge,
-            loss: Loss::L2,
-            noise: NoiseModel::Unit,
-            damping,
-            prior_sqrt_scale: 1.0,
-        },
-        dimension,
-        &mut workspace,
-    );
-    assert!(assembly.valid);
-    assert!(dense::solve_camera_step(&mut workspace, dimension));
-    for parameter in 0..dimension {
-        assert_close(workspace.step[parameter], full_step[parameter], 2e-9);
-    }
-    let layout = VariableLayout {
-        offsets: &workspace.camera_offsets,
-        pose_dimensions: &workspace.camera_pose_dimensions,
-        intrinsic_offsets: &workspace.intrinsic_offsets,
-        intrinsic_dimensions: &workspace.intrinsic_dimensions,
-        pose_masks: &[],
-        #[cfg(feature = "faer")]
-        pose_variables: CameraPoseVariables::RotationAndTranslation,
-    };
-    for (point_index, point) in points.iter().enumerate() {
-        let (step, _) = point_step_with_prior_and_damping_norm(
-            model,
-            &poses,
-            point,
-            point_index,
-            gauge,
-            Loss::L2,
-            NoiseModel::Unit,
-            damping,
-            &workspace.step[..dimension],
-            layout,
-            &mut workspace.cross,
-            &mut workspace.active_parameters,
-            &mut workspace.parameter_marks,
-            None,
-        )
-        .expect("damped point block is nonsingular");
-        for coordinate in 0..3 {
-            assert_close(
-                step[coordinate],
-                full_step[dimension + 3 * point_index + coordinate],
-                2e-9,
-            );
-        }
-    }
-}
-
-#[test]
 fn free_scale_direction_is_a_schur_null_vector() {
     let (poses, points, observations, point_offsets, cameras) = pixel_fixture(12, false);
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
     });
     let gauge_kind = ScaleGauge::Free;
-    let scene_scale = 0.8;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(
-        &mut workspace,
-        poses.len(),
-        gauge_kind,
-        model.intrinsic_dimension(),
-    );
-    let assembly = assemble_problem(
+    let gauge = GaugeState::new(gauge_kind, &poses);
+    let mut workspace = DenseSystem::new(poses.len(), gauge_kind);
+    let dimension = workspace.dimension;
+    let assembly = workspace.assemble(
         BaProblemView {
             model,
             poses: &poses,
             points: &points,
             fixed: FixedVariableBlocks::NONE,
             priors: BundleAdjustmentPriors::NONE,
+            inactive_points: &[],
         },
         LinearizationPolicy {
             gauge,
@@ -646,15 +603,13 @@ fn free_scale_direction_is_a_schur_null_vector() {
             damping: 0.0,
             prior_sqrt_scale: 1.0,
         },
-        dimension,
-        &mut workspace,
     );
     assert!(assembly.valid);
     let mut scale_direction = vec![0.0; dimension];
     for (camera, pose) in poses.iter().enumerate().skip(1) {
         let offset = workspace.camera_offsets[camera];
         for coordinate in 0..3 {
-            scale_direction[offset + 3 + coordinate] = pose.translation[coordinate] / scene_scale;
+            scale_direction[offset + 3 + coordinate] = pose.translation[coordinate];
         }
     }
     let product: Vec<f64> = (0..dimension)
@@ -677,18 +632,14 @@ fn check_retraction_jacobian(model: ObservationModel<'_>, gauge_kind: ScaleGauge
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
-    let scene_scale = 0.83;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let rotated = rotate(&pose, &point);
     let projection = model
         .project(0, &transform(&pose, &point))
         .expect("fixture is projectable");
     let camera_dimension = if gauge.fixed_camera == Some(1) { 5 } else { 6 };
     let analytic_pose = multiply_pose(&projection.jacobian, &pose_motion(&rotated, 1, gauge));
-    let analytic_point = scale_2x3(
-        multiply_2x3_3x3(&projection.jacobian, &pose.rotation),
-        scene_scale,
-    );
+    let analytic_point = multiply_2x3_3x3(&projection.jacobian, &pose.rotation);
     let epsilon = 2e-7;
     for parameter in 0..camera_dimension {
         let mut positive = [0.0; 6];
@@ -713,8 +664,8 @@ fn check_retraction_jacobian(model: ObservationModel<'_>, gauge_kind: ScaleGauge
     for coordinate in 0..3 {
         let mut plus = point;
         let mut minus = point;
-        plus[coordinate] += scene_scale * epsilon;
-        minus[coordinate] -= scene_scale * epsilon;
+        plus[coordinate] += epsilon;
+        minus[coordinate] -= epsilon;
         let plus_residual = model
             .project(0, &transform(&pose, &plus))
             .expect("positive perturbation is projectable")
@@ -772,17 +723,16 @@ fn oracle_mat_vec(matrix: &[[OracleJet; 3]; 3], vector: &[OracleJet; 3]) -> [Ora
 }
 
 fn oracle_pixel_residual(
-    camera: PinholeCamera,
+    camera: &PinholeCamera,
     observation: [f64; 2],
     point: &[OracleJet; 3],
 ) -> [OracleJet; 2] {
     let inverse_depth = point[2].recip();
-    let x_numerator =
-        OracleJet::constant(camera.fx) * point[0] + OracleJet::constant(camera.skew) * point[1];
     [
-        x_numerator * inverse_depth + OracleJet::constant(camera.cx - observation[0]),
-        OracleJet::constant(camera.fy) * point[1] * inverse_depth
-            + OracleJet::constant(camera.cy - observation[1]),
+        OracleJet::constant(camera.focal_x()) * point[0] * inverse_depth
+            + OracleJet::constant(camera.principal_x() - observation[0]),
+        OracleJet::constant(camera.focal_y()) * point[1] * inverse_depth
+            + OracleJet::constant(camera.principal_y() - observation[1]),
     ]
 }
 
@@ -797,13 +747,12 @@ fn oracle_camera_point(
     let point_delta: [OracleJet; 3] = std::array::from_fn(|coordinate| {
         OracleJet::constant(point[coordinate])
             + OracleJet::variable(0.0, camera_dimension + coordinate)
-                * OracleJet::constant(gauge.scene_scale)
     });
     let base_rotation = pose.rotation.map(|row| row.map(OracleJet::constant));
     let rotated = oracle_mat_vec(&base_rotation, &point_delta);
     let rotation_update = oracle_exp_so3(&rotation_delta);
     let rotated = oracle_mat_vec(&rotation_update, &rotated);
-    let translation = if camera_dimension == 5 && gauge.fixed_component.is_none() {
+    let translation = if camera_dimension == 5 {
         let tangent = [OracleJet::variable(0.0, 3), OracleJet::variable(0.0, 4)];
         let unnormalized: [OracleJet; 3] = std::array::from_fn(|coordinate| {
             OracleJet::constant(gauge.direction[coordinate])
@@ -815,22 +764,10 @@ fn oracle_camera_point(
             + unnormalized[2] * unnormalized[2])
             .sqrt();
         unnormalized.map(|value| OracleJet::constant(gauge.baseline) * value / norm)
-    } else if let Some(fixed) = gauge.fixed_component {
-        let mut local = 3;
-        std::array::from_fn(|coordinate| {
-            if coordinate == fixed {
-                OracleJet::constant(gauge.fixed_component_value)
-            } else {
-                let value = OracleJet::constant(pose.translation[coordinate])
-                    + OracleJet::variable(0.0, local) * OracleJet::constant(gauge.scene_scale);
-                local += 1;
-                value
-            }
-        })
     } else {
         std::array::from_fn(|coordinate| {
             OracleJet::constant(pose.translation[coordinate])
-                + OracleJet::variable(0.0, 3 + coordinate) * OracleJet::constant(gauge.scene_scale)
+                + OracleJet::variable(0.0, 3 + coordinate)
         })
     };
     std::array::from_fn(|coordinate| rotated[coordinate] + translation[coordinate])
@@ -840,11 +777,9 @@ fn oracle_fixed_camera_point(
     pose: RelativePose,
     point: [f64; 3],
     point_offset: usize,
-    scene_scale: f64,
 ) -> [OracleJet; 3] {
     let point_delta = std::array::from_fn(|coordinate| {
-        OracleJet::constant(point[coordinate])
-            + OracleJet::variable(0.0, point_offset + coordinate) * OracleJet::constant(scene_scale)
+        OracleJet::constant(point[coordinate]) + OracleJet::variable(0.0, point_offset + coordinate)
     });
     let rotation = pose.rotation.map(|row| row.map(OracleJet::constant));
     let rotated = oracle_mat_vec(&rotation, &point_delta);
@@ -855,24 +790,21 @@ fn oracle_fixed_camera_point(
 
 fn check_dual_retraction_jacobian(
     model: ObservationModel<'_>,
-    camera: PinholeCamera,
+    camera: &PinholeCamera,
     observation: [f64; 2],
     gauge_kind: ScaleGauge,
 ) {
     let pose = RelativePose::new(manifold::exp_so3(&[0.09, -0.06, 0.04]), [0.72, -0.13, 0.22]);
     let poses = [RelativePose::new(IDENTITY, [0.0; 3]), pose];
     let point = [0.34, -0.21, 3.7];
-    let gauge = GaugeState::new(gauge_kind, &poses, 0.83);
+    let gauge = GaugeState::new(gauge_kind, &poses);
     let camera_dimension = if gauge.fixed_camera == Some(1) { 5 } else { 6 };
     let rotated = rotate(&pose, &point);
     let projection = model
         .project(0, &transform(&pose, &point))
         .expect("fixture is projectable");
     let analytic_pose = multiply_pose(&projection.jacobian, &pose_motion(&rotated, 1, gauge));
-    let analytic_point = scale_2x3(
-        multiply_2x3_3x3(&projection.jacobian, &pose.rotation),
-        gauge.scene_scale,
-    );
+    let analytic_point = multiply_2x3_3x3(&projection.jacobian, &pose.rotation);
     let dual_point = oracle_camera_point(pose, point, gauge, camera_dimension);
     let dual = oracle_pixel_residual(camera, observation, &dual_point);
     for row in 0..2 {
@@ -900,23 +832,11 @@ fn retract_test_pose(
         &manifold::exp_so3(&[step[0], step[1], step[2]]),
         &pose.rotation,
     );
-    let translation = if camera_dimension == 5 && gauge.fixed_component.is_none() {
+    let translation = if camera_dimension == 5 {
         manifold::retract_s2(&gauge.direction, &gauge.basis, &[step[3], step[4]])
             .map(|value| gauge.baseline * value)
-    } else if let Some(fixed) = gauge.fixed_component {
-        let mut translation = pose.translation;
-        let mut local = 3;
-        for (coordinate, value) in translation.iter_mut().enumerate() {
-            if coordinate != fixed {
-                *value += gauge.scene_scale * step[local];
-                local += 1;
-            }
-        }
-        translation
     } else {
-        std::array::from_fn(|coordinate| {
-            pose.translation[coordinate] + gauge.scene_scale * step[3 + coordinate]
-        })
+        std::array::from_fn(|coordinate| pose.translation[coordinate] + step[3 + coordinate])
     };
     RelativePose::new(rotation, translation)
 }
@@ -926,7 +846,7 @@ type PixelFixture = (
     Vec<[f64; 3]>,
     Vec<PixelObservation>,
     Vec<usize>,
-    [PinholeCamera; 3],
+    Vec<Camera>,
 );
 
 fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture {
@@ -935,7 +855,7 @@ fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture
         RelativePose::new(manifold::exp_so3(&[0.01, -0.04, 0.02]), [1.0, 0.08, 0.03]),
         RelativePose::new(manifold::exp_so3(&[-0.03, 0.02, 0.01]), [0.22, 0.91, 0.11]),
     ];
-    let cameras = [PinholeCamera::new(470.0, 450.0, 8.0, -5.0); 3];
+    let cameras = vec![Camera::try_pinhole(470.0, 450.0, 8.0, -5.0).unwrap(); 3];
     let points: Vec<_> = (0..point_count)
         .map(|index| {
             let x = index as f64;
@@ -950,15 +870,12 @@ fn pixel_fixture(point_count: usize, perturb_observations: bool) -> PixelFixture
     let mut point_offsets = Vec::with_capacity(point_count + 1);
     point_offsets.push(0);
     for (point_index, point) in points.iter().enumerate() {
-        for camera in 0..3 {
-            let camera_point = transform(&poses[camera], point);
-            let intrinsics = cameras[camera];
+        for (camera, pose) in poses.iter().enumerate() {
+            let camera_point = transform(pose, point);
             let inverse_z = camera_point[2].recip();
             let mut pixel = [
-                intrinsics.fx * camera_point[0] * inverse_z
-                    + intrinsics.skew * camera_point[1] * inverse_z
-                    + intrinsics.cx,
-                intrinsics.fy * camera_point[1] * inverse_z + intrinsics.cy,
+                470.0 * camera_point[0] * inverse_z + 8.0,
+                450.0 * camera_point[1] * inverse_z - 5.0,
             ];
             if perturb_observations {
                 let sign = if (point_index + camera) % 2 == 0 {
@@ -1011,10 +928,10 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
     ];
     let point = [0.3, 0.2, 6.0];
     let measurement = [20.0, -10.0];
-    let camera = PinholeCamera::new(430.0, 415.0, 13.0, -8.0);
+    let camera = PinholeCamera::try_new(430.0, 415.0, 13.0, -8.0).unwrap();
     let observations = [PixelObservation::new(0, measurement)];
-    let cameras = [camera, camera];
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let cameras = vec![Camera::Pinhole(camera.clone()); 2];
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &[0, 1],
         cameras: &cameras,
@@ -1038,7 +955,7 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
         &poses,
         &point,
         0,
-        GaugeState::new(ScaleGauge::Free, &poses, 1.0),
+        GaugeState::new(ScaleGauge::Free, &poses),
         Loss::L2,
         NoiseModel::Unit,
         layout,
@@ -1116,7 +1033,9 @@ fn rotation_only_camera_zero_normal_terms_match_center_preserving_differences() 
 ///
 /// The per-observation Jacobian tests above check one residual at a time. This one checks the
 /// assembly built on them: robust-loss weights, the gauge chart, and camera priors, for the
-/// reduced camera gradient (points held fixed) and for every point block's gradient.
+/// reduced camera gradient (points held fixed) and for every point block's gradient. `model` is
+/// calibrated: the layout has no intrinsic block.
+#[cfg(feature = "faer")]
 fn check_assembled_gradient(
     model: ObservationModel<'_>,
     poses: [RelativePose; 3],
@@ -1125,28 +1044,22 @@ fn check_assembled_gradient(
     loss: Loss,
     priors: BundleAdjustmentPriors<'_>,
 ) {
-    let scene_scale = 1.0;
-    let gauge = GaugeState::new(gauge_kind, &poses, scene_scale);
-    let mut workspace =
-        DenseBundleAdjustmentWorkspace::try_new(3, points.len()).expect("small fixed workspace");
-    let dimension = configure_layout(
-        &mut workspace,
-        poses.len(),
-        gauge_kind,
-        model.intrinsic_dimension(),
-    );
+    let gauge = GaugeState::new(gauge_kind, &poses);
+    let mut workspace = DenseSystem::new(poses.len(), gauge_kind);
+    let dimension = workspace.dimension;
     let total_cost = |poses: &[RelativePose], points: &[[f64; 3]]| -> f64 {
-        let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit);
+        let (observation_cost, _) = metrics(model, poses, points, loss, NoiseModel::Unit, &[]);
         observation_cost + prior_cost(model, poses, points, priors).expect("prior camera exists")
     };
 
-    let assembly = assemble_problem(
+    let assembly = workspace.assemble(
         BaProblemView {
             model,
             poses: &poses,
             points,
             fixed: FixedVariableBlocks::NONE,
             priors,
+            inactive_points: &[],
         },
         LinearizationPolicy {
             gauge,
@@ -1155,8 +1068,6 @@ fn check_assembled_gradient(
             damping: 0.0,
             prior_sqrt_scale: 1.0,
         },
-        dimension,
-        &mut workspace,
     );
     assert!(assembly.valid);
     assert_close(assembly.cost, total_cost(&poses, points), 1e-12);
@@ -1215,6 +1126,8 @@ fn check_assembled_gradient(
                 pose_dimensions: &workspace.camera_pose_dimensions,
                 intrinsic_offsets: &workspace.intrinsic_offsets,
                 intrinsic_dimensions: &workspace.intrinsic_dimensions,
+                sensor_offsets: &[],
+                sensor_dimensions: &[],
                 pose_masks: &[],
                 #[cfg(feature = "faer")]
                 pose_variables: CameraPoseVariables::RotationAndTranslation,
@@ -1231,8 +1144,8 @@ fn check_assembled_gradient(
         for coordinate in 0..3 {
             let mut plus = points.to_vec();
             let mut minus = points.to_vec();
-            plus[point_index][coordinate] += scene_scale * epsilon;
-            minus[point_index][coordinate] -= scene_scale * epsilon;
+            plus[point_index][coordinate] += epsilon;
+            minus[point_index][coordinate] -= epsilon;
             let numerical =
                 (total_cost(&poses, &plus) - total_cost(&poses, &minus)) / (2.0 * epsilon);
             assert_close(local.gradient[coordinate], numerical, tolerance);
@@ -1240,6 +1153,7 @@ fn check_assembled_gradient(
     }
 }
 
+#[cfg(feature = "faer")]
 fn check_pixel_gradient(loss: Loss, with_pose_prior: bool) {
     let (poses, mut points, observations, point_offsets, cameras) = pixel_fixture(12, true);
     for (index, point) in points.iter_mut().enumerate() {
@@ -1247,7 +1161,7 @@ fn check_pixel_gradient(loss: Loss, with_pose_prior: bool) {
             *value += 0.004 * ((3 * index + coordinate) as f64).sin();
         }
     }
-    let model = ObservationModel::calibrated(MultiViewMeasurements::Pixel {
+    let model = ObservationModel::calibrated(MultiViewMeasurements::FixedPerspective {
         observations: &observations,
         point_offsets: &point_offsets,
         cameras: &cameras,
@@ -1281,6 +1195,7 @@ fn check_pixel_gradient(loss: Loss, with_pose_prior: bool) {
     );
 }
 
+#[cfg(feature = "faer")]
 fn check_angular_gradient(loss: Loss, gauge_kind: ScaleGauge) {
     let (poses, points, _, _, _) = pixel_fixture(12, false);
     let mut observations = Vec::new();
@@ -1308,26 +1223,31 @@ fn check_angular_gradient(loss: Loss, gauge_kind: ScaleGauge) {
     );
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn assembled_gradient_matches_finite_differences_of_the_l2_cost() {
     check_pixel_gradient(Loss::L2, false);
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn assembled_gradient_matches_finite_differences_of_the_huber_cost() {
     check_pixel_gradient(Loss::Huber { delta: 0.2 }, false);
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn assembled_gradient_matches_finite_differences_of_the_cauchy_cost() {
     check_pixel_gradient(Loss::Cauchy { scale: 0.3 }, false);
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn assembled_gradient_includes_a_pose_prior_exactly() {
     check_pixel_gradient(Loss::Huber { delta: 0.2 }, true);
 }
 
+#[cfg(feature = "faer")]
 #[test]
 fn assembled_angular_gradient_matches_finite_differences_for_both_gauges() {
     for gauge in [ScaleGauge::Free, ScaleGauge::FixedBaseline { camera: 1 }] {

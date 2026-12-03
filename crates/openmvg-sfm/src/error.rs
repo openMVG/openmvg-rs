@@ -7,8 +7,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::PoseId;
 use crate::ba::backend::{BaBackendFailure, BaCommitRejection, BaFailureKind, BaNotApplicable};
-use crate::{PoseId, ViewId};
 use openmvg_core::camera::CameraError;
 use openmvg_core::model::EstimationError;
 use openmvg_features::model::FeatureDataError;
@@ -76,6 +76,13 @@ pub enum SfmError {
         /// Physical pose assigned to more than one input view.
         pose: PoseId,
     },
+    /// A matcher received packed binary descriptors. The built-in matchers compare numeric
+    /// `u8` or `f32` descriptors by L2 distance, and binary descriptors need Hamming distance.
+    #[error("{matcher} does not support packed binary descriptors")]
+    UnsupportedBinaryDescriptors {
+        /// Matcher that rejected the descriptors.
+        matcher: &'static str,
+    },
     /// A filesystem operation (dataset discovery, checkpoint I/O) failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -119,9 +126,6 @@ pub enum SfmError {
     /// A configuration value is outside its supported range.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
-    /// A view has no extracted features.
-    #[error("missing features for view {0}")]
-    MissingFeatures(ViewId),
     /// Matching data was released before a stage that needs it. The engines release the
     /// keypoints and matches of their own working copy once they no longer need them, to save
     /// memory; a [`ViewGraph`](crate::ViewGraph) you keep is never affected.

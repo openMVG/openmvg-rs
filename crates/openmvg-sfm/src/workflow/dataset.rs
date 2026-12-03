@@ -235,12 +235,14 @@ impl DatasetConfig {
 #[must_use = "the dataset builder has no effect until build() is called"]
 pub struct DatasetBuilder {
     workspace: SfmWorkspaceBuilder,
+    calibrated_intrinsics: bool,
 }
 
 impl Default for DatasetBuilder {
     fn default() -> Self {
         Self {
             workspace: SfmWorkspaceBuilder::default().root_seed(Dataset::DEFAULT_SEED),
+            calibrated_intrinsics: false,
         }
     }
 }
@@ -321,6 +323,13 @@ impl DatasetBuilder {
         self
     }
 
+    /// Declare the camera models known calibrations, which engines keep fixed and radial
+    /// pre-calibration leaves alone, rather than initial estimates (the default).
+    pub const fn calibrated_intrinsics(mut self, calibrated: bool) -> Self {
+        self.calibrated_intrinsics = calibrated;
+        self
+    }
+
     /// Build and validate the dataset.
     ///
     /// A single camera model is assigned to every view automatically; with several, choose
@@ -334,9 +343,10 @@ impl DatasetBuilder {
     /// models, an image has invalid dimensions, or one intrinsic group spans images of
     /// different sizes.
     pub fn build(self) -> Result<Dataset> {
+        let calibrated_intrinsics = self.calibrated_intrinsics;
         self.workspace.build().map(|workspace| Dataset {
             workspace,
-            calibrated_intrinsics: false,
+            calibrated_intrinsics,
         })
     }
 }

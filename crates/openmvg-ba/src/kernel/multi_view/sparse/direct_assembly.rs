@@ -1,12 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Pierre Moulon and OpenMVG Rust contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic direct-Schur point assembly and column-owned materialization.
+//! Deterministic direct-Schur point assembly and column-owned materialization, and the point
+//! shards that both the direct and the retained assemblers linearize.
+//!
+//! ```text
+//! shard ranges   | 0 | 1 | 2 | 3 |        chosen by each assembler, from the topology
+//!                      |
+//!                 split the point slices at the middle range, recursively, through `join`
+//!                  /                      \
+//!          | 0 | 1 |                    | 2 | 3 |
+//!            |   |                        |   |
+//!          one leaf per shard: its points, point caches and cross rows, in its own scratch
+//! ```
+//!
+//! Each assembler keeps its shard boundaries, its scratch, its Hessian storage and its merge;
+//! the shared part only cuts the point-indexed slices along the ranges and linearizes one range.
 
 #[cfg(feature = "parallel")]
+use super::super::schur::add_scaled_pair;
 use super::super::schur::{
     self, BaProblemView, HessianAccumulator, LinearizationPolicy, PointCacheBuffers,
-    PointCrossCacheMut, PointStepCacheBuffers, VariableLayout, add_scaled_pair,
+    PointCrossCacheMut, PointStepCacheBuffers, VariableLayout,
 };
 use super::api::SparseBundleAdjustmentError;
 #[cfg(feature = "parallel")]
@@ -14,14 +29,14 @@ use super::direct_assembly_policy::{
     LOGICAL_POINT_SHARD_OBSERVATIONS, MAX_REDUCED_BLOCK_DIMENSION, MAXIMUM_LOGICAL_POINT_SHARDS,
 };
 pub(super) use super::direct_assembly_policy::{
-    auto_direct_assembly_threads, estimated_calibrated_auxiliary_bytes,
-    estimated_indexed_auxiliary_bytes,
+    auto_direct_assembly_threads, cap_to_pool_width, estimated_direct_assembly_bytes,
 };
 use super::direct_materialization::CrossRow;
 #[cfg(not(feature = "parallel"))]
 use super::direct_materialization::materialize_block_range;
 #[cfg(feature = "parallel")]
 use super::direct_materialization::materialize_partitions;
+use super::parallel::join;
 #[cfg(feature = "parallel")]
 use super::retained::PackedSymmetricCameraBlock;
 #[cfg(feature = "parallel")]
@@ -29,6 +44,7 @@ use super::retained::balanced_contiguous_ranges;
 #[cfg(feature = "parallel")]
 use super::workspace::PointCrossCache;
 use super::workspace::SparseScatter;
+use crate::kernel::multi_view::CameraPoseVariables;
 use crate::kernel::point_block::PackedPointBlock;
 
 mod index;
@@ -290,18 +306,6 @@ impl HessianAccumulator for PackedReducedBaseHessian<'_> {
 }
 
 #[cfg(feature = "parallel")]
-#[derive(Clone, Copy)]
-struct DirectPointAssemblyContext<'a> {
-    problem: BaProblemView<'a>,
-    policy: LinearizationPolicy<'a>,
-    layout: VariableLayout<'a>,
-    dimension: usize,
-    scatter: &'a SparseScatter,
-    base_edge_blocks: &'a [(usize, usize)],
-    point_cross_offsets: &'a [usize],
-}
-
-#[cfg(feature = "parallel")]
 pub(super) struct DirectPointCacheMut<'a> {
     pub(super) point_steps: Option<PointStepCacheBuffers<'a>>,
     pub(super) cross_offsets: &'a [usize],
@@ -318,7 +322,7 @@ pub(super) struct DirectReducedAssemblyMut<'a> {
 
 /// Reusable direct-Schur executor and reduced-block incidence index.
 ///
-/// Construction is allowed to allocate. [`Self::materialize`] reads this
+/// Construction allocates. [`Self::materialize`] reads this
 /// topology, point factors, and transformed cross rows, writes only its
 /// preallocated edge slots, and gives every CSC block column to exactly one
 /// deterministic partition.
@@ -350,13 +354,13 @@ pub(super) struct DirectSchurAssemblyWorkspace {
     #[cfg(feature = "parallel")]
     point_assembly_scratch: Vec<DirectPointAssemblyScratch>,
     #[cfg(feature = "parallel")]
-    pool: rayon::ThreadPool,
+    pool: std::sync::Arc<rayon::ThreadPool>,
 }
 
 impl DirectSchurAssemblyWorkspace {
     #[cfg(feature = "parallel")]
-    pub(super) fn install_parallel<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
-        self.pool.install(operation)
+    pub(super) fn thread_pool(&self) -> &std::sync::Arc<rayon::ThreadPool> {
+        &self.pool
     }
 
     /// Assemble point linearizations into deterministic logical shards.
@@ -396,13 +400,18 @@ impl DirectSchurAssemblyWorkspace {
             && layout.offsets.len() == problem.poses.len()
             && layout.pose_dimensions.len() == problem.poses.len()
             && layout.intrinsic_offsets.len() == layout.intrinsic_dimensions.len()
-            && problem.poses.len() + layout.intrinsic_dimensions.len() == scatter.block_count()
+            && layout.sensor_offsets.len() == layout.sensor_dimensions.len()
+            && problem.poses.len()
+                + layout.intrinsic_dimensions.len()
+                + layout.sensor_dimensions.len()
+                == scatter.block_count()
             && (fixed_points.is_empty() || fixed_points.len() == self.point_count);
         let valid_shape = valid_shape
             && layout
                 .pose_dimensions
                 .iter()
                 .chain(layout.intrinsic_dimensions)
+                .chain(layout.sensor_dimensions)
                 .all(|&dimension| dimension <= MAX_REDUCED_BLOCK_DIMENSION)
             && layout
                 .offsets
@@ -414,6 +423,7 @@ impl DirectSchurAssemblyWorkspace {
                         .iter()
                         .zip(layout.intrinsic_dimensions),
                 )
+                .chain(layout.sensor_offsets.iter().zip(layout.sensor_dimensions))
                 .all(|(&offset, &dimension)| offset.saturating_add(dimension) <= self.dimension)
             && point_cross_offsets.len() == self.point_count + 1
             && point_cross_offsets.last().copied() == Some(self.cross_count)
@@ -448,13 +458,11 @@ impl DirectSchurAssemblyWorkspace {
         full_gradient.fill(0.0);
         diagonal.fill(0.0);
 
-        let context = DirectPointAssemblyContext {
+        let context = PointShardContext {
             problem,
             policy,
             layout,
             dimension: self.dimension,
-            scatter,
-            base_edge_blocks: &self.base_edge_blocks,
             point_cross_offsets,
         };
         let shard_count = self.logical_point_ranges.len().saturating_sub(1);
@@ -470,11 +478,50 @@ impl DirectSchurAssemblyWorkspace {
         let Self {
             logical_point_ranges,
             reduced_base_blocks,
+            base_edge_blocks,
             base_edge_values,
             point_assembly_scratch,
             pool,
             ..
         } = self;
+        let base_edge_blocks = &*base_edge_blocks;
+        let leaf = |shard: &mut DirectPointAssemblyScratch, slices: PointShardSlices<'_>| {
+            let DirectPointAssemblyScratch {
+                reduced_blocks,
+                reduced_block_marks,
+                touched_reduced_blocks,
+                base_edges,
+                base_edge_marks,
+                touched_base_edges,
+                gradient,
+                full_gradient,
+                diagonal,
+                cross,
+                active_parameters,
+                parameter_marks,
+                assembly,
+            } = shard;
+            let mut hessian = PackedReducedBaseHessian {
+                reduced_blocks,
+                reduced_block_marks,
+                touched_reduced_blocks,
+                base_edge_blocks,
+                base_edges,
+                base_edge_marks,
+                touched_base_edges,
+                scatter,
+                valid: true,
+            };
+            let vectors = PointShardVectors {
+                gradient,
+                full_gradient,
+                diagonal,
+                cross,
+                active_parameters,
+                parameter_marks,
+            };
+            *assembly = Some(context.assemble_range(&mut hessian, vectors, slices));
+        };
         let mut remaining_inverse_crosses = inverse_crosses;
         let mut remaining_cross_start = 0usize;
         for wave_start in (0..shard_count).step_by(wave_width) {
@@ -502,18 +549,16 @@ impl DirectSchurAssemblyWorkspace {
                 None => None,
             };
             let scratch = &mut point_assembly_scratch[..active_shards];
+            let slices = PointShardSlices {
+                points: &points[point_start..point_end],
+                point_start,
+                point_steps: wave_point_steps,
+                inverse_crosses: wave_inverse_crosses,
+                cross_start,
+                point_hessians: &mut point_hessians[point_start..point_end],
+            };
             let wave_valid = pool.install(|| {
-                assemble_point_shards(
-                    context,
-                    shard_ranges,
-                    scratch,
-                    &points[point_start..point_end],
-                    point_start,
-                    wave_point_steps,
-                    wave_inverse_crosses,
-                    cross_start,
-                    &mut point_hessians[point_start..point_end],
-                )
+                for_each_point_shard(point_cross_offsets, shard_ranges, scratch, slices, &leaf)
             });
             if !wave_valid {
                 return schur::Assembly::invalid();
@@ -523,30 +568,22 @@ impl DirectSchurAssemblyWorkspace {
                 let Some(assembly) = shard.assembly.take() else {
                     return schur::Assembly::invalid();
                 };
-                merge_assembly(&mut merged, assembly);
+                merged.merge(assembly);
                 for &block in &shard.touched_reduced_blocks {
-                    let target = &mut reduced_base_blocks[block].values;
-                    let source = &shard.reduced_blocks[block].values;
-                    for (target, &source) in target.iter_mut().zip(source) {
-                        *target += source;
-                    }
+                    add_values(
+                        &mut reduced_base_blocks[block].values,
+                        &shard.reduced_blocks[block].values,
+                    );
                 }
                 for &edge in &shard.touched_base_edges {
-                    let target = &mut base_edge_values[edge].values;
-                    let source = &shard.base_edges[edge].values;
-                    for (target, &source) in target.iter_mut().zip(source) {
-                        *target += source;
-                    }
+                    add_values(
+                        &mut base_edge_values[edge].values,
+                        &shard.base_edges[edge].values,
+                    );
                 }
-                for (target, &source) in gradient.iter_mut().zip(&shard.gradient) {
-                    *target += source;
-                }
-                for (target, &source) in full_gradient.iter_mut().zip(&shard.full_gradient) {
-                    *target += source;
-                }
-                for (target, &source) in diagonal.iter_mut().zip(&shard.diagonal) {
-                    *target += source;
-                }
+                add_values(gradient, &shard.gradient);
+                add_values(full_gradient, &shard.full_gradient);
+                add_values(diagonal, &shard.diagonal);
             }
         }
 
@@ -736,221 +773,247 @@ impl DirectSchurAssemblyWorkspace {
     }
 }
 
-#[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)]
-fn assemble_point_shards(
-    context: DirectPointAssemblyContext<'_>,
-    shard_ranges: &[usize],
-    scratch: &mut [DirectPointAssemblyScratch],
-    points: &[[f64; 3]],
-    point_start: usize,
-    point_steps: Option<PointStepCacheBuffers<'_>>,
-    inverse_crosses: PointCrossCacheMut<'_>,
-    cross_start: usize,
-    point_hessians: &mut [PackedPointBlock],
-) -> bool {
-    if shard_ranges.len() != scratch.len() + 1 {
-        return false;
-    }
-    if scratch.len() == 1 {
-        if shard_ranges[0] != point_start
-            || shard_ranges[1] - shard_ranges[0] != points.len()
-            || point_steps.as_ref().is_some_and(|steps| {
-                steps.valid.len() != points.len()
-                    || steps.inverse_gradients.len() != points.len()
-                    || steps.damping_diagonals.len() != points.len()
+/// The state, policy and layout that every shard of one assembly reads.
+#[derive(Clone, Copy)]
+pub(super) struct PointShardContext<'a> {
+    pub(super) problem: BaProblemView<'a>,
+    pub(super) policy: LinearizationPolicy<'a>,
+    pub(super) layout: VariableLayout<'a>,
+    pub(super) dimension: usize,
+    pub(super) point_cross_offsets: &'a [usize],
+}
+
+/// The point-indexed slices of a run of shards: the positions it reads and the point caches it
+/// writes, with the global index of their first point and first cross row.
+pub(super) struct PointShardSlices<'a> {
+    pub(super) points: &'a [[f64; 3]],
+    pub(super) point_start: usize,
+    pub(super) point_steps: Option<PointStepCacheBuffers<'a>>,
+    pub(super) inverse_crosses: PointCrossCacheMut<'a>,
+    pub(super) cross_start: usize,
+    pub(super) point_hessians: &'a mut [PackedPointBlock],
+}
+
+/// The vectors and point scratch one shard accumulates into.
+pub(super) struct PointShardVectors<'a> {
+    pub(super) gradient: &'a mut [f64],
+    pub(super) full_gradient: &'a mut [f64],
+    pub(super) diagonal: &'a mut [f64],
+    pub(super) cross: &'a mut [f64],
+    pub(super) active_parameters: &'a mut [usize],
+    pub(super) parameter_marks: &'a mut [bool],
+}
+
+impl<'a> PointShardSlices<'a> {
+    /// Return whether these slices hold exactly the points `range`.
+    fn covers(&self, range: &[usize]) -> bool {
+        let points = self.points.len();
+        range.first() == Some(&self.point_start)
+            && range
+                .last()
+                .and_then(|end| end.checked_sub(self.point_start))
+                == Some(points)
+            && self.point_steps.as_ref().is_none_or(|steps| {
+                steps.valid.len() == points
+                    && steps.inverse_gradients.len() == points
+                    && steps.damping_diagonals.len() == points
             })
-            || point_hessians.len() != points.len()
-        {
-            return false;
+            && self.point_hessians.len() == points
+    }
+
+    /// Return whether these slices hold no point and no cross row.
+    fn is_empty(&self) -> bool {
+        self.points.is_empty()
+            && self.point_steps.as_ref().is_none_or(|steps| {
+                steps.valid.is_empty()
+                    && steps.inverse_gradients.is_empty()
+                    && steps.damping_diagonals.is_empty()
+            })
+            && self.inverse_crosses.is_empty()
+            && self.point_hessians.is_empty()
+    }
+
+    /// Split before global point `point_split`; `None` when it does not fall in these slices.
+    fn split(self, point_split: usize, point_cross_offsets: &[usize]) -> Option<(Self, Self)> {
+        let local_point_split = point_split.checked_sub(self.point_start)?;
+        let cross_split = *point_cross_offsets.get(point_split)?;
+        let local_cross_split = cross_split.checked_sub(self.cross_start)?;
+        if local_cross_split > self.inverse_crosses.len() {
+            return None;
         }
-        let DirectPointAssemblyScratch {
-            reduced_blocks,
-            reduced_block_marks,
-            touched_reduced_blocks,
-            base_edges,
-            base_edge_marks,
-            touched_base_edges,
-            gradient,
-            full_gradient,
-            diagonal,
-            cross,
-            active_parameters,
-            parameter_marks,
-            assembly,
-        } = &mut scratch[0];
-        let mut hessian = PackedReducedBaseHessian {
-            reduced_blocks,
-            reduced_block_marks,
-            touched_reduced_blocks,
-            base_edge_blocks: context.base_edge_blocks,
-            base_edges,
-            base_edge_marks,
-            touched_base_edges,
-            scatter: context.scatter,
-            valid: true,
+        let (left_points, right_points) = self.points.split_at_checked(local_point_split)?;
+        let (left_steps, right_steps) = match self.point_steps {
+            Some(PointStepCacheBuffers {
+                valid,
+                inverse_gradients,
+                damping_diagonals,
+            }) => {
+                let (left_valid, right_valid) = valid.split_at_mut_checked(local_point_split)?;
+                let (left_gradients, right_gradients) =
+                    inverse_gradients.split_at_mut_checked(local_point_split)?;
+                let (left_diagonals, right_diagonals) =
+                    damping_diagonals.split_at_mut_checked(local_point_split)?;
+                (
+                    Some(PointStepCacheBuffers {
+                        valid: left_valid,
+                        inverse_gradients: left_gradients,
+                        damping_diagonals: left_diagonals,
+                    }),
+                    Some(PointStepCacheBuffers {
+                        valid: right_valid,
+                        inverse_gradients: right_gradients,
+                        damping_diagonals: right_diagonals,
+                    }),
+                )
+            }
+            None => (None, None),
         };
+        let (left_hessians, right_hessians) = self
+            .point_hessians
+            .split_at_mut_checked(local_point_split)?;
+        let (left_crosses, right_crosses) = self.inverse_crosses.split_at_mut(local_cross_split);
+        Some((
+            Self {
+                points: left_points,
+                point_start: self.point_start,
+                point_steps: left_steps,
+                inverse_crosses: left_crosses,
+                cross_start: self.cross_start,
+                point_hessians: left_hessians,
+            },
+            Self {
+                points: right_points,
+                point_start: point_split,
+                point_steps: right_steps,
+                inverse_crosses: right_crosses,
+                cross_start: cross_split,
+                point_hessians: right_hessians,
+            },
+        ))
+    }
+}
+
+impl PointShardContext<'_> {
+    /// Linearize the points of `slices` into `hessian` and `vectors` with the layout's pose
+    /// chart, writing their point caches; the result is valid only if `hessian` stays finite.
+    pub(super) fn assemble_range<H: HessianAccumulator>(
+        &self,
+        hessian: &mut H,
+        vectors: PointShardVectors<'_>,
+        slices: PointShardSlices<'_>,
+    ) -> schur::Assembly {
+        let PointShardSlices {
+            points,
+            point_start,
+            point_steps,
+            inverse_crosses,
+            cross_start,
+            point_hessians,
+        } = slices;
         let point_cache = PointCacheBuffers {
             point_steps,
-            cross_offsets: context.point_cross_offsets,
+            cross_offsets: self.point_cross_offsets,
             inverse_cross_values: inverse_crosses,
             point_offset: point_start,
             cross_offset: cross_start,
             damped_hessians: Some(point_hessians),
         };
-        let mut result = match context.layout.pose_variables {
-            super::super::CameraPoseVariables::RotationAndTranslation => {
-                schur::assemble_retained_range(
-                    context.problem.model,
-                    context.problem.poses,
-                    points,
-                    point_start,
-                    context.problem.fixed.points,
-                    context.problem.priors.points,
-                    context.policy.prior_sqrt_scale,
-                    context.policy.gauge,
-                    context.policy.loss,
-                    context.policy.noise,
-                    context.policy.damping,
-                    context.dimension,
-                    &mut hessian,
-                    gradient,
-                    full_gradient,
-                    diagonal,
-                    cross,
-                    active_parameters,
-                    parameter_marks,
-                    context.layout,
-                    point_cache,
-                )
-            }
-            super::super::CameraPoseVariables::TranslationOnly => {
-                schur::assemble_retained_range_translation_only(
-                    context.problem.model,
-                    context.problem.poses,
-                    points,
-                    point_start,
-                    context.problem.fixed.points,
-                    context.problem.priors.points,
-                    context.policy.prior_sqrt_scale,
-                    context.policy.gauge,
-                    context.policy.loss,
-                    context.policy.noise,
-                    context.policy.damping,
-                    context.dimension,
-                    &mut hessian,
-                    gradient,
-                    full_gradient,
-                    diagonal,
-                    cross,
-                    active_parameters,
-                    parameter_marks,
-                    context.layout,
-                    point_cache,
-                )
-            }
+        let assemble_range = match self.layout.pose_variables {
+            CameraPoseVariables::RotationAndTranslation => schur::assemble_retained_range,
+            CameraPoseVariables::TranslationOnly => schur::assemble_retained_range_translation_only,
         };
+        let mut result = assemble_range(
+            self.problem.model,
+            self.problem.poses,
+            points,
+            point_start,
+            self.problem.fixed.points,
+            self.problem.inactive_points,
+            self.problem.priors.points,
+            self.policy.prior_sqrt_scale,
+            self.policy.gauge,
+            self.policy.loss,
+            self.policy.noise,
+            self.policy.damping,
+            self.dimension,
+            hessian,
+            vectors.gradient,
+            vectors.full_gradient,
+            vectors.diagonal,
+            vectors.cross,
+            vectors.active_parameters,
+            vectors.parameter_marks,
+            self.layout,
+            point_cache,
+        );
         result.valid &= hessian.is_finite();
-        *assembly = Some(result);
+        result
+    }
+}
+
+/// Add `source` to `target`, value by value: one shard's partial sums merged into the system.
+#[inline]
+pub(super) fn add_values(target: &mut [f64], source: &[f64]) {
+    for (target, &source) in target.iter_mut().zip(source) {
+        *target += source;
+    }
+}
+
+/// Run `leaf` on every shard, the points `shard_ranges[i]..shard_ranges[i + 1]` with
+/// `scratch[i]`, splitting `slices` between the two halves of the shards through [`join`].
+///
+/// Returns false, leaving the shards past the failure unrun, when `slices` do not hold exactly
+/// the points of `shard_ranges`.
+pub(super) fn for_each_point_shard<S: Send, F>(
+    point_cross_offsets: &[usize],
+    shard_ranges: &[usize],
+    scratch: &mut [S],
+    slices: PointShardSlices<'_>,
+    leaf: &F,
+) -> bool
+where
+    F: Fn(&mut S, PointShardSlices<'_>) + Sync,
+{
+    if shard_ranges.len() != scratch.len() + 1 {
+        return false;
+    }
+    if let [shard] = scratch {
+        if !slices.covers(shard_ranges) {
+            return false;
+        }
+        leaf(shard, slices);
         return true;
     }
     if scratch.is_empty() {
-        return points.is_empty()
-            && point_steps.is_none_or(|steps| {
-                steps.valid.is_empty()
-                    && steps.inverse_gradients.is_empty()
-                    && steps.damping_diagonals.is_empty()
-            })
-            && inverse_crosses.is_empty()
-            && point_hessians.is_empty();
+        return slices.is_empty();
     }
-
     let middle = scratch.len() / 2;
-    let point_split = shard_ranges[middle];
-    let Some(local_point_split) = point_split.checked_sub(point_start) else {
+    let Some((left_slices, right_slices)) = slices.split(shard_ranges[middle], point_cross_offsets)
+    else {
         return false;
     };
-    let Some(&cross_split) = context.point_cross_offsets.get(point_split) else {
-        return false;
-    };
-    let Some(local_cross_split) = cross_split.checked_sub(cross_start) else {
-        return false;
-    };
-    if local_point_split > points.len() || local_cross_split > inverse_crosses.len() {
-        return false;
-    }
     let (left_scratch, right_scratch) = scratch.split_at_mut(middle);
-    let (left_points, right_points) = points.split_at(local_point_split);
-    let (left_steps, right_steps) = match point_steps {
-        Some(PointStepCacheBuffers {
-            valid,
-            inverse_gradients,
-            damping_diagonals,
-        }) => {
-            let (left_valid, right_valid) = valid.split_at_mut(local_point_split);
-            let (left_gradients, right_gradients) =
-                inverse_gradients.split_at_mut(local_point_split);
-            let (left_diagonals, right_diagonals) =
-                damping_diagonals.split_at_mut(local_point_split);
-            (
-                Some(PointStepCacheBuffers {
-                    valid: left_valid,
-                    inverse_gradients: left_gradients,
-                    damping_diagonals: left_diagonals,
-                }),
-                Some(PointStepCacheBuffers {
-                    valid: right_valid,
-                    inverse_gradients: right_gradients,
-                    damping_diagonals: right_diagonals,
-                }),
-            )
-        }
-        None => (None, None),
-    };
-    let (left_hessians, right_hessians) = point_hessians.split_at_mut(local_point_split);
-    let (left_crosses, right_crosses) = inverse_crosses.split_at_mut(local_cross_split);
-    let (left, right) = rayon::join(
+    let (left, right) = join(
         || {
-            assemble_point_shards(
-                context,
+            for_each_point_shard(
+                point_cross_offsets,
                 &shard_ranges[..=middle],
                 left_scratch,
-                left_points,
-                point_start,
-                left_steps,
-                left_crosses,
-                cross_start,
-                left_hessians,
+                left_slices,
+                leaf,
             )
         },
         || {
-            assemble_point_shards(
-                context,
+            for_each_point_shard(
+                point_cross_offsets,
                 &shard_ranges[middle..],
                 right_scratch,
-                right_points,
-                point_split,
-                right_steps,
-                right_crosses,
-                cross_split,
-                right_hessians,
+                right_slices,
+                leaf,
             )
         },
     );
     left && right
-}
-
-#[cfg(feature = "parallel")]
-fn merge_assembly(target: &mut schur::Assembly, source: schur::Assembly) {
-    target.valid &= source.valid;
-    target.weak_point_count += source.weak_point_count;
-    target.minimum_point_rcond = target.minimum_point_rcond.min(source.minimum_point_rcond);
-    target.scaled_gradient_inf_norm = target
-        .scaled_gradient_inf_norm
-        .max(source.scaled_gradient_inf_norm);
-    target.point_model_reduction += source.point_model_reduction;
-    target.cost += source.cost;
-    target.squared_residual += source.squared_residual;
 }
 
 #[cfg(feature = "parallel")]

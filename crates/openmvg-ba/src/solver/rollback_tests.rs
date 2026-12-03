@@ -9,8 +9,8 @@ use super::{
     SolveReport, SolveStatus, StationarityAudit,
 };
 use crate::{
-    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, IntrinsicVariables,
-    PoseVariables,
+    BundleIntrinsic, BundleObservation, BundlePoint, BundlePose, BundleProblem, BundleView,
+    IntrinsicVariables, PoseVariables,
 };
 use nalgebra::{Matrix2x3, Matrix3, Point2, Point3, Rotation3, Vector3};
 use openmvg_core::{
@@ -81,15 +81,14 @@ fn problem(
     .unwrap();
     let mut points = vec![BundlePoint::try_new(point).unwrap()];
     let mut observations = (0..2)
-        .map(|camera| BundleObservation::try_new(camera, 0, 0, measured[camera]).unwrap())
+        .map(|camera| BundleObservation::try_new(camera, 0, measured[camera]).unwrap())
         .collect::<Vec<_>>();
     if quarantine {
         let held = Point3::new(0.5, 0.2, 6.0);
         points.push(BundlePoint::try_new(held).unwrap());
         for camera in 0..2 {
             observations.push(
-                BundleObservation::try_new(camera, 0, 1, project(held, camera as f64, focal))
-                    .unwrap(),
+                BundleObservation::try_new(camera, 1, project(held, camera as f64, focal)).unwrap(),
             );
         }
     }
@@ -103,6 +102,7 @@ fn problem(
             // An unused group is explicitly held by this backend proposal.
             BundleIntrinsic::try_new(camera, IntrinsicVariables::FIXED.with_focal(true)).unwrap(),
         ],
+        vec![BundleView::new(0, 0), BundleView::new(1, 0)],
         points,
         observations,
     )
@@ -157,25 +157,11 @@ fn candidate(
     )
     .unwrap()
     .with_unconstrained_intrinsics(vec![1]);
-    let mut points = problem
-        .points()
-        .iter()
-        .map(|point| *point.position())
-        .collect::<Vec<_>>();
-    points[0] = point;
+    let mut state = problem.initial_state();
+    state.points[0] = point;
     Solution::try_new_with_quarantined_points(
         problem,
-        problem
-            .poses()
-            .iter()
-            .map(|pose| pose.pose().clone())
-            .collect(),
-        problem
-            .intrinsics()
-            .iter()
-            .map(|intrinsic| intrinsic.intrinsics().clone())
-            .collect(),
-        points,
+        state,
         report,
         if quarantine { vec![1] } else { Vec::new() },
     )
@@ -200,7 +186,7 @@ fn state_changing_roundoff_rollback_cannot_reuse_the_proposal_certificate() {
     let proposal = candidate(&problem, proposed_point, &measured, true, false, focal);
     let increase = proposal.report().final_objective() - proposal.report().initial_objective();
     assert!(increase > 0.0 && increase < 2.0 * f64::EPSILON.sqrt());
-    assert!(!proposal.weak_points(&problem).contains(&0));
+    assert!(!proposal.weak_points(&problem).unwrap().contains(&0));
     assert_eq!(
         proposal.audit_for_commit(&problem, &SolveConfig::default()),
         Err(AuditError::ObjectiveIncreased)
@@ -208,7 +194,7 @@ fn state_changing_roundoff_rollback_cannot_reuse_the_proposal_certificate() {
 
     let rolled_back = proposal.canonicalize_roundoff_non_descent(&problem);
     assert_eq!(rolled_back.points()[0], input_point);
-    assert!(rolled_back.weak_points(&problem).contains(&0));
+    assert!(rolled_back.weak_points(&problem).unwrap().contains(&0));
     assert_eq!(rolled_back.quarantined_points(), [1]);
     assert_eq!(rolled_back.report().observation_count(), Some(2));
     assert_eq!(rolled_back.report().unconstrained_intrinsics(), [1]);

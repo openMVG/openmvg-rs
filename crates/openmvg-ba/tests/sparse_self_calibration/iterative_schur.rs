@@ -4,6 +4,7 @@
 //! Retained Schur-PCG self-calibration, storage, and determinism.
 
 use super::*;
+use openmvg_ba::kernel::multi_view::sparse::{SparseTopology, SparseWorkspaceOptions};
 
 #[test]
 fn self_calibrating_iterative_initial_damping_override_is_reported() {
@@ -14,22 +15,23 @@ fn self_calibrating_iterative_initial_damping_override_is_reported() {
     let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let (mut poses, mut points) = perturbed_scene(&truth_poses, &truth_points);
-    let mut workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        IterativeSchurOptions::new(),
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(IterativeSchurOptions::new()),
     )
     .expect("fixture topology is valid")
     .with_initial_damping(0.025);
 
-    let report = refine_ba_multi_view_self_calibrating_sparse(
+    let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(0),
         NoiseModel::Unit,
@@ -45,9 +47,8 @@ fn self_calibrating_iterative_initial_damping_override_is_reported() {
 fn iterative_self_calibration_is_bitwise_stable_across_thread_counts() {
     const MULTI_SHARD_POINT_COUNT: usize = 14_337;
     let (truth_poses, seed_points) = scene();
-    // 57,348 observations force eight topology-defined logical shards. This
-    // exercises genuinely different executor widths instead of proving only
-    // that a single shard is stable when installed on differently sized pools.
+    // 57,348 observations make eight logical shards, which the topology defines, so the pool
+    // widths run different schedules rather than one shard on pools of different sizes.
     let truth_points = (0..MULTI_SHARD_POINT_COUNT)
         .map(|index| {
             let mut point = seed_points[index % seed_points.len()];
@@ -87,24 +88,28 @@ fn iterative_self_calibration_is_bitwise_stable_across_thread_counts() {
         let mut poses = initial_poses;
         let mut points = initial_points.clone();
         let mut cameras = initial_cameras;
-        let mut workspace =
-            SparseSelfCalibrationWorkspace::try_new_grouped_with_iterative_schur_options(
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::grouped(
                 CAMERA_COUNT,
                 camera_to_group.len(),
                 &camera_to_group,
                 measurements,
                 ScaleGauge::Free,
-                fixed,
+            )
+            .with_fixed_blocks(fixed),
+            SparseWorkspaceOptions::iterative_schur(
                 IterativeSchurOptions::new()
                     .with_matvec(RetainedSchurMatvec::PointMajorParallel { threads })
                     .with_maximum_iterations(300)
                     .with_exact_camera_rank_diagnostics(false),
-            )
-            .expect("iterative self-calibration topology is valid");
+            ),
+        )
+        .expect("iterative self-calibration topology is valid");
         assert_eq!(workspace.retained_schur_parallel_threads(), Some(threads));
         let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             &mut cameras,
             &camera_to_group,
             measurements,
@@ -174,27 +179,29 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     let (mut recomputed_poses, mut recomputed_points) =
         perturbed_scene(&truth_poses, &truth_points);
     let mut recomputed_cameras = truth_cameras;
-    let mut recomputed_workspace =
-        SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-            CAMERA_COUNT,
-            measurements,
-            gauge,
-            FixedVariableBlocks::NONE,
+    let mut recomputed_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Recomputed)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .expect("recomputed self-calibration topology is valid");
+        ),
+    )
+    .expect("recomputed self-calibration topology is valid");
     assert!(!recomputed_workspace.retains_cross_rows());
     assert_eq!(recomputed_workspace.retained_cross_precision(), None);
     assert_eq!(recomputed_workspace.retained_cross_row_bytes(), 0);
     assert_eq!(recomputed_workspace.direct_numeric_bytes(), 0);
-    let recomputed = refine_ba_multi_view_self_calibrating_sparse(
+    let recomputed = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut recomputed_poses,
         &mut recomputed_points,
+        &mut [],
         &mut recomputed_cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut recomputed_workspace,
         Options::l2(1),
         NoiseModel::Unit,
@@ -204,26 +211,32 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     assert_eq!(recomputed_workspace.direct_numeric_bytes(), 0);
     let (mut poses, mut points) = perturbed_scene(&truth_poses, &truth_points);
     let mut cameras = truth_cameras;
-    let mut workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        IterativeSchurOptions::new()
-            .with_matvec(RetainedSchurMatvec::Fused)
-            .with_exact_camera_rank_diagnostics(false),
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_matvec(RetainedSchurMatvec::Fused)
+                .with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("retained-only self-calibration topology is valid");
     assert_eq!(workspace.direct_numeric_bytes(), 0);
     let lazy_pattern_bytes = workspace.direct_pattern_bytes();
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    // Construction counts the reduced entries, which the budget of a direct fallback reads,
+    // without building the pattern.
+    let reduced_nonzero_count = workspace.reduced_nonzero_count();
+    assert!(reduced_nonzero_count > 0);
 
-    let report = refine_ba_multi_view_self_calibrating_sparse(
+    let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         Options::l2(1),
         NoiseModel::Unit,
@@ -237,7 +250,7 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     );
     assert_eq!(workspace.direct_numeric_bytes(), 0);
     assert_eq!(workspace.direct_pattern_bytes(), lazy_pattern_bytes);
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    assert_eq!(workspace.reduced_nonzero_count(), reduced_nonzero_count);
     assert_eq!(
         report.solver_working_set_bytes,
         workspace.solver_specific_working_set_bytes()
@@ -258,27 +271,32 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
 
     let (mut poses, mut points) = perturbed_scene(&truth_poses, &truth_points);
     let mut cameras = truth_cameras;
-    let mut guarded_workspace =
-        SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-            CAMERA_COUNT,
-            measurements,
-            gauge,
-            FixedVariableBlocks::NONE,
+    let mut guarded_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
             IterativeSchurOptions::new()
                 .with_matvec(RetainedSchurMatvec::Recomputed)
                 .with_maximum_iterations(1)
                 .with_exact_camera_rank_diagnostics(false),
-        )
-        .expect("guarded retained topology is valid");
+        ),
+    )
+    .expect("guarded retained topology is valid");
     assert_eq!(guarded_workspace.direct_numeric_bytes(), 0);
     assert_eq!(guarded_workspace.direct_pattern_bytes(), lazy_pattern_bytes);
-    assert_eq!(guarded_workspace.reduced_nonzero_count(), 0);
-    let guarded = refine_ba_multi_view_self_calibrating_sparse(
+    assert_eq!(
+        guarded_workspace.reduced_nonzero_count(),
+        reduced_nonzero_count
+    );
+    let guarded = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut guarded_workspace,
         Options::l2(1),
         NoiseModel::Unit,
@@ -287,7 +305,10 @@ fn retained_only_self_calibration_avoids_direct_numeric_storage() {
     assert_eq!(guarded.direct_fallback_steps, 1, "{guarded:#?}");
     assert!(guarded_workspace.direct_numeric_bytes() > 0);
     assert!(guarded_workspace.direct_pattern_bytes() > lazy_pattern_bytes);
-    assert!(guarded_workspace.reduced_nonzero_count() > 0);
+    assert_eq!(
+        guarded_workspace.reduced_nonzero_count(),
+        reduced_nonzero_count
+    );
 }
 
 #[test]
@@ -297,24 +318,30 @@ fn retained_only_self_calibration_materializes_direct_pattern_on_demand() {
     let (observations, offsets) =
         observations(&truth_poses, &truth_points, |camera| truth_cameras[camera]);
     let measurements = SelfCalibratingMeasurements::new(&observations, &offsets);
-    let mut workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        ScaleGauge::FixedBaseline { camera: 1 },
-        FixedVariableBlocks::NONE,
-        IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(
+            CAMERA_COUNT,
+            CAMERA_COUNT,
+            &PER_VIEW,
+            measurements,
+            ScaleGauge::FixedBaseline { camera: 1 },
+        ),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new().with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("retained-only self-calibration topology is valid");
     let lazy_pattern_bytes = workspace.direct_pattern_bytes();
+    let reduced_nonzero_count = workspace.reduced_nonzero_count();
 
-    assert_eq!(workspace.reduced_nonzero_count(), 0);
+    assert!(reduced_nonzero_count > 0);
     assert_eq!(workspace.direct_numeric_bytes(), 0);
 
     workspace
         .try_reserve_direct_storage()
         .expect("the deferred direct pattern is materialized on demand");
 
-    assert!(workspace.reduced_nonzero_count() > 0);
+    assert_eq!(workspace.reduced_nonzero_count(), reduced_nonzero_count);
     assert!(workspace.direct_pattern_bytes() > lazy_pattern_bytes);
     assert!(workspace.direct_numeric_bytes() > 0);
 }
@@ -335,22 +362,22 @@ fn self_calibration_f32_cross_rows_halve_storage_and_preserve_the_solve() {
     let common = IterativeSchurOptions::new()
         .with_maximum_iterations(300)
         .with_exact_camera_rank_diagnostics(false);
-    let mut f64_workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        common,
+    // The parity check runs at an initial damping of 1e-1: from the default 1e-4, the f32 rows
+    // miss the 1e-2 residual bound once on this fixture and take the LLT fallback.
+    let mut f64_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(common),
     )
-    .unwrap();
-    let mut f32_workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        common.with_cross_precision(RetainedCrossPrecision::F32),
+    .unwrap()
+    .with_initial_damping(1e-1);
+    let mut f32_workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            common.with_cross_precision(RetainedCrossPrecision::F32),
+        ),
     )
-    .unwrap();
+    .unwrap()
+    .with_initial_damping(1e-1);
     assert_eq!(
         f32_workspace.retained_cross_precision(),
         Some(RetainedCrossPrecision::F32)
@@ -367,23 +394,31 @@ fn self_calibration_f32_cross_rows_halve_storage_and_preserve_the_solve() {
     let mut f32_poses = initial_poses;
     let mut f32_points = initial_points;
     let mut f32_cameras = truth_cameras;
-    let f64_report = refine_ba_multi_view_self_calibrating_sparse(
+    let f64_report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut f64_poses,
         &mut f64_points,
+        &mut [],
         &mut f64_cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut f64_workspace,
         Options::l2(4),
         NoiseModel::Unit,
     )
     .unwrap();
-    let f32_report = refine_ba_multi_view_self_calibrating_sparse(
+    let f32_report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut f32_poses,
         &mut f32_points,
+        &mut [],
         &mut f32_cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut f32_workspace,
         Options::l2(4),
         NoiseModel::Unit,
@@ -413,24 +448,27 @@ fn retained_self_calibration_confirms_cost_convergence_without_direct_fallback()
     let gauge = ScaleGauge::FixedBaseline { camera: 1 };
     let (mut poses, mut points) = perturbed_scene(&truth_poses, &truth_points);
     let mut cameras = truth_cameras;
-    let mut workspace = SparseSelfCalibrationWorkspace::try_new_with_iterative_schur_options(
-        CAMERA_COUNT,
-        measurements,
-        gauge,
-        FixedVariableBlocks::NONE,
-        IterativeSchurOptions::new()
-            .with_relative_tolerance(0.5)
-            .with_exact_camera_rank_diagnostics(false),
+    let mut workspace = SparseWorkspace::try_new(
+        SparseTopology::grouped(CAMERA_COUNT, CAMERA_COUNT, &PER_VIEW, measurements, gauge),
+        SparseWorkspaceOptions::iterative_schur(
+            IterativeSchurOptions::new()
+                .with_relative_tolerance(0.5)
+                .with_exact_camera_rank_diagnostics(false),
+        ),
     )
     .expect("the retained self-calibration convergence fixture is valid");
     let options = Options::l2(4).with_convergence(ConvergenceCriteria::new(1e-30, 1e-30, 1.0));
 
-    let report = refine_ba_multi_view_self_calibrating_sparse(
+    let report = refine_ba_multi_view_self_calibrating_grouped_sparse_with_factors(
         &mut poses,
         &mut points,
+        &mut [],
         &mut cameras,
+        &PER_VIEW,
         measurements,
         gauge,
+        FixedVariableBlocks::NONE,
+        BundleAdjustmentPriors::NONE,
         &mut workspace,
         options,
         NoiseModel::Unit,

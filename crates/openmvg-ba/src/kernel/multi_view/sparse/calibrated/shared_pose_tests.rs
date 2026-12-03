@@ -6,7 +6,8 @@
 use super::*;
 use crate::PoseVariables;
 use crate::kernel::multi_view::PixelObservation;
-use crate::kernel::multi_view::sparse::api::RetainedCrossPrecision;
+use crate::kernel::multi_view::sparse::SparseTopology;
+use crate::kernel::multi_view::sparse::api::{RetainedCrossPrecision, SparseCameraRankAssessment};
 use crate::kernel::multi_view::sparse::{
     IterativeSchurOptions, RetainedSchurMatvec, SparseWorkspaceOptions,
 };
@@ -70,7 +71,6 @@ fn residuals(
     observations: &[PixelObservation],
     selectors: &[usize],
     calibrations: &[Calibration; 4],
-    scale: f64,
     delta: &[f64; 18],
 ) -> DVector<f64> {
     DVector::from_fn(2 * observations.len(), |row, _| {
@@ -79,13 +79,13 @@ fn residuals(
         let mut x = Vector3::from(points[point_index]);
         if point_index >= 4 {
             let offset = 6 + 3 * (point_index - 4);
-            x += scale * Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
+            x += Vector3::new(delta[offset], delta[offset + 1], delta[offset + 2]);
         }
         let mut r = rotation(poses[observation.camera]);
         let mut t = Vector3::from(poses[observation.camera].translation);
         if observation.camera == 1 {
             r = Rotation3::new(Vector3::new(delta[0], delta[1], delta[2])).into_inner() * r;
-            t += scale * Vector3::new(delta[3], delta[4], delta[5]);
+            t += Vector3::new(delta[3], delta[4], delta[5]);
         }
         calibrations[selectors[row / 2]].project(r * x + t)[row % 2] - observation.point[row % 2]
     })
@@ -96,7 +96,6 @@ fn normal_terms(
     observations: &[PixelObservation],
     selectors: &[usize],
     calibrations: &[Calibration; 4],
-    scale: f64,
 ) -> (DMatrix<f64>, DVector<f64>) {
     let mut j = DMatrix::zeros(2 * observations.len(), 18);
     for column in 0..18 {
@@ -104,23 +103,9 @@ fn normal_terms(
         let mut minus = [0.0; 18];
         plus[column] = 1.0e-6;
         minus[column] = -1.0e-6;
-        let derivative = (residuals(
-            poses,
-            points,
-            observations,
-            selectors,
-            calibrations,
-            scale,
-            &plus,
-        ) - residuals(
-            poses,
-            points,
-            observations,
-            selectors,
-            calibrations,
-            scale,
-            &minus,
-        )) / (2.0e-6);
+        let derivative = (residuals(poses, points, observations, selectors, calibrations, &plus)
+            - residuals(poses, points, observations, selectors, calibrations, &minus))
+            / (2.0e-6);
         j.set_column(column, &derivative);
     }
     let r = residuals(
@@ -129,7 +114,6 @@ fn normal_terms(
         observations,
         selectors,
         calibrations,
-        scale,
         &[0.0; 18],
     );
     (j.transpose() * &j, j.transpose() * r)
@@ -215,26 +199,30 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         [0.4, -0.7, 6.1],
         [-0.1, -0.4, 4.8],
     ];
+    // View `v` sees through camera model `v` from pose `view_poses[v]`: pose 1 has two views.
+    let view_poses = [0, 1, 1, 2];
+    // The oracle's rows name their pose and calibration; the kernel's rows name their view.
     let mut observations = Vec::new();
     let mut selectors = Vec::new();
+    let mut view_observations = Vec::new();
     for point in truth_points {
-        // Aliases of pose1 are deliberately separated by a fixed-pose row.
+        // A fixed-pose row separates the two rows of pose 1, so its aliases are not adjacent.
         for (physical, intrinsic) in [(1, 1), (0, 0), (1, 2), (2, 3)] {
             let camera_point = rotation(truth_poses[physical]) * Vector3::from(point)
                 + Vector3::from(truth_poses[physical].translation);
-            observations.push(PixelObservation::new(
-                physical,
-                calibrations[intrinsic].project(camera_point),
-            ));
+            let pixel = calibrations[intrinsic].project(camera_point);
+            observations.push(PixelObservation::new(physical, pixel));
             selectors.push(intrinsic);
+            view_observations.push(PixelObservation::new(intrinsic, pixel));
         }
     }
     let offsets = [0, 4, 8, 12, 16, 20, 24, 28, 32];
-    let measurements = MultiViewMeasurements::FixedPerspectiveIndexed {
-        observations: &observations,
+    let measurements = MultiViewMeasurements::FixedPerspectiveViews {
+        observations: &view_observations,
         point_offsets: &offsets,
         cameras: &cameras,
-        observation_intrinsics: &selectors,
+        view_poses: &view_poses,
+        view_sensors: &[],
     };
     let masks = [
         PoseVariables::FIXED,
@@ -261,20 +249,12 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         x[1] += 0.018;
         x[2] -= 0.03;
     }
-    let scale = (initial_points
-        .iter()
-        .flat_map(|p| p.iter())
-        .map(|x| x * x)
-        .sum::<f64>()
-        / 8.0)
-        .sqrt();
     let (h, g) = normal_terms(
         &initial_poses,
         &initial_points,
         &observations,
         &selectors,
         &calibrations,
-        scale,
     );
     let a = h.view((0, 0), (6, 6)).into_owned();
     let b = h.view((0, 6), (6, 12)).into_owned();
@@ -316,16 +296,12 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
             ),
         ),
     ] {
-        let mut workspace =
-            SparseBundleAdjustmentWorkspace::try_new_with_fixed_blocks_and_pose_masks(
-                3,
-                measurements,
-                ScaleGauge::Free,
-                fixed,
-                &masks,
-                policy,
-            )
-            .expect("shared-pose topology");
+        let mut workspace = SparseWorkspace::try_new(
+            SparseTopology::calibrated_with_pose_masks(3, measurements, ScaleGauge::Free, &masks)
+                .with_fixed_blocks(fixed),
+            policy,
+        )
+        .expect("shared-pose topology");
         assert_eq!(
             workspace.core.layout.dimension(),
             6,
@@ -341,6 +317,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         let zero = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -379,18 +356,22 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
             "{name}: full gradient"
         );
         if name == "direct" {
-            let mut changed = selectors.clone();
-            changed[0] = 2;
-            let changed_measurements = MultiViewMeasurements::FixedPerspectiveIndexed {
-                observations: &observations,
+            // The camera of each row is the topology, not the lens its view sees through: moving
+            // the first row from a view of pose 1 to the view of pose 0 changes it.
+            let mut changed = view_observations.clone();
+            changed[0].camera = 0;
+            let changed_measurements = MultiViewMeasurements::FixedPerspectiveViews {
+                observations: &changed,
                 point_offsets: &offsets,
                 cameras: &cameras,
-                observation_intrinsics: &changed,
+                view_poses: &view_poses,
+                view_sensors: &[],
             };
             assert_eq!(
                 refine_ba_multi_view_sparse_with_factors(
                     &mut poses,
                     &mut points,
+                    &mut [],
                     changed_measurements,
                     ScaleGauge::Free,
                     fixed,
@@ -407,6 +388,7 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
         let report = refine_ba_multi_view_sparse_with_factors(
             &mut poses,
             &mut points,
+            &mut [],
             measurements,
             ScaleGauge::Free,
             fixed,
@@ -451,14 +433,8 @@ fn shared_pose_exposures_match_joint_information_schur_and_all_sparse_paths() {
                 "{name}: point{point}"
             );
         }
-        let (final_h, final_g) = normal_terms(
-            &poses,
-            &points,
-            &observations,
-            &selectors,
-            &calibrations,
-            report.normalization_scale,
-        );
+        let (final_h, final_g) =
+            normal_terms(&poses, &points, &observations, &selectors, &calibrations);
         let final_gradient = scaled_gradient(&final_h, &final_g);
         assert!(
             (report.gradient_inf_norm - final_gradient).abs() < 2.0e-8 * (1.0 + final_gradient),
