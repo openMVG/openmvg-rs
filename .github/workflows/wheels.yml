@@ -130,10 +130,16 @@ jobs:
           python -m pytest bindings/python/tests -p no:cacheprovider
           -k "not test_matches_the_rust_example"
 
-      # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user ships the emulators.
-      - name: Install qemu
+      # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user ships the emulators. The
+      # setup-python CPython requires x86-64-v3 on Ubuntu 26.04, so the emulated tests run in a
+      # venv of the Ubuntu Python, which targets the x86-64 baseline.
+      - name: Install qemu and a baseline Python
         if: matrix.emulate
-        run: sudo apt-get update && sudo apt-get install -y qemu-user
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/baseline"
+          "$RUNNER_TEMP/baseline/bin/python" -m pip install bindings/python/dist/*.whl pytest numpy pillow
 
       # On the oldest x86-64-v2 CPU, the tests that run native code: both engines on real images,
       # and the geometry estimators. An instruction newer than the wheels' baseline faults here.
@@ -142,7 +148,7 @@ jobs:
         if: matrix.emulate
         shell: bash
         run: >
-          ${{ matrix.emulate }} "$(python -c 'import sys; print(sys.executable)')"
+          ${{ matrix.emulate }} "$RUNNER_TEMP/baseline/bin/python"
           -m pytest bindings/python/tests/test_sceaux.py bindings/python/tests/test_geometry.py
           -p no:cacheprovider -k "not test_matches_the_rust_example"
 
