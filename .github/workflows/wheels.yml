@@ -36,11 +36,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           cache: true
           environments: python
@@ -64,16 +64,18 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-latest
+            # On ubuntu-26.04 the runner's glibc and Pythons are x86-64-v3 builds, which cannot
+            # run on the emulated Nehalem below (actions/runner-images#15409).
+            runner: ubuntu-24.04
             target: x86_64
             manylinux: "2014"
-            emulate: qemu-x86_64 -cpu Nehalem
+            emulate: qemu-x86_64-static -cpu Nehalem
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: "2014"
           - name: macos-arm64
-            runner: macos-14
+            runner: macos-15
             target: aarch64
           - name: windows-x64
             runner: windows-latest
@@ -81,7 +83,7 @@ jobs:
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64-v2
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -130,16 +132,9 @@ jobs:
           python -m pytest bindings/python/tests -p no:cacheprovider
           -k "not test_matches_the_rust_example"
 
-      # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user ships the emulators. The
-      # setup-python CPython requires x86-64-v3 on Ubuntu 26.04, so the emulated tests run in a
-      # venv of the Ubuntu Python, which targets the x86-64 baseline.
-      - name: Install qemu and a baseline Python
+      - name: Install qemu
         if: matrix.emulate
-        shell: bash
-        run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user python3-venv
-          /usr/bin/python3 -m venv "$RUNNER_TEMP/baseline"
-          "$RUNNER_TEMP/baseline/bin/python" -m pip install bindings/python/dist/*.whl pytest numpy pillow
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
 
       # On the oldest x86-64-v2 CPU, the tests that run native code: both engines on real images,
       # and the geometry estimators. An instruction newer than the wheels' baseline faults here.
@@ -148,7 +143,7 @@ jobs:
         if: matrix.emulate
         shell: bash
         run: >
-          ${{ matrix.emulate }} "$RUNNER_TEMP/baseline/bin/python"
+          ${{ matrix.emulate }} "$(python -c 'import sys; print(sys.executable)')"
           -m pytest bindings/python/tests/test_sceaux.py bindings/python/tests/test_geometry.py
           -p no:cacheprovider -k "not test_matches_the_rust_example"
 
@@ -164,7 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
