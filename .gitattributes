@@ -1,2 +1,14 @@
+# Store every text file with LF and check it out with LF on every platform, so Windows and
+# Linux see the same bytes and tools that write LF (cargo, rustfmt, the vector generator) leave
+# no spurious diffs.
+* text=auto eol=lf
+
+# Binary files: never convert line endings, never diff or merge as text.
+*.parquet binary
+*.omvgrs binary
+*.jpg binary
+*.JPG binary
+*.png binary
+
 # SCM syntax highlighting & preventing 3-way merges
 pixi.lock merge=binary linguist-language=YAML linguist-generated=true
