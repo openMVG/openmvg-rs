@@ -67,7 +67,7 @@ jobs:
             runner: ubuntu-latest
             target: x86_64
             manylinux: "2014"
-            emulate: qemu-x86_64-static -cpu Nehalem
+            emulate: qemu-x86_64 -cpu Nehalem
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64
@@ -130,9 +130,10 @@ jobs:
           python -m pytest bindings/python/tests -p no:cacheprovider
           -k "not test_matches_the_rust_example"
 
+      # Ubuntu 26.04 dropped the qemu-user-static package; qemu-user ships the emulators.
       - name: Install qemu
         if: matrix.emulate
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
 
       # On the oldest x86-64-v2 CPU, the tests that run native code: both engines on real images,
       # and the geometry estimators. An instruction newer than the wheels' baseline faults here.
